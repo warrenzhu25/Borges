@@ -2,7 +2,6 @@
 
 pub mod coordinator;
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -12,6 +11,7 @@ use borges_proto::{decode_request_header, encode_response, try_split_frame};
 use borges_storage::StorageManager;
 use bytes::{Bytes, BytesMut};
 use coordinator::GroupCoordinator;
+use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
     CreateTopicsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
@@ -83,9 +83,10 @@ impl BorgesBroker {
     }
 }
 
-/// Handles a single Kafka TCP connection with in-connection pipelining:
-/// up to `MAX_IN_FLIGHT` requests execute concurrently while responses are
-/// written back in strict FIFO request order (matching Kafka wire semantics).
+/// Handles a single Kafka TCP connection with zero-spawn in-connection pipelining:
+/// up to `MAX_IN_FLIGHT` requests execute concurrently inside a single `FuturesOrdered`
+/// without per-request `tokio::spawn` or `oneshot` allocations, while responses are
+/// coalesced and written back in strict FIFO wire order.
 async fn handle_connection(
     socket: TcpStream,
     config: Arc<BrokerConfig>,
@@ -94,91 +95,81 @@ async fn handle_connection(
 ) -> Result<()> {
     const MAX_IN_FLIGHT: usize = 16;
     let (mut reader, mut writer) = socket.into_split();
-    let (resp_tx, mut resp_rx) =
-        tokio::sync::mpsc::channel::<tokio::sync::oneshot::Receiver<Result<Bytes>>>(MAX_IN_FLIGHT);
-
-    let writer_task = tokio::spawn(async move {
-        let mut coalesced = BytesMut::with_capacity(64 * 1024);
-        let mut pending_rxs = VecDeque::with_capacity(MAX_IN_FLIGHT);
-        loop {
-            let rx = if let Some(r) = pending_rxs.pop_front() {
-                r
-            } else {
-                match resp_rx.recv().await {
-                    Some(r) => r,
-                    None => break,
-                }
-            };
-            let first = match rx.await {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
-            };
-            // Coalesce any additional already-completed responses into a single
-            // TCP write syscall while preserving strict FIFO wire order.
-            while let Ok(next_rx) = resp_rx.try_recv() {
-                pending_rxs.push_back(next_rx);
-            }
-            if pending_rxs.is_empty() {
-                writer.write_all(&first).await?;
-                continue;
-            }
-            coalesced.clear();
-            coalesced.extend_from_slice(&first);
-            while let Some(mut next_rx) = pending_rxs.pop_front() {
-                match next_rx.try_recv() {
-                    Ok(Ok(bytes)) => coalesced.extend_from_slice(&bytes),
-                    Ok(Err(e)) => return Err(e),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        pending_rxs.push_front(next_rx);
-                        break;
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Ok(()),
-                }
-            }
-            writer.write_all(&coalesced).await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    });
-
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
-    loop {
-        while let Some(mut frame) = try_split_frame(&mut read_buf) {
-            let (api_key, header) = decode_request_header(&mut frame)?;
-            let api_version = header.request_api_version;
-            let correlation_id = header.correlation_id;
+    let mut coalesced = BytesMut::with_capacity(64 * 1024);
+    let mut in_flight = FuturesOrdered::new();
+    let mut eof = false;
 
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if resp_tx.send(rx).await.is_err() {
-                break;
-            }
-            let cfg = Arc::clone(&config);
-            let st = storage.clone();
-            let coord = coordinator.clone();
-            tokio::spawn(async move {
-                let res = dispatch_request(
-                    api_key,
-                    api_version,
-                    correlation_id,
-                    &mut frame,
-                    &cfg,
-                    &st,
-                    &coord,
-                )
-                .await;
-                let _ = tx.send(res);
-            });
+    loop {
+        while in_flight.len() < MAX_IN_FLIGHT
+            && let Some(mut frame) = try_split_frame(&mut read_buf)
+        {
+            let (api_key, header) = decode_request_header(&mut frame)?;
+            in_flight.push_back(dispatch_request_owned(
+                api_key,
+                header.request_api_version,
+                header.correlation_id,
+                frame,
+                Arc::clone(&config),
+                storage.clone(),
+                coordinator.clone(),
+            ));
         }
 
-        let n = reader.read_buf(&mut read_buf).await?;
-        if n == 0 {
+        if eof && in_flight.is_empty() {
             break;
+        }
+
+        tokio::select! {
+            biased;
+
+            Some(res) = in_flight.next(), if !in_flight.is_empty() => {
+                let first = res?;
+                // Coalesce any additional already-completed FIFO responses into a single
+                // TCP write syscall; zero copy when only one response is ready.
+                if let Some(Some(second_res)) = in_flight.next().now_or_never() {
+                    coalesced.clear();
+                    coalesced.extend_from_slice(&first);
+                    coalesced.extend_from_slice(&second_res?);
+                    while let Some(Some(next_res)) = in_flight.next().now_or_never() {
+                        coalesced.extend_from_slice(&next_res?);
+                    }
+                    writer.write_all(&coalesced).await?;
+                } else {
+                    writer.write_all(&first).await?;
+                }
+            }
+
+            read_res = reader.read_buf(&mut read_buf), if !eof && in_flight.len() < MAX_IN_FLIGHT => {
+                if read_res? == 0 {
+                    eof = true;
+                }
+            }
         }
     }
 
-    drop(resp_tx);
-    let _ = writer_task.await;
     Ok(())
+}
+
+async fn dispatch_request_owned(
+    api_key: ApiKey,
+    api_version: i16,
+    correlation_id: i32,
+    mut body: Bytes,
+    config: Arc<BrokerConfig>,
+    storage: StorageManager,
+    coordinator: GroupCoordinator,
+) -> Result<Bytes> {
+    dispatch_request(
+        api_key,
+        api_version,
+        correlation_id,
+        &mut body,
+        &config,
+        &storage,
+        &coordinator,
+    )
+    .await
 }
 
 async fn dispatch_request(

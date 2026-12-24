@@ -64,7 +64,7 @@ impl StreamsetFlusher {
         flush_interval: Duration,
         max_in_flight: usize,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(4096);
+        let (tx, rx) = mpsc::channel(32_768);
         tokio::spawn(flusher_loop(
             store,
             meta,
@@ -115,10 +115,32 @@ async fn flusher_loop(
                     Some(FlusherCmd::Enqueue(batch)) => {
                         pending_bytes += batch.payload.len();
                         pending.push(batch);
+                        // Adaptive Streamset coalescing: if an upload permit is free at
+                        // `max_bytes`, flush immediately; if S3 is momentarily saturated,
+                        // keep coalescing up to `8 * max_bytes` into a larger object instead
+                        // of stalling `rx` and backpressuring PartitionActors.
+                        let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
                         if pending_bytes >= max_bytes {
-                            let batches = std::mem::take(&mut pending);
-                            pending_bytes = 0;
-                            spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
+                            if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                                let batches = std::mem::take(&mut pending);
+                                pending_bytes = 0;
+                                spawn_upload_with_permit(
+                                    Arc::clone(&store),
+                                    Arc::clone(&meta),
+                                    permit,
+                                    batches,
+                                );
+                            } else if pending_bytes >= hard_cap {
+                                let batches = std::mem::take(&mut pending);
+                                pending_bytes = 0;
+                                spawn_upload(
+                                    Arc::clone(&store),
+                                    Arc::clone(&meta),
+                                    Arc::clone(&sem),
+                                    batches,
+                                )
+                                .await;
+                            }
                         }
                     }
                     Some(FlusherCmd::FlushNow(reply)) => {
@@ -158,6 +180,20 @@ async fn flusher_loop(
     }
 }
 
+fn spawn_upload_with_permit(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<dyn MetaStore>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    batches: Vec<PendingBatch>,
+) {
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(e) = flush_batches(&store, &meta, batches).await {
+            warn!(error = %e, "concurrent Streamset flush failed");
+        }
+    });
+}
+
 async fn spawn_upload(
     store: Arc<dyn ObjectStore>,
     meta: Arc<dyn MetaStore>,
@@ -168,12 +204,7 @@ async fn spawn_upload(
     let Ok(permit) = sem.acquire_owned().await else {
         return;
     };
-    tokio::spawn(async move {
-        let _permit = permit;
-        if let Err(e) = flush_batches(&store, &meta, batches).await {
-            warn!(error = %e, "concurrent Streamset flush failed");
-        }
-    });
+    spawn_upload_with_permit(store, meta, permit, batches);
 }
 
 /// Groups pending batches by `(topic, partition)` so each partition's records
@@ -192,6 +223,7 @@ async fn flush_batches(
         });
     }
 
+    let total_expected_bytes: usize = batches.iter().map(|b| b.payload.len()).sum();
     let mut grouped: BTreeMap<(String, i32), Vec<PendingBatch>> = BTreeMap::new();
     for b in batches {
         grouped
@@ -202,7 +234,7 @@ async fn flush_batches(
 
     let seg_id = meta.next_streamset_id()?;
     let object_key = format!("streamsets/seg-{seg_id:016x}.bst");
-    let mut buf = BytesMut::new();
+    let mut buf = BytesMut::with_capacity(total_expected_bytes);
     let mut commits = Vec::with_capacity(grouped.len());
 
     for ((topic, partition), mut part_batches) in grouped {
@@ -259,7 +291,10 @@ async fn flush_batches(
             Err(e) => return Err(e.into()),
         }
     }
-    meta.commit_streamset(&commits)?;
+    let meta_commit = Arc::clone(meta);
+    tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits))
+        .await
+        .map_err(|e| anyhow::anyhow!("commit_streamset blocking task panicked: {e}"))??;
 
     debug!(
         object_key = %object_key,

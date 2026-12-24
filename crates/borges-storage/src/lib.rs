@@ -381,6 +381,25 @@ async fn partition_actor_loop(
                                 next_offset: end_offset,
                                 payload: patched.clone(),
                             });
+                            // Enforce both per-partition and process-wide TailCache budgets
+                            // in S3-tiered AND WAL-only modes to keep RSS bounded and prevent
+                            // VecDeque reallocation / allocator tail-latency spikes.
+                            while (tail_bytes.local > effective_tail_cap
+                                || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
+                                && tail_cache.len() > 1
+                            {
+                                if let Some(evicted) = tail_cache.pop_front() {
+                                    tail_bytes.sub(evicted.payload.len());
+                                }
+                            }
+                            // Ack client immediately once WAL-durable + in TailCache so
+                            // background S3 Streamset uploads never stall Produce P99.
+                            let _ = reply.send(Ok(ProduceResult {
+                                base_offset,
+                                next_offset: end_offset,
+                                lease_epoch,
+                                wal: wal_res,
+                            }));
                             if let Some(flusher) = &flusher {
                                 let _ = flusher
                                     .enqueue(PendingBatch {
@@ -393,23 +412,6 @@ async fn partition_actor_loop(
                                     })
                                     .await;
                             }
-                            // Enforce both per-partition and process-wide TailCache budgets
-                            // in S3-tiered AND WAL-only modes to keep RSS bounded and prevent
-                            // VecDeque reallocation / allocator tail-latency spikes.
-                            while (tail_bytes.local > effective_tail_cap
-                                || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
-                                && tail_cache.len() > 1
-                            {
-                                if let Some(evicted) = tail_cache.pop_front() {
-                                    tail_bytes.sub(evicted.payload.len());
-                                }
-                            }
-                            let _ = reply.send(Ok(ProduceResult {
-                                base_offset,
-                                next_offset: end_offset,
-                                lease_epoch,
-                                wal: wal_res,
-                            }));
                         }
                     }
                     Err(e) => {
