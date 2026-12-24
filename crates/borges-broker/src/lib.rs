@@ -10,7 +10,7 @@ use anyhow::Result;
 use borges_proto::{
     decode_request_header, encode_response, encode_response_with_capacity, try_split_frame,
 };
-use borges_storage::{NetworkRaftMetaStore, StorageManager};
+use borges_storage::{ClusterMeta, StorageManager};
 use bytes::{Bytes, BytesMut};
 use coordinator::GroupCoordinator;
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
@@ -55,7 +55,7 @@ pub struct BorgesBroker {
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
-    cluster: Option<Arc<NetworkRaftMetaStore>>,
+    cluster: Option<Arc<dyn ClusterMeta>>,
 }
 
 impl BorgesBroker {
@@ -68,7 +68,7 @@ impl BorgesBroker {
         }
     }
 
-    pub fn with_cluster(mut self, cluster: Arc<NetworkRaftMetaStore>) -> Self {
+    pub fn with_cluster(mut self, cluster: Arc<dyn ClusterMeta>) -> Self {
         self.cluster = Some(cluster);
         self
     }
@@ -106,7 +106,7 @@ async fn handle_connection(
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
-    cluster: Option<Arc<NetworkRaftMetaStore>>,
+    cluster: Option<Arc<dyn ClusterMeta>>,
 ) -> Result<()> {
     const MAX_IN_FLIGHT: usize = 16;
     let (mut reader, mut writer) = socket.into_split();
@@ -176,7 +176,7 @@ async fn dispatch_request_owned(
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
-    cluster: Option<Arc<NetworkRaftMetaStore>>,
+    cluster: Option<Arc<dyn ClusterMeta>>,
 ) -> Result<Bytes> {
     dispatch_request(
         api_key,
@@ -192,7 +192,7 @@ async fn dispatch_request_owned(
 }
 
 /// Checks whether this broker is currently the valid leased leader for `(topic, partition)`.
-fn is_partition_leader(cluster: Option<&NetworkRaftMetaStore>, topic: &str, pid: i32) -> bool {
+fn is_partition_leader(cluster: Option<&dyn ClusterMeta>, topic: &str, pid: i32) -> bool {
     let Some(c) = cluster else {
         return true;
     };
@@ -212,7 +212,7 @@ async fn dispatch_request(
     config: &BrokerConfig,
     storage: &StorageManager,
     coordinator: &GroupCoordinator,
-    cluster: Option<&NetworkRaftMetaStore>,
+    cluster: Option<&dyn ClusterMeta>,
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# End-to-end 3-node Raft Controller + 100% Stateless Data Broker (#4) dynamic
+# autoscaling (`3 -> 4 -> 3`) verification with SeaweedFS S3 and official
+# Apache Kafka 4.x Java Producer & Consumer.
+
+set -euo pipefail
+
+KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
+WEED="${WEED:-/tmp/bench-native/weed}"
+BIN="./target/release/borges-broker"
+WORK="$(mktemp -d /tmp/borges-stateless-e2e-XXXXXX)"
+WPID=""; B1=""; B2=""; B3=""; B4=""
+
+cleanup() {
+  for p in "$B4" "$B1" "$B2" "$B3" "$WPID"; do
+    [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+if [[ ! -x "$BIN" ]]; then
+  cargo build --release --bin borges-broker
+fi
+
+mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
+"$WEED" server \
+  -dir="$WORK/weed" -ip=127.0.0.1 \
+  -master.port=19335 -volume.port=18082 \
+  -filer -filer.port=18890 \
+  -s3 -s3.port=18335 -s3.autoCreateBucket -s3.allowEmptyFolder \
+  >"$WORK/weed.log" 2>&1 &
+WPID=$!
+for _ in $(seq 1 80); do ss -ltn "sport = :18335" | grep -q ":18335" && break; sleep 0.1; done
+curl -fsS -X PUT http://127.0.0.1:18335/borges >/dev/null 2>&1 || true
+
+PEERS="1=127.0.0.1:19201,2=127.0.0.1:19202,3=127.0.0.1:19203"
+CONTROLLERS="127.0.0.1:19201,127.0.0.1:19202,127.0.0.1:19203"
+TOKEN="stateless-e2e-secret"
+
+"$BIN" serve --broker-id 1 --listen 127.0.0.1:19191 --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --raft-listen 127.0.0.1:19201 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
+B1=$!
+"$BIN" serve --broker-id 2 --listen 127.0.0.1:19192 --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --raft-listen 127.0.0.1:19202 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
+B2=$!
+"$BIN" serve --broker-id 3 --listen 127.0.0.1:19193 --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --raft-listen 127.0.0.1:19203 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
+B3=$!
+
+for port in 19191 19192 19193; do
+  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
+done
+echo "=== 3 Raft Controller brokers online ==="
+
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --create --topic elastic-e2e --partitions 8 --replication-factor 1
+echo "=== Initial 8-partition distribution across 3 brokers ==="
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --describe --topic elastic-e2e
+
+echo "=== Producing 10,000 records across 3 brokers ==="
+"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic elastic-e2e --num-records 10000 --record-size 256 --throughput -1 \
+  --producer-props bootstrap.servers=127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+
+echo "=== SCALE-OUT (3 -> 4): Starting 100% Stateless Data Broker #4 (zero Raft, zero redb!) ==="
+"$BIN" serve --broker-id 4 --listen 127.0.0.1:19194 --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b4.log" 2>&1 &
+B4=$!
+for _ in $(seq 1 100); do ss -ltn "sport = :19194" | grep -q ":19194" && break; sleep 0.1; done
+
+echo "=== Post-scale-out 8-partition distribution across 4 brokers (expected 2 each!) ==="
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19194 --describe --topic elastic-e2e
+
+echo "=== Producing 10,000 more records across 4 brokers (including Stateless Broker #4) ==="
+"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic elastic-e2e --num-records 10000 --record-size 256 --throughput -1 \
+  --producer-props bootstrap.servers=127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193,127.0.0.1:19194 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+
+sleep 1.0
+echo "=== SCALE-IN (4 -> 3): Sending SIGTERM to Stateless Broker #4 (instant DrainBroker!) ==="
+kill -TERM "$B4"; wait "$B4" 2>/dev/null || true; B4=""
+
+echo "=== Post-drain 8-partition distribution across 3 brokers (Broker #4 must be gone!) ==="
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --describe --topic elastic-e2e
+
+echo "=== Consuming all 20,000 records from surviving 3 brokers + S3 via official Kafka 4.x Java Consumer ==="
+"$KAFKA_BIN/kafka-consumer-perf-test.sh" --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 --topic elastic-e2e --messages 20000 --timeout 15000 2>/dev/null

@@ -33,8 +33,9 @@ pub use meta::{
 };
 pub use raft_meta::{BrokerInfo, LocalRaftRouter, NodeId, RaftMetaStore, TypeConfig};
 pub use raft_persistent::{
-    HeartbeatTracker, NetworkRaftMetaStore, RedbRaftLogStore, RedbRaftStateMachine,
-    TcpRaftNetworkFactory, serve_raft_rpc_with_heartbeats,
+    ClusterMeta, HeartbeatTracker, NetworkRaftMetaStore, RedbRaftLogStore, RedbRaftStateMachine,
+    StatelessClusterMetaStore, TcpRaftNetworkFactory, serve_raft_rpc_full,
+    serve_raft_rpc_with_heartbeats,
 };
 pub use streamset::{FlushStats, PendingBatch, StreamsetFlusher};
 
@@ -180,6 +181,9 @@ pub struct PartitionHandle {
     tx: mpsc::Sender<PartitionCmd>,
     /// Live high-watermark watch channel for zero-lost-wakeup Fetch long-polling.
     hwm_rx: watch::Receiver<i64>,
+    /// Partition `lease_epoch` at the time this handle was spawned; used to detect
+    /// ownership bounce-back (`B1 -> B4 -> B1`) and invalidate stale local handles.
+    lease_epoch: u64,
 }
 
 impl PartitionHandle {
@@ -200,6 +204,7 @@ impl PartitionHandle {
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
+        let lease_epoch = initial_meta.lease_epoch;
         tokio::spawn(partition_actor_loop(
             topic,
             partition,
@@ -216,7 +221,11 @@ impl PartitionHandle {
             hwm_tx,
             rx,
         ));
-        Self { tx, hwm_rx }
+        Self {
+            tx,
+            hwm_rx,
+            lease_epoch,
+        }
     }
 
     /// Returns the partition's current high-watermark without touching the actor mailbox.
@@ -982,10 +991,16 @@ impl StorageManager {
             return None;
         }
         let pid = partition as usize;
+        let meta_epoch = self
+            .meta_store
+            .as_ref()
+            .and_then(|m| m.get_partition_meta(topic, partition).ok())
+            .map(|m| m.lease_epoch);
         {
             let topics = self.topics.read().await;
             if let Some(parts) = topics.get(topic)
                 && let Some(Some(handle)) = parts.get(pid)
+                && meta_epoch.is_none_or(|e| handle.lease_epoch == e)
             {
                 return Some(handle.clone());
             }
@@ -998,7 +1013,14 @@ impl StorageManager {
         if pid >= parts.len() {
             parts.resize(pid + 1, None);
         }
-        if let Some(existing) = &parts[pid] {
+        let meta_epoch = self
+            .meta_store
+            .as_ref()
+            .and_then(|m| m.get_partition_meta(topic, partition).ok())
+            .map(|m| m.lease_epoch);
+        if let Some(existing) = &parts[pid]
+            && meta_epoch.is_none_or(|e| existing.lease_epoch == e)
+        {
             return Some(existing.clone());
         }
 

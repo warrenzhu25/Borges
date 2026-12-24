@@ -13,6 +13,7 @@ use std::fmt::Debug;
 use std::io::{Cursor, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -453,6 +454,10 @@ impl RedbRaftStateMachine {
         g.brokers.values().cloned().collect()
     }
 
+    pub(crate) fn snapshot_data(&self) -> MetaStateData {
+        self.state.read().unwrap().clone()
+    }
+
     async fn persist_state_and_optional_snapshot(
         db: Arc<Database>,
         state_bytes: Vec<u8>,
@@ -743,6 +748,9 @@ enum RaftRpcReq {
         broker_id: i32,
         incarnation_id: u64,
     },
+    GetState {
+        token: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -757,6 +765,7 @@ enum RaftRpcResp {
     ),
     ClientWrite(std::result::Result<MetaResponse, String>),
     Heartbeat(std::result::Result<(), String>),
+    State(std::result::Result<MetaStateData, String>),
     Unauthorized,
 }
 
@@ -798,10 +807,32 @@ pub async fn serve_raft_rpc_with_heartbeats(
     auth_token: String,
     heartbeats: HeartbeatTracker,
 ) -> Result<()> {
+    serve_raft_rpc_inner(listener, raft, None, auth_token, heartbeats).await
+}
+
+/// Serves full internal Raft RPCs including read-only state snapshots for stateless Data Brokers.
+pub async fn serve_raft_rpc_full(
+    listener: TcpListener,
+    raft: Raft<TypeConfig>,
+    sm: RedbRaftStateMachine,
+    auth_token: String,
+    heartbeats: HeartbeatTracker,
+) -> Result<()> {
+    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats).await
+}
+
+async fn serve_raft_rpc_inner(
+    listener: TcpListener,
+    raft: Raft<TypeConfig>,
+    sm: Option<RedbRaftStateMachine>,
+    auth_token: String,
+    heartbeats: HeartbeatTracker,
+) -> Result<()> {
     loop {
         let (mut stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let raft = raft.clone();
+        let sm = sm.clone();
         let expected_token = auth_token.clone();
         let hb = heartbeats.clone();
         tokio::spawn(async move {
@@ -859,6 +890,17 @@ pub async fn serve_raft_rpc_with_heartbeats(
                             }
                         }
                     }
+                    RaftRpcReq::GetState { token } => {
+                        if token != expected_token {
+                            RaftRpcResp::Unauthorized
+                        } else if let Some(ref sm) = sm {
+                            RaftRpcResp::State(Ok(sm.snapshot_data()))
+                        } else {
+                            RaftRpcResp::State(Err(
+                                "state snapshots disabled on this Raft RPC listener".to_string(),
+                            ))
+                        }
+                    }
                 };
                 write_framed_json(&mut stream, &resp).await?;
                 Ok(())
@@ -869,6 +911,15 @@ pub async fn serve_raft_rpc_with_heartbeats(
             }
         });
     }
+}
+
+/// Common cluster metadata & lease interface shared by both Raft-embedded Controller
+/// brokers (`NetworkRaftMetaStore`) and pure stateless Data Brokers (`StatelessClusterMetaStore`).
+pub trait ClusterMeta: MetaStore + Send + Sync {
+    fn broker_id(&self) -> i32;
+    fn is_local_lease_valid(&self) -> bool;
+    fn list_alive_brokers(&self) -> Vec<BrokerInfo>;
+    fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta;
 }
 
 /// Networked, persistent `openraft`-backed `MetaStore` with automatic 1-hop leader
@@ -1212,6 +1263,398 @@ impl MetaStore for NetworkRaftMetaStore {
     }
 }
 
+impl ClusterMeta for NetworkRaftMetaStore {
+    fn broker_id(&self) -> i32 {
+        self.broker_id
+    }
+
+    fn is_local_lease_valid(&self) -> bool {
+        NetworkRaftMetaStore::is_local_lease_valid(self)
+    }
+
+    fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
+        NetworkRaftMetaStore::list_alive_brokers(self)
+    }
+
+    fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        NetworkRaftMetaStore::partition_meta(self, topic, partition)
+    }
+}
+
+/// Pure stateless Data Broker `ClusterMeta` client that talks to a fixed 3-node Raft
+/// Metadata Controller over authenticated TCP without running Raft or holding any
+/// local `redb` state. Supports instant elastic scale-out (`RegisterBroker` +
+/// `RebalancePartitions`) and graceful scale-in (`DrainBroker`).
+#[derive(Clone)]
+pub struct StatelessClusterMetaStore {
+    broker_id: i32,
+    incarnation_id: u64,
+    controllers: Arc<Vec<String>>,
+    leader_idx: Arc<AtomicUsize>,
+    auth_token: String,
+    cache: Arc<RwLock<MetaStateData>>,
+    local_lease_until: Arc<RwLock<Instant>>,
+    local_lease_ttl: Duration,
+}
+
+impl StatelessClusterMetaStore {
+    pub fn new(
+        broker_id: i32,
+        incarnation_id: u64,
+        controllers: Vec<String>,
+        auth_token: String,
+        local_lease_ttl: Duration,
+    ) -> Result<Self> {
+        if controllers.is_empty() {
+            anyhow::bail!("--controller-addrs must specify at least one Raft controller address");
+        }
+        Ok(Self {
+            broker_id,
+            incarnation_id,
+            controllers: Arc::new(controllers),
+            leader_idx: Arc::new(AtomicUsize::new(0)),
+            auth_token,
+            cache: Arc::new(RwLock::new(MetaStateData::default())),
+            local_lease_until: Arc::new(RwLock::new(Instant::now())),
+            local_lease_ttl,
+        })
+    }
+
+    async fn rpc_call(addr: &str, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
+        tokio::time::timeout(timeout, async {
+            let mut stream = TcpStream::connect(addr).await?;
+            let _ = stream.set_nodelay(true);
+            write_framed_json(&mut stream, req).await?;
+            read_framed_json(&mut stream).await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("controller RPC timeout to {addr}"))?
+    }
+
+    /// Sends a Raft metadata write to the cached leader, transparently failing over
+    /// across all configured controller addresses if leadership moved or a node is down.
+    pub async fn write_async(&self, cmd: MetaCommand) -> Result<MetaResponse> {
+        let n = self.controllers.len();
+        let mut last_err = anyhow::anyhow!("no Raft controller available");
+        for round in 0..3 {
+            let start = self.leader_idx.load(Ordering::Relaxed) % n;
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                let addr = &self.controllers[idx];
+                let req = RaftRpcReq::ClientWrite {
+                    token: self.auth_token.clone(),
+                    cmd: cmd.clone(),
+                };
+                match Self::rpc_call(addr, &req, Duration::from_secs(5)).await {
+                    Ok(RaftRpcResp::ClientWrite(Ok(resp))) => {
+                        self.leader_idx.store(idx, Ordering::Relaxed);
+                        return Ok(resp);
+                    }
+                    Ok(RaftRpcResp::ClientWrite(Err(e))) => {
+                        last_err = anyhow::anyhow!("controller {addr} rejected write: {e}");
+                    }
+                    Ok(RaftRpcResp::Unauthorized) => {
+                        anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
+                    }
+                    Ok(_) => {
+                        last_err = anyhow::anyhow!("unexpected response from controller {addr}");
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            if round < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Fetches the latest replicated `MetaStateData` snapshot from a controller.
+    pub async fn refresh_state_async(&self) -> Result<()> {
+        let n = self.controllers.len();
+        let start = self.leader_idx.load(Ordering::Relaxed) % n;
+        let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetState");
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let addr = &self.controllers[idx];
+            let req = RaftRpcReq::GetState {
+                token: self.auth_token.clone(),
+            };
+            match Self::rpc_call(addr, &req, Duration::from_secs(3)).await {
+                Ok(RaftRpcResp::State(Ok(state))) => {
+                    *self.cache.write().unwrap() = state;
+                    return Ok(());
+                }
+                Ok(RaftRpcResp::State(Err(e))) => {
+                    last_err = anyhow::anyhow!("controller {addr} GetState error: {e}");
+                }
+                Ok(RaftRpcResp::Unauthorized) => {
+                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
+                }
+                Ok(_) => {
+                    last_err = anyhow::anyhow!("unexpected GetState response from {addr}");
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn write_blocking(&self, cmd: MetaCommand) -> Result<MetaResponse> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.write_async(cmd))
+        })
+    }
+
+    fn refresh_state_blocking(&self) {
+        let _ = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.refresh_state_async())
+        });
+    }
+
+    /// Registers this stateless broker with the Raft Controller, optionally triggering
+    /// minimal-disruption partition rebalancing, and primes the local metadata cache.
+    pub async fn register_self(
+        &self,
+        advertised_host: String,
+        advertised_port: i32,
+        rebalance_on_join: bool,
+    ) -> Result<()> {
+        self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
+            broker_id: self.broker_id,
+            incarnation_id: self.incarnation_id,
+            advertised_host,
+            advertised_port,
+            raft_addr: String::new(),
+            alive: true,
+        }))
+        .await?;
+        if rebalance_on_join {
+            let _ = self.write_async(MetaCommand::RebalancePartitions).await?;
+        }
+        self.refresh_state_async().await?;
+        *self.local_lease_until.write().unwrap() = Instant::now() + self.local_lease_ttl;
+        Ok(())
+    }
+
+    /// Gracefully drains this stateless broker on shutdown, immediately handing off
+    /// its partitions to the least-loaded surviving brokers and fencing local writes.
+    pub async fn drain_self(&self) -> Result<()> {
+        *self.local_lease_until.write().unwrap() = Instant::now();
+        self.write_async(MetaCommand::DrainBroker {
+            broker_id: self.broker_id,
+            incarnation_id: self.incarnation_id,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Sends a linearizable heartbeat to the Raft leader (renewing the local lease
+    /// anchored at send time) and refreshes the in-memory metadata cache.
+    pub async fn send_heartbeat_once(&self) -> Result<()> {
+        let t_send = Instant::now();
+        let n = self.controllers.len();
+        let start = self.leader_idx.load(Ordering::Relaxed) % n;
+        let mut last_err = anyhow::anyhow!("no Raft leader for stateless heartbeat");
+        let mut renewed = false;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let addr = &self.controllers[idx];
+            let req = RaftRpcReq::Heartbeat {
+                token: self.auth_token.clone(),
+                broker_id: self.broker_id,
+                incarnation_id: self.incarnation_id,
+            };
+            match Self::rpc_call(addr, &req, Duration::from_secs(2)).await {
+                Ok(RaftRpcResp::Heartbeat(Ok(()))) => {
+                    self.leader_idx.store(idx, Ordering::Relaxed);
+                    renewed = true;
+                    break;
+                }
+                Ok(RaftRpcResp::Heartbeat(Err(e))) => {
+                    last_err = anyhow::anyhow!("controller {addr} rejected heartbeat: {e}");
+                }
+                Ok(RaftRpcResp::Unauthorized) => {
+                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
+                }
+                Ok(_) => {
+                    last_err = anyhow::anyhow!("unexpected heartbeat response from {addr}");
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        if !renewed {
+            return Err(last_err);
+        }
+        *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
+        let _ = self.refresh_state_async().await;
+        Ok(())
+    }
+
+    /// Spawns background heartbeat + metadata-cache sync loop (every 500ms).
+    pub fn spawn_background_loops(&self) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                ticker.tick().await;
+                if let Err(e) = store.send_heartbeat_once().await {
+                    debug!(
+                        broker_id = store.broker_id,
+                        error = %e,
+                        "stateless broker heartbeat failed"
+                    );
+                }
+            }
+        });
+    }
+}
+
+impl MetaStore for StatelessClusterMetaStore {
+    fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
+        let res = match self.write_blocking(MetaCommand::CreateTopic {
+            topic: topic.to_string(),
+            num_partitions,
+        })? {
+            MetaResponse::Bool(b) => b,
+            _ => anyhow::bail!("unexpected controller response for create_topic"),
+        };
+        self.refresh_state_blocking();
+        Ok(res)
+    }
+
+    fn list_topics(&self) -> Result<Vec<(String, i32)>> {
+        let g = self.cache.read().unwrap();
+        Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
+    }
+
+    fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+        let res = match self.write_blocking(MetaCommand::AcquirePartitionLease {
+            topic: topic.to_string(),
+            partition,
+        })? {
+            MetaResponse::PartitionMeta(m) => m,
+            _ => anyhow::bail!("unexpected controller response for acquire_partition_lease"),
+        };
+        self.refresh_state_blocking();
+        Ok(res)
+    }
+
+    fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+        let g = self.cache.read().unwrap();
+        Ok(g.partitions
+            .get(&MetaStateData::part_key(topic, partition))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
+        let raft_commits: Vec<RaftSegmentCommit> = commits
+            .iter()
+            .map(|c| RaftSegmentCommit {
+                topic: c.topic.clone(),
+                partition: c.partition,
+                expected_epoch: c.expected_epoch,
+                entry: c.entry.clone(),
+            })
+            .collect();
+        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
+        let out = match self
+            .write_blocking(MetaCommand::CommitStreamset {
+                commit_id,
+                commits: raft_commits,
+            })
+            .map_err(MetaError::Io)?
+        {
+            MetaResponse::CommitResult(Ok(())) => Ok(()),
+            MetaResponse::CommitResult(Err(msg)) => {
+                let parts: Vec<&str> = msg.split(':').collect();
+                if parts.len() == 5 && parts[0] == "stale" {
+                    return Err(MetaError::StaleLeaseEpoch {
+                        topic: parts[1].to_string(),
+                        partition: parts[2].parse().unwrap_or(0),
+                        expected: parts[3].parse().unwrap_or(0),
+                        actual: parts[4].parse().unwrap_or(0),
+                    });
+                }
+                Err(MetaError::Io(anyhow::anyhow!(msg)))
+            }
+            _ => Err(MetaError::Io(anyhow::anyhow!(
+                "unexpected controller response for commit_streamset"
+            ))),
+        };
+        if out.is_ok() {
+            self.refresh_state_blocking();
+        }
+        out
+    }
+
+    fn next_streamset_id(&self) -> Result<u64> {
+        match self.write_blocking(MetaCommand::NextStreamsetId)? {
+            MetaResponse::StreamsetId(id) => Ok(id),
+            _ => anyhow::bail!("unexpected controller response for next_streamset_id"),
+        }
+    }
+
+    fn commit_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        self.write_blocking(MetaCommand::CommitConsumerOffset {
+            group_id: group_id.to_string(),
+            topic: topic.to_string(),
+            partition,
+            offset,
+        })?;
+        self.refresh_state_blocking();
+        Ok(())
+    }
+
+    fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<i64>> {
+        let g = self.cache.read().unwrap();
+        Ok(g.consumer_offsets
+            .get(&MetaStateData::offset_key(group_id, topic, partition))
+            .copied())
+    }
+}
+
+impl ClusterMeta for StatelessClusterMetaStore {
+    fn broker_id(&self) -> i32 {
+        self.broker_id
+    }
+
+    fn is_local_lease_valid(&self) -> bool {
+        Instant::now() < *self.local_lease_until.read().unwrap()
+    }
+
+    fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
+        let g = self.cache.read().unwrap();
+        g.brokers.values().filter(|b| b.alive).cloned().collect()
+    }
+
+    fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        let g = self.cache.read().unwrap();
+        g.partitions
+            .get(&MetaStateData::part_key(topic, partition))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 /// `openraft` TCP network factory using bounded JSON frames + shared-secret auth.
 #[derive(Clone)]
 pub struct TcpRaftNetworkFactory {
@@ -1511,6 +1954,145 @@ mod tests {
             let _ = r.shutdown().await;
         }
         let _ = raft_restarted.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stateless_data_broker_joins_rebalances_and_drains_against_3node_raft_controller()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-stateless-raft-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let token = "stateless-test-token";
+        let cfg = Arc::new(
+            openraft::Config {
+                heartbeat_interval: 80,
+                election_timeout_min: 200,
+                election_timeout_max: 400,
+                ..Default::default()
+            }
+            .validate()?,
+        );
+
+        // Start 3-node persistent Raft Controller cluster (brokers 1, 2, 3).
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        let mut nodes = BTreeMap::new();
+        for id in 1u64..=3 {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = l.local_addr()?.to_string();
+            nodes.insert(id, BasicNode { addr: addr.clone() });
+            addrs.push(addr);
+            listeners.push(l);
+        }
+
+        let mut rafts = Vec::new();
+        let mut sms = Vec::new();
+        let mut rpc_tasks = Vec::new();
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let id = (idx + 1) as NodeId;
+            let dir = root.join(format!("ctrl-{id}"));
+            let log_store = RedbRaftLogStore::open(dir.join("raft-log.redb"))?;
+            let sm = RedbRaftStateMachine::open(&dir)?;
+            let raft = Raft::new(
+                id,
+                Arc::clone(&cfg),
+                TcpRaftNetworkFactory::new(token),
+                log_store,
+                sm.clone(),
+            )
+            .await?;
+            let rpc = tokio::spawn(serve_raft_rpc_full(
+                listener,
+                raft.clone(),
+                sm.clone(),
+                token.to_string(),
+                HeartbeatTracker::default(),
+            ));
+            rafts.push(raft);
+            sms.push(sm);
+            rpc_tasks.push(rpc);
+        }
+
+        rafts[0].initialize(nodes).await?;
+        let mut leader_idx = None;
+        for _ in 0..80 {
+            if let Some(lid) = rafts[0].metrics().borrow().current_leader {
+                leader_idx = Some((lid - 1) as usize);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lidx = leader_idx.expect("3-node controller must elect a leader");
+
+        // Register controller brokers 1, 2, 3 and create an 8-partition topic.
+        for b in 1i32..=3 {
+            rafts[lidx]
+                .client_write(MetaCommand::RegisterBroker(BrokerInfo {
+                    broker_id: b,
+                    incarnation_id: 1,
+                    advertised_host: "127.0.0.1".into(),
+                    advertised_port: 19090 + b,
+                    raft_addr: addrs[(b - 1) as usize].clone(),
+                    alive: true,
+                }))
+                .await?;
+        }
+        rafts[lidx]
+            .client_write(MetaCommand::CreateTopic {
+                topic: "elastic".into(),
+                num_partitions: 8,
+            })
+            .await?;
+
+        // Join pure stateless Data Broker #4 (zero Raft, zero redb) with auto-rebalance.
+        let b4 = StatelessClusterMetaStore::new(
+            4,
+            100,
+            addrs.clone(),
+            token.to_string(),
+            Duration::from_secs(3),
+        )?;
+        b4.register_self("127.0.0.1".into(), 19094, true).await?;
+        assert!(b4.is_local_lease_valid());
+        assert_eq!(b4.list_alive_brokers().len(), 4);
+
+        // Verify 8 partitions are balanced 2 each across Brokers 1..=4.
+        let mut counts_4: BTreeMap<i32, usize> = BTreeMap::new();
+        for p in 0..8 {
+            let lid = b4.partition_meta("elastic", p).leader_id.unwrap();
+            *counts_4.entry(lid).or_default() += 1;
+        }
+        assert_eq!(counts_4.len(), 4);
+        assert!(counts_4.values().all(|&c| c == 2), "counts_4={counts_4:?}");
+
+        // Stateless heartbeat succeeds and keeps lease valid.
+        b4.send_heartbeat_once().await?;
+        assert!(b4.is_local_lease_valid());
+
+        // Gracefully drain stateless Broker #4 -> partitions handed off to Brokers 1..=3.
+        b4.drain_self().await?;
+        assert!(!b4.is_local_lease_valid());
+        b4.refresh_state_async().await?;
+        assert_eq!(b4.list_alive_brokers().len(), 3);
+        for p in 0..8 {
+            let lid = b4.partition_meta("elastic", p).leader_id.unwrap();
+            assert_ne!(
+                lid, 4,
+                "drained stateless broker must not own partition {p}"
+            );
+        }
+
+        for t in rpc_tasks {
+            t.abort();
+        }
+        for r in rafts {
+            let _ = r.shutdown().await;
+        }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

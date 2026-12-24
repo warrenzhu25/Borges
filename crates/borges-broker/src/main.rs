@@ -8,9 +8,9 @@ use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_proto::build_single_record_batch;
 use borges_storage::{
-    FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId, RedbMetaStore,
-    RedbRaftLogStore, RedbRaftStateMachine, StorageManager, TcpRaftNetworkFactory,
-    serve_raft_rpc_with_heartbeats,
+    ClusterMeta, FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId,
+    RedbMetaStore, RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore,
+    StorageManager, TcpRaftNetworkFactory, serve_raft_rpc_full,
 };
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -141,6 +141,10 @@ enum Command {
         /// Shared-secret token authenticating internal Raft RPC traffic.
         #[arg(long, default_value = "borges-raft-dev-token")]
         raft_token: String,
+        /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`)
+        /// to join as a 100% stateless Data Broker (zero local Raft/redb state).
+        #[arg(long)]
+        controller_addrs: Option<String>,
         /// Enable Mode A (Shared-S3 Sync Group-Commit, RPO=0): wait for S3 PUT + MetaStore commit before ACKing Produce.
         #[arg(long, default_value_t = false)]
         sync_s3_acks: bool,
@@ -272,6 +276,7 @@ async fn async_main() -> Result<()> {
             raft_dir,
             raft_bootstrap,
             raft_token,
+            controller_addrs,
             sync_s3_acks,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
@@ -311,10 +316,12 @@ async fn async_main() -> Result<()> {
                     None
                 };
 
-            // Optional multi-broker persistent openraft metadata controller mode.
-            let cluster_store: Option<Arc<NetworkRaftMetaStore>> = if let Some(rlisten) =
-                raft_listen
-            {
+            // Optional multi-broker cluster mode:
+            //   1. `--raft-listen`: persistent 3-node openraft Metadata Controller (+ Data Broker).
+            //   2. `--controller-addrs`: 100% stateless Data Broker (zero Raft/redb state;
+            //      auto-rebalances on join and gracefully drains on SIGTERM/Ctrl-C).
+            let mut stateless_handle: Option<Arc<StatelessClusterMetaStore>> = None;
+            let cluster_store: Option<Arc<dyn ClusterMeta>> = if let Some(rlisten) = raft_listen {
                 let mut peers_map = std::collections::BTreeMap::<NodeId, String>::new();
                 let mut openraft_nodes =
                     std::collections::BTreeMap::<NodeId, openraft::BasicNode>::new();
@@ -363,9 +370,10 @@ async fn async_main() -> Result<()> {
                 let raft = openraft::Raft::new(node_id, cfg, net, log_store, sm.clone()).await?;
                 let hb = HeartbeatTracker::default();
                 let raft_listener = TcpListener::bind(rlisten).await?;
-                tokio::spawn(serve_raft_rpc_with_heartbeats(
+                tokio::spawn(serve_raft_rpc_full(
                     raft_listener,
                     raft.clone(),
+                    sm.clone(),
                     raft_token.clone(),
                     hb.clone(),
                 ));
@@ -390,7 +398,39 @@ async fn async_main() -> Result<()> {
                     .register_self(adv_host.clone(), adv_port, rlisten.to_string())
                     .await?;
                 net_meta.spawn_background_loops();
-                Some(net_meta)
+                Some(net_meta as Arc<dyn ClusterMeta>)
+            } else if let Some(addrs_str) = controller_addrs {
+                if broker_id <= 0 {
+                    anyhow::bail!(
+                        "--broker-id must be >= 1 when joining as a stateless Data Broker via --controller-addrs"
+                    );
+                }
+                let controllers: Vec<String> = addrs_str
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                let incarnation_id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64);
+                let stateless = Arc::new(StatelessClusterMetaStore::new(
+                    broker_id,
+                    incarnation_id,
+                    controllers,
+                    raft_token,
+                    Duration::from_secs(3),
+                )?);
+                stateless
+                    .register_self(adv_host.clone(), adv_port, true)
+                    .await?;
+                stateless.spawn_background_loops();
+                tracing::info!(
+                    broker_id,
+                    "joined cluster as 100% stateless Data Broker (auto-rebalanced)"
+                );
+                stateless_handle = Some(Arc::clone(&stateless));
+                Some(stateless as Arc<dyn ClusterMeta>)
             } else {
                 None
             };
@@ -446,6 +486,7 @@ async fn async_main() -> Result<()> {
                 }
             }
             let listener = TcpListener::bind(listen).await?;
+            let storage_for_drain = storage.clone();
             let mut broker = BorgesBroker::new(
                 BrokerConfig {
                     listen_addr: listen,
@@ -457,7 +498,25 @@ async fn async_main() -> Result<()> {
             if let Some(cluster) = cluster_store {
                 broker = broker.with_cluster(cluster);
             }
-            broker.serve(listener).await?;
+            if let Some(stateless) = stateless_handle {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                tokio::select! {
+                    res = broker.serve(listener) => res?,
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!(broker_id, "SIGINT received; flushing S3 and draining stateless Data Broker");
+                        let _ = storage_for_drain.flush_streamsets().await;
+                        let _ = stateless.drain_self().await;
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!(broker_id, "SIGTERM received; flushing S3 and draining stateless Data Broker");
+                        let _ = storage_for_drain.flush_streamsets().await;
+                        let _ = stateless.drain_self().await;
+                    }
+                }
+            } else {
+                broker.serve(listener).await?;
+            }
         }
         Command::BenchWal {
             wal_mode,
