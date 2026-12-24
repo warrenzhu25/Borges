@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_proto::build_single_record_batch;
-use borges_storage::StorageManager;
+use borges_storage::{FileMetaStore, StorageManager};
 use borges_wal::{WalBackend, WalMode};
 use clap::{Parser, Subcommand, ValueEnum};
+use object_store::local::LocalFileSystem;
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
@@ -49,6 +51,12 @@ enum Command {
         wal_path: PathBuf,
         #[arg(long, value_enum, default_value = "auto")]
         wal_mode: CliWalMode,
+        /// Optional shared object-store directory for multi-partition Streamset tiering.
+        #[arg(long)]
+        object_store_dir: Option<PathBuf>,
+        /// Optional shared metadata JSON path (used together with `--object-store-dir`).
+        #[arg(long)]
+        meta_path: Option<PathBuf>,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -78,9 +86,26 @@ async fn main() -> Result<()> {
             listen,
             wal_path,
             wal_mode,
+            object_store_dir,
+            meta_path,
         } => {
             let wal = WalBackend::open(&wal_path, wal_mode.into())?;
-            let storage = StorageManager::new(wal);
+            let storage = match object_store_dir {
+                Some(dir) => {
+                    std::fs::create_dir_all(&dir)?;
+                    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
+                    let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.json"));
+                    let meta = Arc::new(FileMetaStore::open(meta_file)?);
+                    StorageManager::with_shared_storage(
+                        wal,
+                        store,
+                        meta,
+                        8 * 1024 * 1024,
+                        Duration::from_millis(250),
+                    )
+                }
+                None => StorageManager::new(wal),
+            };
             let listener = TcpListener::bind(listen).await?;
             let broker = BorgesBroker::new(
                 BrokerConfig {

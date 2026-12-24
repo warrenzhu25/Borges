@@ -1,0 +1,204 @@
+//! Multi-partition Streamset flusher.
+//!
+//! Coalesces committed Kafka `RecordBatch`es from multiple partitions into a single
+//! immutable object in `ObjectStore` (`streamsets/seg-{id:016x}.bst`), minimizing
+//! S3 PUT calls and enabling zero-data-movement broker failover.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use bytes::{Bytes, BytesMut};
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, PutPayload};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, warn};
+
+use crate::meta::{MetaStore, SegmentCommit, SegmentEntry};
+
+#[derive(Debug, Clone)]
+pub struct PendingBatch {
+    pub topic: String,
+    pub partition: i32,
+    pub lease_epoch: u64,
+    pub base_offset: i64,
+    pub next_offset: i64,
+    pub payload: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlushStats {
+    pub object_key: Option<String>,
+    pub partitions_flushed: usize,
+    pub bytes_flushed: usize,
+}
+
+enum FlusherCmd {
+    Enqueue(PendingBatch),
+    FlushNow(oneshot::Sender<Result<FlushStats>>),
+}
+
+/// Handle to the shared multi-partition `StreamsetFlusher` task.
+#[derive(Clone)]
+pub struct StreamsetFlusher {
+    tx: mpsc::Sender<FlusherCmd>,
+}
+
+impl StreamsetFlusher {
+    pub fn spawn(
+        store: Arc<dyn ObjectStore>,
+        meta: Arc<dyn MetaStore>,
+        max_bytes: usize,
+        flush_interval: Duration,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(4096);
+        tokio::spawn(flusher_loop(store, meta, max_bytes, flush_interval, rx));
+        Self { tx }
+    }
+
+    pub async fn enqueue(&self, batch: PendingBatch) -> Result<()> {
+        self.tx
+            .send(FlusherCmd::Enqueue(batch))
+            .await
+            .map_err(|_| anyhow::anyhow!("StreamsetFlusher task stopped"))
+    }
+
+    pub async fn flush_now(&self) -> Result<FlushStats> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(FlusherCmd::FlushNow(reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("StreamsetFlusher task stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("StreamsetFlusher dropped flush reply"))?
+    }
+}
+
+async fn flusher_loop(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<dyn MetaStore>,
+    max_bytes: usize,
+    flush_interval: Duration,
+    mut rx: mpsc::Receiver<FlusherCmd>,
+) {
+    let mut pending: Vec<PendingBatch> = Vec::new();
+    let mut pending_bytes = 0usize;
+    let mut ticker = tokio::time::interval(flush_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            maybe_cmd = rx.recv() => {
+                match maybe_cmd {
+                    Some(FlusherCmd::Enqueue(batch)) => {
+                        pending_bytes += batch.payload.len();
+                        pending.push(batch);
+                        if pending_bytes >= max_bytes {
+                            if let Err(e) = flush_pending(&store, &meta, &mut pending).await {
+                                warn!(error = %e, "Streamset flush failed");
+                            }
+                            pending_bytes = 0;
+                        }
+                    }
+                    Some(FlusherCmd::FlushNow(reply)) => {
+                        let res = flush_pending(&store, &meta, &mut pending).await;
+                        pending_bytes = 0;
+                        let _ = reply.send(res);
+                    }
+                    None => {
+                        // Graceful shutdown: flush any remaining batches.
+                        if !pending.is_empty() {
+                            let _ = flush_pending(&store, &meta, &mut pending).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if !pending.is_empty() {
+                    if let Err(e) = flush_pending(&store, &meta, &mut pending).await {
+                        warn!(error = %e, "periodic Streamset flush failed");
+                    }
+                    pending_bytes = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Groups pending batches by `(topic, partition)` so each partition's records
+/// are contiguous inside the immutable Streamset object, writes ONE object to
+/// `ObjectStore`, and commits all segment entries atomically to `MetaStore`.
+async fn flush_pending(
+    store: &Arc<dyn ObjectStore>,
+    meta: &Arc<dyn MetaStore>,
+    pending: &mut Vec<PendingBatch>,
+) -> Result<FlushStats> {
+    if pending.is_empty() {
+        return Ok(FlushStats {
+            object_key: None,
+            partitions_flushed: 0,
+            bytes_flushed: 0,
+        });
+    }
+
+    let batches = std::mem::take(pending);
+    let mut grouped: BTreeMap<(String, i32), Vec<PendingBatch>> = BTreeMap::new();
+    for b in batches {
+        grouped
+            .entry((b.topic.clone(), b.partition))
+            .or_default()
+            .push(b);
+    }
+
+    let seg_id = meta.next_streamset_id()?;
+    let object_key = format!("streamsets/seg-{seg_id:016x}.bst");
+    let mut buf = BytesMut::new();
+    let mut commits = Vec::with_capacity(grouped.len());
+
+    for ((topic, partition), mut part_batches) in grouped {
+        part_batches.sort_by_key(|b| b.base_offset);
+        let lease_epoch = part_batches.last().unwrap().lease_epoch;
+        let base_offset = part_batches.first().unwrap().base_offset;
+        let next_offset = part_batches.last().unwrap().next_offset;
+        let byte_offset = buf.len() as u64;
+        for b in &part_batches {
+            buf.extend_from_slice(&b.payload);
+        }
+        let byte_len = buf.len() as u64 - byte_offset;
+        commits.push(SegmentCommit {
+            topic,
+            partition,
+            expected_epoch: lease_epoch,
+            entry: SegmentEntry {
+                base_offset,
+                next_offset,
+                object_key: object_key.clone(),
+                byte_offset,
+                byte_len,
+            },
+        });
+    }
+
+    let total_bytes = buf.len();
+    let partitions_flushed = commits.len();
+    let path = ObjectPath::from(object_key.as_str());
+    store
+        .put(&path, PutPayload::from_bytes(buf.freeze()))
+        .await?;
+    meta.commit_streamset(&commits)?;
+
+    debug!(
+        object_key = %object_key,
+        partitions = partitions_flushed,
+        bytes = total_bytes,
+        "flushed multi-partition Streamset"
+    );
+
+    Ok(FlushStats {
+        object_key: Some(object_key),
+        partitions_flushed,
+        bytes_flushed: total_bytes,
+    })
+}

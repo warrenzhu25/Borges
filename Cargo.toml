@@ -20,6 +20,9 @@ crossbeam-channel = "0.5"
 io-uring = "0.7"
 kafka-protocol = "0.17"
 libc = "0.2"
+object_store = { version = "0.12", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

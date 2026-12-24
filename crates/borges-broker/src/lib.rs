@@ -453,4 +453,205 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// Validates Technical Bet #2 (zero-data-movement stateless broker takeover):
+    /// 1. Broker A accepts Kafka Produces across 4 partitions and flushes them into
+    ///    ONE immutable multi-partition Streamset object in shared ObjectStore.
+    /// 2. Broker A is killed and its entire local WAL directory is deleted.
+    /// 3. Brand-new Broker B starts with an empty local disk, takes over all 4
+    ///    partitions in milliseconds, serves every historical RecordBatch from offset 0
+    ///    via ObjectStore byte-range reads, accepts new Produces seamlessly, and
+    ///    fences out Broker A's stale `lease_epoch`.
+    #[tokio::test]
+    async fn stateless_broker_takeover_without_data_migration() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use borges_storage::{FileMetaStore, MetaError, MetaStore, SegmentCommit, SegmentEntry};
+        use object_store::local::LocalFileSystem;
+
+        let root = std::env::temp_dir().join(format!("borges-takeover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join("object_store");
+        let meta_path = root.join("meta.json");
+        let wal_a_dir = root.join("broker_a");
+        let wal_b_dir = root.join("broker_b");
+        std::fs::create_dir_all(&obj_dir)?;
+
+        let store_a = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta_a = Arc::new(FileMetaStore::open(&meta_path)?);
+        let wal_a = WalBackend::open(wal_a_dir.join("broker.wal"), WalMode::Auto)?;
+        let storage_a = StorageManager::with_shared_storage(
+            wal_a,
+            store_a,
+            Arc::clone(&meta_a) as Arc<dyn MetaStore>,
+            8 * 1024 * 1024,
+            Duration::from_secs(60), // manual flush for deterministic single-object test
+        );
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_a = listener_a.local_addr()?;
+        let broker_a = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr_a,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr_a.port() as i32,
+            },
+            storage_a.clone(),
+        );
+        let task_a = tokio::spawn(async move { broker_a.serve(listener_a).await });
+
+        // Produce 50 batches to each of 4 partitions (200 batches total) over Kafka TCP.
+        let mut client_a = TcpStream::connect(addr_a).await?;
+        let _ = client_a.set_nodelay(true);
+        let mut corr = 1i32;
+        for pid in 0..4i32 {
+            for seq in 0..50i64 {
+                let payload = format!("p{pid}-msg-{seq:03}");
+                let batch = build_single_record_batch(0, b"k", payload.as_bytes());
+                let req = ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("orders")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(pid)
+                                    .with_records(Some(batch)),
+                            ]),
+                    ]);
+                let resp: ProduceResponse =
+                    round_trip(&mut client_a, ApiKey::Produce, 9, corr, &req).await?;
+                corr += 1;
+                let p = &resp.responses[0].partition_responses[0];
+                assert_eq!(p.error_code, 0);
+                assert_eq!(p.base_offset, seq);
+            }
+        }
+
+        // Flush all 4 partitions into ONE immutable Streamset object.
+        let flush_stats = storage_a.flush_streamsets().await?;
+        assert!(flush_stats.object_key.is_some());
+        assert_eq!(flush_stats.partitions_flushed, 4);
+        let stale_epoch_p0 = meta_a.get_partition_meta("orders", 0)?.lease_epoch;
+        assert_eq!(stale_epoch_p0, 1);
+
+        // Simulate catastrophic Broker A crash + complete local disk loss.
+        drop(client_a);
+        task_a.abort();
+        drop(storage_a);
+        std::fs::remove_dir_all(&wal_a_dir)?;
+
+        // Start brand-new stateless Broker B with an empty local WAL directory.
+        let takeover_start = Instant::now();
+        let store_b = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta_b = Arc::new(FileMetaStore::open(&meta_path)?);
+        let wal_b = WalBackend::open(wal_b_dir.join("broker.wal"), WalMode::Auto)?;
+        let storage_b = StorageManager::with_shared_storage(
+            wal_b,
+            store_b,
+            Arc::clone(&meta_b) as Arc<dyn MetaStore>,
+            8 * 1024 * 1024,
+            Duration::from_secs(60),
+        );
+        let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_b = listener_b.local_addr()?;
+        let broker_b = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr_b,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr_b.port() as i32,
+            },
+            storage_b.clone(),
+        );
+        let task_b = tokio::spawn(async move { broker_b.serve(listener_b).await });
+
+        let mut client_b = TcpStream::connect(addr_b).await?;
+        let _ = client_b.set_nodelay(true);
+
+        // Fetch from offset 0 on all 4 partitions via Broker B (cold byte-range ObjectStore read).
+        for pid in 0..4i32 {
+            let fetch_req = FetchRequest::default()
+                .with_max_wait_ms(100)
+                .with_min_bytes(1)
+                .with_max_bytes(4 * 1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("orders")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(pid)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(4 * 1024 * 1024),
+                        ]),
+                ]);
+            let fetch_resp: FetchResponse =
+                round_trip(&mut client_b, ApiKey::Fetch, 12, corr, &fetch_req).await?;
+            corr += 1;
+            let p = &fetch_resp.responses[0].partitions[0];
+            assert_eq!(p.error_code, 0);
+            assert_eq!(p.high_watermark, 50);
+            let raw = p.records.as_ref().unwrap();
+            assert!(!raw.is_empty());
+            assert_eq!(record_batch_base_offset(raw), Some(0));
+            // Verify expected payload bytes are intact inside the fetched RecordBatches.
+            let expected_last = format!("p{pid}-msg-049");
+            assert!(
+                raw.windows(expected_last.len())
+                    .any(|w| w == expected_last.as_bytes()),
+                "missing last payload for partition {pid}"
+            );
+        }
+
+        // Produce a new batch on Broker B: offset must continue seamlessly at 50!
+        let new_batch = build_single_record_batch(0, b"k", b"after-takeover");
+        let prod_req = ProduceRequest::default()
+            .with_acks(-1)
+            .with_timeout_ms(5000)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("orders")))
+                    .with_partition_data(vec![
+                        PartitionProduceData::default()
+                            .with_index(0)
+                            .with_records(Some(new_batch)),
+                    ]),
+            ]);
+        let prod_resp: ProduceResponse =
+            round_trip(&mut client_b, ApiKey::Produce, 9, corr, &prod_req).await?;
+        let p0 = &prod_resp.responses[0].partition_responses[0];
+        assert_eq!(p0.error_code, 0);
+        assert_eq!(p0.base_offset, 50);
+
+        let takeover_ms = takeover_start.elapsed().as_millis();
+        assert!(
+            takeover_ms < 2000,
+            "expected fast stateless takeover (<2s), took {takeover_ms}ms"
+        );
+
+        // Verify fencing: Broker B bumped lease_epoch to 2, so stale Broker A (epoch 1) is rejected.
+        let new_epoch_p0 = meta_b.get_partition_meta("orders", 0)?.lease_epoch;
+        assert_eq!(new_epoch_p0, 2);
+        let stale_commit = meta_b.commit_streamset(&[SegmentCommit {
+            topic: "orders".into(),
+            partition: 0,
+            expected_epoch: stale_epoch_p0,
+            entry: SegmentEntry {
+                base_offset: 50,
+                next_offset: 51,
+                object_key: "streamsets/stale.bst".into(),
+                byte_offset: 0,
+                byte_len: 10,
+            },
+        }]);
+        assert!(matches!(
+            stale_commit,
+            Err(MetaError::StaleLeaseEpoch { .. })
+        ));
+
+        task_b.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
