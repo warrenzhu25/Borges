@@ -1,0 +1,226 @@
+//! Sans-I/O Kafka Wire Protocol helpers and zero-copy `RecordBatch` v2 patching.
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader};
+use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion};
+use thiserror::Error;
+
+/// Minimum byte length of a Kafka `RecordBatch` v2 header (baseOffset..recordsCount).
+pub const RECORD_BATCH_V2_HEADER_LEN: usize = 61;
+
+#[derive(Debug, Error)]
+pub enum ProtoError {
+    #[error("invalid RecordBatch: {0}")]
+    InvalidRecordBatch(String),
+    #[error("unsupported API key: {0}")]
+    UnsupportedApiKey(i16),
+    #[error("protocol decode error: {0}")]
+    Decode(String),
+    #[error("protocol encode error: {0}")]
+    Encode(String),
+}
+
+/// Inspects a raw Kafka `RecordBatch` v2 buffer (which may contain one or more
+/// concatenated batches) and patches `baseOffset` in-place starting from
+/// `first_offset`, returning `(patched_bytes, total_record_count)`.
+///
+/// Because `baseOffset` (bytes 0..8) is outside the CRC32C range (bytes 21..),
+/// no decompression or CRC recomputation is required.
+pub fn patch_record_batch_offsets(
+    raw: Bytes,
+    first_offset: i64,
+) -> Result<(Bytes, i64), ProtoError> {
+    if raw.is_empty() {
+        return Ok((raw, 0));
+    }
+    let mut buf = BytesMut::from(raw.as_ref());
+    let mut pos = 0usize;
+    let mut next_offset = first_offset;
+
+    while pos < buf.len() {
+        if buf.len() - pos < RECORD_BATCH_V2_HEADER_LEN {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "truncated header at offset {pos}: {} bytes remaining",
+                buf.len() - pos
+            )));
+        }
+        let batch_len = i32::from_be_bytes(buf[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let total_len = 12usize.saturating_add(batch_len);
+        if total_len < RECORD_BATCH_V2_HEADER_LEN || pos + total_len > buf.len() {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "invalid batch_len {batch_len} at offset {pos} (buf len {})",
+                buf.len()
+            )));
+        }
+        let magic = buf[pos + 16];
+        if magic != 2 {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "expected RecordBatch magic=2, got {magic}"
+            )));
+        }
+        let last_offset_delta = i32::from_be_bytes(buf[pos + 23..pos + 27].try_into().unwrap());
+        if last_offset_delta < 0 {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "negative last_offset_delta {last_offset_delta}"
+            )));
+        }
+        // Patch baseOffset (bytes 0..8) in-place without touching CRC.
+        buf[pos..pos + 8].copy_from_slice(&next_offset.to_be_bytes());
+        next_offset += i64::from(last_offset_delta) + 1;
+        pos += total_len;
+    }
+
+    Ok((buf.freeze(), next_offset - first_offset))
+}
+
+/// Decodes the Kafka `RequestHeader` from a framed payload (excluding the 4-byte length prefix).
+pub fn decode_request_header(buf: &mut Bytes) -> Result<(ApiKey, RequestHeader), ProtoError> {
+    if buf.len() < 4 {
+        return Err(ProtoError::Decode("frame shorter than 4 bytes".into()));
+    }
+    let api_key_raw = i16::from_be_bytes([buf[0], buf[1]]);
+    let api_version = i16::from_be_bytes([buf[2], buf[3]]);
+    let api_key =
+        ApiKey::try_from(api_key_raw).map_err(|_| ProtoError::UnsupportedApiKey(api_key_raw))?;
+    let header_version = api_key.request_header_version(api_version);
+    let header = RequestHeader::decode(buf, header_version)
+        .map_err(|e| ProtoError::Decode(e.to_string()))?;
+    Ok((api_key, header))
+}
+
+/// Encodes a Kafka response with its 4-byte big-endian length prefix and `ResponseHeader`.
+pub fn encode_response<R: Encodable + HeaderVersion>(
+    correlation_id: i32,
+    api_version: i16,
+    response: &R,
+) -> Result<Bytes, ProtoError> {
+    let header_version = R::header_version(api_version);
+    let header = ResponseHeader::default().with_correlation_id(correlation_id);
+    let mut out = BytesMut::with_capacity(128);
+    // Reserve 4 bytes for the frame length prefix.
+    out.put_i32(0);
+    header
+        .encode(&mut out, header_version)
+        .map_err(|e| ProtoError::Encode(e.to_string()))?;
+    response
+        .encode(&mut out, api_version)
+        .map_err(|e| ProtoError::Encode(e.to_string()))?;
+    let payload_len = (out.len() - 4) as i32;
+    out[0..4].copy_from_slice(&payload_len.to_be_bytes());
+    Ok(out.freeze())
+}
+
+/// Builds a minimal valid `RecordBatch` v2 containing a single uncompressed record
+/// (useful for tests and built-in benchmarks).
+pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> Bytes {
+    // Encode single v2 Record:
+    // length(varint), attributes(1B), timestampDelta(varint=0), offsetDelta(varint=0),
+    // keyLen(varint), key, valLen(varint), val, headersCount(varint=0)
+    let mut rec_body = BytesMut::new();
+    rec_body.put_u8(0); // attributes
+    put_varint(&mut rec_body, 0); // timestampDelta
+    put_varint(&mut rec_body, 0); // offsetDelta
+    put_varint(&mut rec_body, key.len() as i64);
+    rec_body.put_slice(key);
+    put_varint(&mut rec_body, value.len() as i64);
+    rec_body.put_slice(value);
+    put_varint(&mut rec_body, 0); // headersCount
+
+    let mut rec = BytesMut::new();
+    put_varint(&mut rec, rec_body.len() as i64);
+    rec.put_slice(&rec_body);
+
+    // Build CRC-covered body (attributes..end)
+    let mut crc_body = BytesMut::with_capacity(40 + rec.len());
+    crc_body.put_i16(0); // attributes (uncompressed)
+    crc_body.put_i32(0); // lastOffsetDelta (1 record -> delta 0)
+    crc_body.put_i64(0); // baseTimestamp
+    crc_body.put_i64(0); // maxTimestamp
+    crc_body.put_i64(-1); // producerId
+    crc_body.put_i16(-1); // producerEpoch
+    crc_body.put_i32(-1); // baseSequence
+    crc_body.put_i32(1); // recordsCount = 1
+    crc_body.put_slice(&rec);
+
+    let crc = crc32c_sw(&crc_body);
+
+    let batch_len = (4 + 1 + 4 + crc_body.len()) as i32;
+    let mut out = BytesMut::with_capacity(12 + batch_len as usize);
+    out.put_i64(base_offset);
+    out.put_i32(batch_len);
+    out.put_i32(0); // partitionLeaderEpoch
+    out.put_u8(2); // magic = 2
+    out.put_u32(crc);
+    out.put_slice(&crc_body);
+    out.freeze()
+}
+
+/// Reads the `baseOffset` of a `RecordBatch` v2.
+pub fn record_batch_base_offset(raw: &[u8]) -> Option<i64> {
+    if raw.len() < 8 {
+        return None;
+    }
+    Some(i64::from_be_bytes(raw[0..8].try_into().ok()?))
+}
+
+fn put_varint(buf: &mut BytesMut, val: i64) {
+    let mut zigzag = ((val << 1) ^ (val >> 63)) as u64;
+    loop {
+        let mut byte = (zigzag & 0x7f) as u8;
+        zigzag >>= 7;
+        if zigzag != 0 {
+            byte |= 0x80;
+        }
+        buf.put_u8(byte);
+        if zigzag == 0 {
+            break;
+        }
+    }
+}
+
+/// Standard Castagnoli CRC32C (used by Kafka RecordBatch v2).
+fn crc32c_sw(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+/// Reads a single 4-byte length-prefixed frame from `buf` if complete.
+pub fn try_split_frame(buf: &mut BytesMut) -> Option<Bytes> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let len = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if len < 0 || buf.len() < 4 + len as usize {
+        return None;
+    }
+    buf.advance(4);
+    Some(buf.split_to(len as usize).freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_offsets_preserves_crc_and_counts_records() {
+        let b1 = build_single_record_batch(0, b"k1", b"hello");
+        let b2 = build_single_record_batch(0, b"k2", b"world");
+        let mut combined = BytesMut::new();
+        combined.put_slice(&b1);
+        combined.put_slice(&b2);
+
+        let (patched, count) = patch_record_batch_offsets(combined.freeze(), 100).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(record_batch_base_offset(&patched[..b1.len()]), Some(100));
+        assert_eq!(record_batch_base_offset(&patched[b1.len()..]), Some(101));
+        // CRC bytes (17..21) must remain identical.
+        assert_eq!(&patched[17..21], &b1[17..21]);
+    }
+}

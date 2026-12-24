@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/borges-proto",
+    "crates/borges-wal",
+    "crates/borges-storage",
+    "crates/borges-broker",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+io-uring = "0.7"
+kafka-protocol = "0.17"
+libc = "0.2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+borges-proto = { path = "crates/borges-proto" }
+borges-wal = { path = "crates/borges-wal" }
+borges-storage = { path = "crates/borges-storage" }
