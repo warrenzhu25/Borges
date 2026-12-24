@@ -307,12 +307,14 @@ name = "borges-broker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "borges-lakehouse",
  "borges-proto",
  "borges-storage",
  "borges-wal",
  "bytes",
  "clap",
+ "futures",
  "kafka-protocol",
  "object_store",
  "tokio",

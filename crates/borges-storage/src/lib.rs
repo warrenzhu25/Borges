@@ -8,7 +8,7 @@
 pub mod meta;
 pub mod streamset;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -37,6 +37,10 @@ pub trait ColdReader: Send + Sync {
         max_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>>;
 }
+
+/// Default per-partition in-memory `TailCache` budget (4 MiB).
+/// Once exceeded, oldest batches are evicted when shared object storage is enabled.
+pub const DEFAULT_TAIL_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StoredBatch {
@@ -92,6 +96,7 @@ impl PartitionHandle {
         meta_store: Option<Arc<dyn MetaStore>>,
         flusher: Option<StreamsetFlusher>,
         cold_reader: Option<Arc<dyn ColdReader>>,
+        max_tail_cache_bytes: usize,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(partition_actor_loop(
@@ -103,6 +108,7 @@ impl PartitionHandle {
             meta_store,
             flusher,
             cold_reader,
+            max_tail_cache_bytes,
             rx,
         ));
         Self { tx }
@@ -153,12 +159,14 @@ async fn partition_actor_loop(
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
+    max_tail_cache_bytes: usize,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
     let lease_epoch = initial_meta.lease_epoch;
     let mut next_offset: i64 = initial_meta.next_offset;
-    let mut tail_cache: Vec<StoredBatch> = Vec::new();
+    let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
+    let mut tail_cache_bytes: usize = 0;
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -168,7 +176,8 @@ async fn partition_actor_loop(
                         Ok(wal_res) => {
                             let base_offset = next_offset;
                             next_offset += count;
-                            tail_cache.push(StoredBatch {
+                            tail_cache_bytes += patched.len();
+                            tail_cache.push_back(StoredBatch {
                                 base_offset,
                                 next_offset,
                                 payload: patched.clone(),
@@ -184,6 +193,16 @@ async fn partition_actor_loop(
                                         payload: patched,
                                     })
                                     .await;
+                                // Evict oldest batches beyond memory budget when shared
+                                // object storage is enabled (evicted reads fall back to ObjectStore).
+                                while tail_cache_bytes > max_tail_cache_bytes
+                                    && tail_cache.len() > 1
+                                {
+                                    if let Some(evicted) = tail_cache.pop_front() {
+                                        tail_cache_bytes =
+                                            tail_cache_bytes.saturating_sub(evicted.payload.len());
+                                    }
+                                }
                             }
                             Ok(ProduceResult {
                                 base_offset,
@@ -224,7 +243,7 @@ async fn partition_actor_loop(
                         .as_ref()
                         .and_then(|m| m.get_partition_meta(&topic, partition).ok())
                         .and_then(|m| m.segments.first().map(|s| s.base_offset));
-                    let earliest_tail = tail_cache.first().map(|b| b.base_offset);
+                    let earliest_tail = tail_cache.front().map(|b| b.base_offset);
                     match (earliest_seg, earliest_tail) {
                         (Some(a), Some(b)) => a.min(b),
                         (Some(a), None) => a,
@@ -247,7 +266,7 @@ async fn fetch_records(
     fetch_offset: i64,
     max_bytes: usize,
     high_watermark: i64,
-    tail_cache: &[StoredBatch],
+    tail_cache: &VecDeque<StoredBatch>,
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
     cold_reader: Option<&Arc<dyn ColdReader>>,
@@ -258,7 +277,7 @@ async fn fetch_records(
     // 1. Warm tier: if `cursor` precedes the hot tail cache (e.g. cold read or freshly
     //    taken-over stateless broker), read matching segment byte ranges from ObjectStore.
     //    If a Streamset object was GC'd (`NotFound`), fall back to the Cold Parquet tier.
-    let tail_start = tail_cache.first().map_or(i64::MAX, |b| b.base_offset);
+    let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
     let mut need_cold_fallback = false;
     if cursor < tail_start
         && let (Some(store), Some(meta)) = (object_store, meta_store)
@@ -303,7 +322,7 @@ async fn fetch_records(
     // 3. Hot tier: append any remaining newer batches from the in-memory tail cache.
     if !tail_cache.is_empty() && cursor >= tail_start {
         let start_idx = tail_cache.partition_point(|b| b.next_offset <= cursor);
-        for batch in &tail_cache[start_idx..] {
+        for batch in tail_cache.iter().skip(start_idx) {
             if !out.is_empty() && out.len() + batch.payload.len() > max_bytes {
                 break;
             }
@@ -328,6 +347,7 @@ pub struct StorageManager {
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
+    max_tail_cache_bytes: usize,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
@@ -342,6 +362,7 @@ impl StorageManager {
             meta_store: None,
             flusher: None,
             cold_reader: None,
+            max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -368,9 +389,16 @@ impl StorageManager {
             meta_store: Some(meta_store),
             flusher: Some(flusher),
             cold_reader: None,
+            max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Configures the per-partition in-memory `TailCache` byte budget.
+    pub fn with_max_tail_cache_bytes(mut self, bytes: usize) -> Self {
+        self.max_tail_cache_bytes = bytes;
+        self
     }
 
     /// Attaches a cold-tier Parquet reader for transparent 3-tier Kafka `Fetch`.
@@ -490,6 +518,7 @@ impl StorageManager {
             self.meta_store.clone(),
             self.flusher.clone(),
             self.cold_reader.clone(),
+            self.max_tail_cache_bytes,
         );
         parts[pid] = Some(handle.clone());
         Some(handle)

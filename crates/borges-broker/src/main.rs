@@ -91,6 +91,8 @@ enum Command {
         #[arg(long, default_value_t = false)]
         concurrent_compaction: bool,
     },
+    /// Run adversarial breaking-point benchmarks (partition fan-out, mixed-size HOL, S3 RTT brownout, metadata O(N) storm).
+    BenchAdversarial,
 }
 
 #[tokio::main]
@@ -174,6 +176,9 @@ async fn main() -> Result<()> {
                 concurrent_compaction,
             )
             .await?;
+        }
+        Command::BenchAdversarial => {
+            run_adversarial_suite().await?;
         }
     }
     Ok(())
@@ -274,6 +279,341 @@ async fn run_wal_bench(
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Generates high-entropy pseudo-random bytes so compression/dedup cannot cheat.
+fn high_entropy_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = vec![0u8; len];
+    for b in &mut out {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xff) as u8;
+    }
+    out
+}
+
+async fn run_adversarial_suite() -> Result<()> {
+    println!("==================================================================");
+    println!("  Borges Adversarial Benchmark Suite (Finding Breaking Points)");
+    println!("==================================================================\n");
+
+    // ------------------------------------------------------------------
+    // Scenario 1: Partition Fan-Out Scaling (10 -> 200 -> 1000 partitions, 256B small msgs)
+    // ------------------------------------------------------------------
+    println!("[Scenario 1] Partition Fan-Out Scaling (256B high-entropy msgs, io_uring WAL)");
+    for num_parts in [10usize, 200, 1000] {
+        let dir =
+            std::env::temp_dir().join(format!("borges-adv-s1-{num_parts}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal = WalBackend::open(dir.join("s1.wal"), WalMode::Auto)?;
+        let storage = StorageManager::new(wal);
+        storage
+            .create_topic("fanout".into(), num_parts as i32)
+            .await;
+
+        let ops_per_part = (4000 / num_parts).max(4);
+        let mut handles = Vec::with_capacity(num_parts);
+        let start = Instant::now();
+        for pid in 0..num_parts {
+            let part = storage
+                .get_or_create_partition("fanout", pid as i32)
+                .await
+                .unwrap();
+            let payload = high_entropy_bytes(256, pid as u64 + 1);
+            let batch = build_single_record_batch(0, b"k", &payload);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(ops_per_part);
+                for _ in 0..ops_per_part {
+                    let t0 = Instant::now();
+                    let _ = part.produce(batch.clone()).await.unwrap();
+                    lats.push(t0.elapsed().as_micros() as u64);
+                }
+                lats
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.await?);
+        }
+        let elapsed = start.elapsed();
+        all.sort_unstable();
+        let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+        println!(
+            "  partitions={num_parts:<4} ops={:<5} thrpt={:>7.0} ops/s | p50={:>6}us p99={:>7}us p99.9={:>7}us",
+            all.len(),
+            all.len() as f64 / elapsed.as_secs_f64(),
+            pct(&all, 0.50),
+            pct(&all, 0.99),
+            pct(&all, 0.999)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!();
+
+    // ------------------------------------------------------------------
+    // Scenario 2: Mixed Size HOL Blocking (1 MiB jumbo writers + 256B SLA writers)
+    // ------------------------------------------------------------------
+    println!("[Scenario 2] Mixed-Size Head-of-Line Blocking (1 MiB jumbo vs 256B SLA tenant)");
+    {
+        let dir = std::env::temp_dir().join(format!("borges-adv-s2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal = WalBackend::open(dir.join("s2.wal"), WalMode::Auto)?;
+        let storage = StorageManager::new(wal);
+        storage.create_topic("mixed".into(), 8).await;
+
+        let jumbo_batch = build_single_record_batch(0, b"j", &high_entropy_bytes(1024 * 1024, 7));
+        let small_batch = build_single_record_batch(0, b"s", &high_entropy_bytes(256, 9));
+
+        // Baseline: 4 small SLA writers alone (no jumbo noisy neighbor)
+        let mut base_handles = Vec::new();
+        for pid in 0..4i32 {
+            let part = storage.get_or_create_partition("mixed", pid).await.unwrap();
+            let b = small_batch.clone();
+            base_handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(200);
+                for _ in 0..200 {
+                    let t0 = Instant::now();
+                    let _ = part.produce(b.clone()).await.unwrap();
+                    lats.push(t0.elapsed().as_micros() as u64);
+                }
+                lats
+            }));
+        }
+        let mut base_lats = Vec::new();
+        for h in base_handles {
+            base_lats.extend(h.await?);
+        }
+        base_lats.sort_unstable();
+
+        // Contended: 4 small SLA writers + 2 jumbo 1 MiB noisy-neighbor writers
+        let mut jumbo_handles = Vec::new();
+        for pid in 4..6i32 {
+            let part = storage.get_or_create_partition("mixed", pid).await.unwrap();
+            let b = jumbo_batch.clone();
+            jumbo_handles.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    let _ = part.produce(b.clone()).await.unwrap();
+                }
+            }));
+        }
+        let mut small_handles = Vec::new();
+        for pid in 0..4i32 {
+            let part = storage.get_or_create_partition("mixed", pid).await.unwrap();
+            let b = small_batch.clone();
+            small_handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(200);
+                for _ in 0..200 {
+                    let t0 = Instant::now();
+                    let _ = part.produce(b.clone()).await.unwrap();
+                    lats.push(t0.elapsed().as_micros() as u64);
+                }
+                lats
+            }));
+        }
+        let mut contended_lats = Vec::new();
+        for h in small_handles {
+            contended_lats.extend(h.await?);
+        }
+        for h in jumbo_handles {
+            h.await?;
+        }
+        contended_lats.sort_unstable();
+        let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+        println!(
+            "  small-only baseline : p50={:>6}us  p99={:>7}us  p99.9={:>7}us",
+            pct(&base_lats, 0.50),
+            pct(&base_lats, 0.99),
+            pct(&base_lats, 0.999)
+        );
+        println!(
+            "  small + 1MiB jumbo  : p50={:>6}us  p99={:>7}us  p99.9={:>7}us  (p99.9 ratio={:.2}x)",
+            pct(&contended_lats, 0.50),
+            pct(&contended_lats, 0.99),
+            pct(&contended_lats, 0.999),
+            pct(&contended_lats, 0.999) as f64 / pct(&base_lats, 0.999).max(1) as f64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!();
+
+    // ------------------------------------------------------------------
+    // Scenario 3: High-RTT S3 Brownout (80ms PUT latency): Serial (1) vs Concurrent (8) Flusher
+    // ------------------------------------------------------------------
+    println!(
+        "[Scenario 3] High-RTT S3 Brownout (80ms PUT RTT): Serial (in_flight=1) vs Concurrent (in_flight=8)"
+    );
+    for max_in_flight in [1usize, 8] {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-adv-s3-{max_in_flight}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let obj_dir = dir.join("obj");
+        std::fs::create_dir_all(&obj_dir)?;
+        let inner_store = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let slow_store = Arc::new(SlowPutStore {
+            inner: inner_store,
+            put_delay: Duration::from_millis(80),
+        });
+        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(dir.join("meta.json"))?);
+        let flusher = borges_storage::StreamsetFlusher::spawn_with_concurrency(
+            slow_store,
+            Arc::clone(&meta),
+            1024 * 1024, // 1 MiB streamsets -> 16 uploads for 16 MiB
+            Duration::from_secs(60),
+            max_in_flight,
+        );
+        let epoch = meta.acquire_partition_lease("s3test", 0)?.lease_epoch;
+        let chunk = Bytes::from(high_entropy_bytes(256 * 1024, 42)); // 256 KiB each
+        let total_chunks = 64usize; // 16 MiB total -> 16 PUTs of 1 MiB
+        let start = Instant::now();
+        for i in 0..total_chunks as i64 {
+            flusher
+                .enqueue(borges_storage::PendingBatch {
+                    topic: "s3test".into(),
+                    partition: 0,
+                    lease_epoch: epoch,
+                    base_offset: i,
+                    next_offset: i + 1,
+                    payload: chunk.clone(),
+                })
+                .await?;
+        }
+        let _ = flusher.flush_now().await?;
+        let elapsed = start.elapsed();
+        let mb_s = 16.0 / elapsed.as_secs_f64();
+        println!(
+            "  max_in_flight={max_in_flight} | 16 MiB (16x 1MiB PUT @ 80ms RTT) in {:.2}s => {:>6.1} MiB/s",
+            elapsed.as_secs_f64(),
+            mb_s
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!();
+
+    // ------------------------------------------------------------------
+    // Scenario 4: Metadata Scale Storm (FileMetaStore JSON O(N) rewrite cliff)
+    // ------------------------------------------------------------------
+    println!("[Scenario 4] Metadata Scale Storm (JSON FileMetaStore O(N) commit latency cliff)");
+    {
+        let dir = std::env::temp_dir().join(format!("borges-adv-s4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let meta_path = dir.join("meta.json");
+        let meta = FileMetaStore::open(&meta_path)?;
+        let epoch = meta.acquire_partition_lease("metastorm", 0)?.lease_epoch;
+
+        for target_n in [100usize, 1000, 3000] {
+            let current = meta.get_partition_meta("metastorm", 0)?.segments.len();
+            let mut lats_us = Vec::new();
+            for i in current..target_n {
+                let t0 = Instant::now();
+                meta.commit_streamset(&[borges_storage::SegmentCommit {
+                    topic: "metastorm".into(),
+                    partition: 0,
+                    expected_epoch: epoch,
+                    entry: borges_storage::SegmentEntry {
+                        base_offset: i as i64,
+                        next_offset: i as i64 + 1,
+                        object_key: format!("streamsets/seg-{i:016x}.bst"),
+                        byte_offset: 0,
+                        byte_len: 1024,
+                    },
+                }])?;
+                if i >= target_n.saturating_sub(50) {
+                    lats_us.push(t0.elapsed().as_micros() as u64);
+                }
+            }
+            lats_us.sort_unstable();
+            let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+            let file_kb = std::fs::metadata(&meta_path)?.len() / 1024;
+            println!(
+                "  segments={target_n:<5} | meta.json={file_kb:>5} KiB | commit p50={:>6}us  p99={:>7}us",
+                pct(&lats_us, 0.50),
+                pct(&lats_us, 0.99)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    Ok(())
+}
+
+/// `ObjectStore` wrapper that injects fixed artificial RTT on `put_opts` to simulate real S3 latency.
+#[derive(Debug)]
+struct SlowPutStore {
+    inner: Arc<LocalFileSystem>,
+    put_delay: Duration,
+}
+
+impl std::fmt::Display for SlowPutStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlowPutStore({:?})", self.put_delay)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for SlowPutStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        tokio::time::sleep(self.put_delay).await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
 }
 
 async fn run_tcp_bench(

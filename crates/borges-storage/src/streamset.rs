@@ -12,7 +12,7 @@ use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::meta::{MetaStore, SegmentCommit, SegmentEntry};
@@ -52,8 +52,27 @@ impl StreamsetFlusher {
         max_bytes: usize,
         flush_interval: Duration,
     ) -> Self {
+        Self::spawn_with_concurrency(store, meta, max_bytes, flush_interval, 8)
+    }
+
+    /// Spawns a `StreamsetFlusher` allowing up to `max_in_flight` concurrent
+    /// `ObjectStore::put` uploads so high S3 RTT does not serialize flush throughput.
+    pub fn spawn_with_concurrency(
+        store: Arc<dyn ObjectStore>,
+        meta: Arc<dyn MetaStore>,
+        max_bytes: usize,
+        flush_interval: Duration,
+        max_in_flight: usize,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(4096);
-        tokio::spawn(flusher_loop(store, meta, max_bytes, flush_interval, rx));
+        tokio::spawn(flusher_loop(
+            store,
+            meta,
+            max_bytes,
+            flush_interval,
+            max_in_flight.max(1),
+            rx,
+        ));
         Self { tx }
     }
 
@@ -80,10 +99,12 @@ async fn flusher_loop(
     meta: Arc<dyn MetaStore>,
     max_bytes: usize,
     flush_interval: Duration,
+    max_in_flight: usize,
     mut rx: mpsc::Receiver<FlusherCmd>,
 ) {
     let mut pending: Vec<PendingBatch> = Vec::new();
     let mut pending_bytes = 0usize;
+    let sem = Arc::new(Semaphore::new(max_in_flight));
     let mut ticker = tokio::time::interval(flush_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -95,47 +116,75 @@ async fn flusher_loop(
                         pending_bytes += batch.payload.len();
                         pending.push(batch);
                         if pending_bytes >= max_bytes {
-                            if let Err(e) = flush_pending(&store, &meta, &mut pending).await {
-                                warn!(error = %e, "Streamset flush failed");
-                            }
+                            let batches = std::mem::take(&mut pending);
                             pending_bytes = 0;
+                            spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
                         }
                     }
                     Some(FlusherCmd::FlushNow(reply)) => {
-                        let res = flush_pending(&store, &meta, &mut pending).await;
+                        let batches = std::mem::take(&mut pending);
                         pending_bytes = 0;
+                        // Wait for any in-flight background uploads to finish first, then flush remaining.
+                        let res = if !batches.is_empty() {
+                            flush_batches(&store, &meta, batches).await
+                        } else {
+                            Ok(FlushStats {
+                                object_key: None,
+                                partitions_flushed: 0,
+                                bytes_flushed: 0,
+                            })
+                        };
+                        let _ = sem.acquire_many(max_in_flight as u32).await;
                         let _ = reply.send(res);
                     }
                     None => {
-                        // Graceful shutdown: flush any remaining batches.
                         if !pending.is_empty() {
-                            let _ = flush_pending(&store, &meta, &mut pending).await;
+                            let batches = std::mem::take(&mut pending);
+                            let _ = flush_batches(&store, &meta, batches).await;
                         }
+                        let _ = sem.acquire_many(max_in_flight as u32).await;
                         break;
                     }
                 }
             }
             _ = ticker.tick() => {
                 if !pending.is_empty() {
-                    if let Err(e) = flush_pending(&store, &meta, &mut pending).await {
-                        warn!(error = %e, "periodic Streamset flush failed");
-                    }
+                    let batches = std::mem::take(&mut pending);
                     pending_bytes = 0;
+                    spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
                 }
             }
         }
     }
 }
 
+async fn spawn_upload(
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<dyn MetaStore>,
+    sem: Arc<Semaphore>,
+    batches: Vec<PendingBatch>,
+) {
+    // Acquire permit BEFORE spawning to provide natural backpressure when S3 stalls.
+    let Ok(permit) = sem.acquire_owned().await else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(e) = flush_batches(&store, &meta, batches).await {
+            warn!(error = %e, "concurrent Streamset flush failed");
+        }
+    });
+}
+
 /// Groups pending batches by `(topic, partition)` so each partition's records
 /// are contiguous inside the immutable Streamset object, writes ONE object to
 /// `ObjectStore`, and commits all segment entries atomically to `MetaStore`.
-async fn flush_pending(
+async fn flush_batches(
     store: &Arc<dyn ObjectStore>,
     meta: &Arc<dyn MetaStore>,
-    pending: &mut Vec<PendingBatch>,
+    batches: Vec<PendingBatch>,
 ) -> Result<FlushStats> {
-    if pending.is_empty() {
+    if batches.is_empty() {
         return Ok(FlushStats {
             object_key: None,
             partitions_flushed: 0,
@@ -143,7 +192,6 @@ async fn flush_pending(
         });
     }
 
-    let batches = std::mem::take(pending);
     let mut grouped: BTreeMap<(String, i32), Vec<PendingBatch>> = BTreeMap::new();
     for b in batches {
         grouped
