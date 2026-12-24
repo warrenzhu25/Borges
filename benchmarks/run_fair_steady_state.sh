@@ -113,7 +113,7 @@ print_proc_metrics() {
   local rss hwm wbytes du_sz
   rss="$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
   hwm="$(awk '/VmHWM/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
-  wbytes="$(awk '/write_bytes/{print $2}' "/proc/$pid/io" 2>/dev/null || echo 0)"
+  wbytes="$(awk '/^write_bytes:/{print $2}' "/proc/$pid/io" 2>/dev/null || echo 0)"
   du_sz="$(du -sh "$dir" 2>/dev/null | awk '{print $1}' || echo 0)"
   echo "$label: VmRSS=${rss}KiB VmHWM=${hwm}KiB disk_write_bytes=${wbytes} data_dir=${du_sz}"
 }

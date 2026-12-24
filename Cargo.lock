@@ -392,9 +392,11 @@ name = "borges-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "borges-proto",
  "borges-wal",
  "bytes",
+ "futures",
  "object_store",
  "openraft",
  "redb",

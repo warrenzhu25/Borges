@@ -5,6 +5,7 @@
 //! tail cache; cold reads (and freshly taken-over stateless brokers) perform byte-range
 //! reads directly from `ObjectStore` using `MetaStore` segment pointers.
 
+pub mod chaos;
 pub mod meta;
 pub mod raft_meta;
 pub mod streamset;

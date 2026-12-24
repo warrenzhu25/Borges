@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 borges-proto.workspace = true
 borges-wal.workspace = true
+futures.workspace = true
 object_store.workspace = true
 openraft.workspace = true
 redb.workspace = true

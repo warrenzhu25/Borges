@@ -228,6 +228,9 @@ impl MetaStore for FileMetaStore {
             let meta = state.partitions.entry(key).or_default();
             meta.next_offset = meta.next_offset.max(c.entry.next_offset);
             meta.segments.push(c.entry.clone());
+            // Concurrent Streamset uploads may finish out of order under S3 retries;
+            // keep segments sorted by `base_offset` so sequential Fetch never skips a range.
+            meta.segments.sort_by_key(|s| s.base_offset);
         }
 
         self.save_state(&state)?;

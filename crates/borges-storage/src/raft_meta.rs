@@ -131,6 +131,7 @@ impl MetaStateData {
                     let meta = self.partitions.entry(key).or_default();
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
                     meta.segments.push(c.entry);
+                    meta.segments.sort_by_key(|s| s.base_offset);
                 }
                 MetaResponse::CommitResult(Ok(()))
             }

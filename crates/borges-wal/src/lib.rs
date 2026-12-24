@@ -162,51 +162,71 @@ const MAX_GROUP_COMMIT_REQS: usize = 512;
 /// Maximum byte payload coalesced into a single WAL group-commit flush.
 const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Fixed size of each preallocated / pre-zeroed WAL segment file (64 MiB).
-/// Rotating to a background-preallocated segment prevents ext4 `O_DIRECT|O_DSYNC`
-/// file-growth stalls (`jbd2` journal commits) in steady-state workloads > 64 MiB.
+/// Rotating across a fixed ring of pre-zeroed segments eliminates both ext4
+/// file-growth stalls and steady-state background zeroing write amplification.
 const WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// Number of 64 MiB segments in the recycled WAL ring (4 x 64 MiB = 256 MiB).
+const WAL_RING_SEGMENTS: u64 = 4;
 
-/// Background pre-allocator that keeps up to 2 pre-zeroed / preallocated 64 MiB
-/// WAL segments ready ahead of the hot write path for sub-microsecond rotation.
+/// Background pre-allocator and ring recycler for 64 MiB WAL segments.
+/// Pre-zeros up to `WAL_RING_SEGMENTS` segments once, then recycles rotated files
+/// in-place with zero additional zeroing (crash-safe via per-frame `generation` tags).
 struct RollingSegmentPool {
     ready_rx: Receiver<File>,
+    recycle_tx: Sender<File>,
 }
 
 impl RollingSegmentPool {
     fn spawn(base_path: PathBuf, sync_policy: SyncPolicy, direct_enabled: bool) -> Self {
-        let (tx, rx) = crossbeam_channel::bounded::<File>(2);
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<File>(WAL_RING_SEGMENTS as usize);
+        let (recycle_tx, recycle_rx) =
+            crossbeam_channel::bounded::<File>(WAL_RING_SEGMENTS as usize);
         let _ = std::thread::Builder::new()
             .name("borges-wal-segpool".into())
             .spawn(move || {
-                let mut seg_idx: u64 = 1;
-                loop {
+                // Phase 1: pre-zero remaining ring segments (1..WAL_RING_SEGMENTS).
+                for seg_idx in 1..WAL_RING_SEGMENTS {
                     let mut p = base_path.as_os_str().to_os_string();
                     p.push(format!(".seg{seg_idx:06}"));
                     let seg_path = PathBuf::from(p);
-                    match WalBackend::open_wal_file_with_direct(&seg_path, sync_policy, direct_enabled)
-                    {
+                    match WalBackend::open_wal_file_with_direct(
+                        &seg_path,
+                        sync_policy,
+                        direct_enabled,
+                    ) {
                         Ok(file) => {
-                            if tx.send(file).is_err() {
-                                // Worker dropped pool: remove unused preallocated tail file.
+                            if ready_tx.send(file).is_err() {
                                 let _ = std::fs::remove_file(&seg_path);
-                                break;
+                                return;
                             }
-                            seg_idx += 1;
                         }
                         Err(e) => {
                             warn!(error = %e, path = %seg_path.display(), "WAL segment pre-allocation failed");
-                            break;
+                            return;
                         }
                     }
                 }
+                // Phase 2: recycle already-written segments in a zero-WAF ring!
+                while let Ok(old_file) = recycle_rx.recv() {
+                    if ready_tx.send(old_file).is_err() {
+                        break;
+                    }
+                }
             });
-        Self { ready_rx: rx }
+        Self {
+            ready_rx,
+            recycle_tx,
+        }
     }
 
     fn next_segment(&self) -> Result<File> {
         self.ready_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("WAL rolling segment pool stopped"))
+    }
+
+    fn recycle(&self, old_file: File) {
+        let _ = self.recycle_tx.try_send(old_file);
     }
 }
 
@@ -533,29 +553,34 @@ impl WalBackend {
     }
 }
 
-/// Magic prefix for every CRC32C-protected WAL frame (`[magic:4][len:4][crc32c:4][payload]`).
+/// Magic prefix for every CRC32C-protected WAL frame
+/// (`[magic:4][len:4][crc32c:4][generation:4][payload]`).
 pub const WAL_FRAME_MAGIC: u32 = 0xB06E_5A01;
-/// Byte length of the WAL frame header (`magic` + `payload_len` + `crc32c`).
-pub const WAL_FRAME_HEADER_LEN: usize = 12;
+/// Byte length of the WAL frame header (`magic` + `payload_len` + `crc32c` + `generation`).
+pub const WAL_FRAME_HEADER_LEN: usize = 16;
 
-/// Appends a single CRC32C-protected WAL frame into `buf` and returns bytes written.
-fn append_wal_frame(buf: &mut AlignedBuf, payload: &[u8]) -> usize {
-    let crc = crc32c::crc32c(payload);
+/// Appends a single generation-tagged, CRC32C-protected WAL frame into `buf`.
+fn append_wal_frame(buf: &mut AlignedBuf, generation: u32, payload: &[u8]) -> usize {
+    let gen_bytes = generation.to_le_bytes();
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&gen_bytes), payload);
     let mut hdr = [0u8; WAL_FRAME_HEADER_LEN];
     hdr[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     hdr[8..12].copy_from_slice(&crc.to_le_bytes());
+    hdr[12..16].copy_from_slice(&gen_bytes);
     buf.extend_from_slice(&hdr);
     buf.extend_from_slice(payload);
     WAL_FRAME_HEADER_LEN + payload.len()
 }
 
-/// Scans a WAL file from offset 0, verifying frame magic and hardware CRC32C on every
-/// record, and stops cleanly at the first zeroed region or torn/corrupt tail write.
+/// Scans a WAL file from offset 0, verifying frame magic, generation continuity, and
+/// hardware CRC32C on every record, stopping cleanly at the first zeroed region,
+/// stale ring-wrap generation, or torn/corrupt tail write.
 pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
     let data = std::fs::read(path.as_ref())
         .with_context(|| format!("reading WAL file {}", path.as_ref().display()))?;
     let mut frames = Vec::new();
+    let mut expected_gen: Option<u32> = None;
     let mut pos = 0usize;
     while pos + WAL_FRAME_HEADER_LEN <= data.len() {
         let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
@@ -576,13 +601,24 @@ pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
         }
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        let gen_bytes: [u8; 4] = data[pos + 12..pos + 16].try_into().unwrap();
+        let frame_gen = u32::from_le_bytes(gen_bytes);
+        match expected_gen {
+            None => expected_gen = Some(frame_gen),
+            Some(g) if frame_gen != g => {
+                // Encountered older data from a previous ring-buffer wraparound: stop cleanly.
+                break;
+            }
+            _ => {}
+        }
         let end = pos + WAL_FRAME_HEADER_LEN + len;
         if end > data.len() {
             // Torn write at tail: stop cleanly.
             break;
         }
         let payload = &data[pos + WAL_FRAME_HEADER_LEN..end];
-        if crc32c::crc32c(payload) != expected_crc {
+        let computed = crc32c::crc32c_append(crc32c::crc32c(&gen_bytes), payload);
+        if computed != expected_crc {
             // Corrupt/torn payload: stop cleanly.
             break;
         }
@@ -606,6 +642,7 @@ fn pwritev_worker_loop(
         warn!("WAL seek failed: {e}");
     }
     let mut segment_base_offset: u64 = 0;
+    let mut generation: u32 = 1;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf = AlignedBuf::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
@@ -624,27 +661,35 @@ fn pwritev_worker_loop(
         }
         let batch_size = batch.len();
         let io_start = Instant::now();
+        let est_len: u64 = batch
+            .iter()
+            .map(|r| (WAL_FRAME_HEADER_LEN + r.data.len()) as u64)
+            .sum::<u64>()
+            .div_ceil(AlignedBuf::ALIGN as u64)
+            * AlignedBuf::ALIGN as u64;
+        if offset > 0
+            && offset + est_len > WAL_SEGMENT_BYTES
+            && let Ok(next_file) = pool.next_segment()
+        {
+            let old_file = std::mem::replace(&mut file, next_file);
+            pool.recycle(old_file);
+            segment_base_offset += offset;
+            offset = 0;
+            generation = generation.wrapping_add(1).max(1);
+            let _ = file.seek(SeekFrom::Start(0));
+        }
         let mut rel_offsets = Vec::with_capacity(batch_size);
         write_buf.clear();
         let mut rel = 0u64;
         for req in &batch {
             rel_offsets.push(rel);
-            let frame_len = append_wal_frame(&mut write_buf, &req.data);
+            let frame_len = append_wal_frame(&mut write_buf, generation, &req.data);
             rel += frame_len as u64;
         }
         if direct {
             write_buf.pad_to_sector();
         }
         let write_len = write_buf.len() as u64;
-        if offset > 0
-            && offset + write_len > WAL_SEGMENT_BYTES
-            && let Ok(next_file) = pool.next_segment()
-        {
-            segment_base_offset += offset;
-            offset = 0;
-            file = next_file;
-            let _ = file.seek(SeekFrom::Start(0));
-        }
         let write_start = offset;
         offset += write_len;
         let io_err = file
@@ -750,6 +795,7 @@ fn io_uring_worker_loop(
     const MAX_IN_FLIGHT_IOS: usize = 4;
     let mut fd = types::Fd(file.as_raw_fd());
     let mut segment_base_offset: u64 = 0;
+    let mut generation: u32 = 1;
     let want_sync =
         sync_policy == SyncPolicy::EveryBatch || (sync_policy == SyncPolicy::DirectSync && !direct);
     // For linked Write+Fsync (`EveryBatch`), keep QD=1 so fsync ordering is trivial;
@@ -793,45 +839,32 @@ fn io_uring_worker_loop(
             };
 
             let slot_idx = slots.iter().position(|s| !s.in_flight).unwrap();
-            let write_len = {
-                let slot = &mut slots[slot_idx];
-                slot.received_at = Instant::now();
-                slot.reqs.clear();
-                slot.buf.clear();
-                slot.err = None;
-
-                let mut drained_bytes = first.data.len();
-                let mut rel_off = 0u64;
-                let first_len = append_wal_frame(&mut slot.buf, &first.data);
-                slot.reqs.push((first, rel_off));
-                rel_off += first_len as u64;
-
-                while slot.reqs.len() < MAX_GROUP_COMMIT_REQS
-                    && drained_bytes < MAX_GROUP_COMMIT_BYTES
-                {
-                    match rx.try_recv() {
-                        Ok(req) => {
-                            drained_bytes += req.data.len();
-                            let flen = append_wal_frame(&mut slot.buf, &req.data);
-                            slot.reqs.push((req, rel_off));
-                            rel_off += flen as u64;
-                        }
-                        Err(crossbeam_channel::TryRecvError::Empty) => break,
-                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                            channel_closed = true;
-                            break;
-                        }
+            let mut raw_reqs: Vec<WriteReq> = Vec::with_capacity(64);
+            let mut drained_bytes = first.data.len();
+            raw_reqs.push(first);
+            while raw_reqs.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES {
+                match rx.try_recv() {
+                    Ok(req) => {
+                        drained_bytes += req.data.len();
+                        raw_reqs.push(req);
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
                     }
                 }
-                if direct {
-                    slot.buf.pad_to_sector();
-                }
-                slot.buf.len() as u64
-            };
+            }
+            let est_write_len = raw_reqs
+                .iter()
+                .map(|r| (WAL_FRAME_HEADER_LEN + r.data.len()) as u64)
+                .sum::<u64>()
+                .div_ceil(AlignedBuf::ALIGN as u64)
+                * AlignedBuf::ALIGN as u64;
 
-            // Rotate to next pre-zeroed 64 MiB segment BEFORE exceeding WAL_SEGMENT_BYTES.
+            // Rotate to next recycled/pre-zeroed 64 MiB segment BEFORE exceeding WAL_SEGMENT_BYTES.
             // Drain all in-flight I/Os on the current `fd` first so the kernel never sees a closed fd.
-            if offset > 0 && offset + write_len > WAL_SEGMENT_BYTES {
+            if offset > 0 && offset + est_write_len > WAL_SEGMENT_BYTES {
                 while in_flight_count > 0 {
                     if ring.submit_and_wait(1).is_err() {
                         break;
@@ -839,12 +872,33 @@ fn io_uring_worker_loop(
                     reap_ready_cqes(&mut ring, &mut slots, &mut in_flight_count);
                 }
                 if let Ok(next_file) = pool.next_segment() {
+                    let old_file = std::mem::replace(&mut file, next_file);
+                    pool.recycle(old_file);
                     segment_base_offset += offset;
                     offset = 0;
-                    file = next_file;
+                    generation = generation.wrapping_add(1).max(1);
                     fd = types::Fd(file.as_raw_fd());
                 }
             }
+
+            let write_len = {
+                let slot = &mut slots[slot_idx];
+                slot.received_at = Instant::now();
+                slot.reqs.clear();
+                slot.buf.clear();
+                slot.err = None;
+
+                let mut rel_off = 0u64;
+                for req in raw_reqs {
+                    let flen = append_wal_frame(&mut slot.buf, generation, &req.data);
+                    slot.reqs.push((req, rel_off));
+                    rel_off += flen as u64;
+                }
+                if direct {
+                    slot.buf.pad_to_sector();
+                }
+                slot.buf.len() as u64
+            };
 
             let write_start_offset = offset;
             offset += write_len;

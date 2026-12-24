@@ -232,9 +232,33 @@ async fn flush_batches(
     let total_bytes = buf.len();
     let partitions_flushed = commits.len();
     let path = ObjectPath::from(object_key.as_str());
-    store
-        .put(&path, PutPayload::from_bytes(buf.freeze()))
-        .await?;
+    let payload_bytes = buf.freeze();
+
+    // Retry transient ObjectStore PUT failures with bounded exponential backoff
+    // so brief S3 503/timeout brownouts never drop committed WAL batches.
+    const MAX_PUT_ATTEMPTS: u32 = 6;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match store
+            .put(&path, PutPayload::from_bytes(payload_bytes.clone()))
+            .await
+        {
+            Ok(_) => break,
+            Err(e) if attempt < MAX_PUT_ATTEMPTS => {
+                let backoff_ms = 10u64 << (attempt - 1).min(4);
+                warn!(
+                    attempt,
+                    backoff_ms,
+                    object_key = %object_key,
+                    error = %e,
+                    "transient ObjectStore PUT failure; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     meta.commit_streamset(&commits)?;
 
     debug!(
