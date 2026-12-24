@@ -43,6 +43,17 @@ pub enum WalMode {
     Null,
 }
 
+/// Controls when the WAL worker issues `fdatasync` on flushed group-commit batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncPolicy {
+    /// Strict durability: `fdatasync` every group-commit batch before returning ACK.
+    #[default]
+    EveryBatch,
+    /// OS-buffered: write to kernel page cache without per-batch `fdatasync`
+    /// (matches Apache Kafka's default broker durability setting for fair comparison).
+    OsBuffered,
+}
+
 struct WriteReq {
     data: Bytes,
     submitted_at: Instant,
@@ -55,7 +66,7 @@ pub struct WalBackend {
     inner: WalInner,
 }
 
-/// Threshold separating the low-latency small-batch WAL lane from the jumbo WAL lane.
+/// Threshold separating the low-latency small-batch WAL lanes from the jumbo WAL lane.
 const JUMBO_LANE_THRESHOLD_BYTES: usize = 64 * 1024;
 /// Maximum number of requests coalesced into a single WAL group-commit flush.
 const MAX_GROUP_COMMIT_REQS: usize = 512;
@@ -65,20 +76,32 @@ const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 enum WalInner {
     Null(Arc<AtomicU64>),
-    /// Dual-lane threaded WAL: small latency-sensitive batches (`<= 64 KiB`) and
-    /// jumbo batches (`> 64 KiB`) use isolated OS threads & WAL files to eliminate
-    /// head-of-line blocking under mixed-size noisy-neighbor workloads.
+    /// Sharded dual-lane threaded WAL: `N` independent small-batch OS threads (each owning
+    /// its own WAL file) + 1 isolated jumbo-batch OS thread (`> 64 KiB`).
     Threaded {
         name: &'static str,
-        small_tx: Sender<WriteReq>,
+        small_shards: Arc<Vec<Sender<WriteReq>>>,
         jumbo_tx: Sender<WriteReq>,
+        rr_counter: Arc<AtomicU64>,
     },
 }
 
 impl WalBackend {
-    /// Opens a `WalBackend` at `path` according to `mode`.
+    /// Opens a `WalBackend` at `path` with default `SyncPolicy::EveryBatch` and 1 small shard.
     pub fn open(path: impl AsRef<Path>, mode: WalMode) -> Result<Self> {
+        Self::open_with_options(path, mode, SyncPolicy::EveryBatch, 1)
+    }
+
+    /// Opens a `WalBackend` with configurable `sync_policy` and `small_shards` count.
+    /// Every shard has its own dedicated OS thread and its own WAL file (single-writer-per-file).
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        mode: WalMode,
+        sync_policy: SyncPolicy,
+        small_shards: usize,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let shards = small_shards.max(1);
         match mode {
             WalMode::Null => {
                 info!("WAL backend: null (in-memory baseline)");
@@ -86,22 +109,22 @@ impl WalBackend {
                     inner: WalInner::Null(Arc::new(AtomicU64::new(0))),
                 })
             }
-            WalMode::Pwritev => Self::spawn_pwritev(path),
-            WalMode::IoUring => Self::spawn_io_uring(path),
+            WalMode::Pwritev => Self::spawn_pwritev(path, sync_policy, shards),
+            WalMode::IoUring => Self::spawn_io_uring(path, sync_policy, shards),
             WalMode::Auto => {
                 #[cfg(target_os = "linux")]
                 {
-                    match Self::spawn_io_uring(path.clone()) {
+                    match Self::spawn_io_uring(path.clone(), sync_policy, shards) {
                         Ok(wal) => Ok(wal),
                         Err(err) => {
                             warn!("io_uring unavailable ({err:#}); falling back to pwritev WAL");
-                            Self::spawn_pwritev(path)
+                            Self::spawn_pwritev(path, sync_policy, shards)
                         }
                     }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    Self::spawn_pwritev(path)
+                    Self::spawn_pwritev(path, sync_policy, shards)
                 }
             }
         }
@@ -114,8 +137,18 @@ impl WalBackend {
         }
     }
 
-    /// Appends `data` durably to the WAL and awaits completion.
+    /// Appends `data` to the WAL (routed by optional `shard_hint`) and awaits completion.
     pub async fn append(&self, data: Bytes) -> Result<WalAppendResult> {
+        self.append_sharded(None, data).await
+    }
+
+    /// Appends `data` to a specific WAL shard (`shard_hint % num_shards`), keeping
+    /// all writes for the same partition on the same WAL file & OS thread.
+    pub async fn append_sharded(
+        &self,
+        shard_hint: Option<usize>,
+        data: Bytes,
+    ) -> Result<WalAppendResult> {
         match &self.inner {
             WalInner::Null(pos) => {
                 let offset = pos.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -127,7 +160,10 @@ impl WalBackend {
                 })
             }
             WalInner::Threaded {
-                small_tx, jumbo_tx, ..
+                small_shards,
+                jumbo_tx,
+                rr_counter,
+                ..
             } => {
                 let (ack_tx, ack_rx) = oneshot::channel();
                 let is_jumbo = data.len() > JUMBO_LANE_THRESHOLD_BYTES;
@@ -136,7 +172,18 @@ impl WalBackend {
                     submitted_at: Instant::now(),
                     ack: ack_tx,
                 };
-                let tx = if is_jumbo { jumbo_tx } else { small_tx };
+                let tx = if is_jumbo {
+                    jumbo_tx
+                } else {
+                    let idx = match shard_hint {
+                        Some(h) => h % small_shards.len(),
+                        None => {
+                            (rr_counter.fetch_add(1, Ordering::Relaxed) as usize)
+                                % small_shards.len()
+                        }
+                    };
+                    &small_shards[idx]
+                };
                 tx.send(req)
                     .map_err(|_| anyhow::anyhow!("WAL worker thread stopped"))?;
                 ack_rx
@@ -175,69 +222,109 @@ impl WalBackend {
         Ok((file, 0))
     }
 
+    fn shard_path(path: &Path, shard: usize) -> PathBuf {
+        if shard == 0 {
+            return path.to_path_buf();
+        }
+        let mut p = path.as_os_str().to_os_string();
+        p.push(format!(".s{shard}"));
+        PathBuf::from(p)
+    }
+
     fn jumbo_path(path: &Path) -> PathBuf {
         let mut p = path.as_os_str().to_os_string();
         p.push(".jumbo");
         PathBuf::from(p)
     }
 
-    fn spawn_pwritev(path: PathBuf) -> Result<Self> {
-        let (small_file, small_off) = Self::open_wal_file(&path)?;
+    fn spawn_pwritev(path: PathBuf, sync_policy: SyncPolicy, shards: usize) -> Result<Self> {
+        let mut small_shards = Vec::with_capacity(shards);
+        for s in 0..shards {
+            let (file, off) = Self::open_wal_file(&Self::shard_path(&path, s))?;
+            let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+            std::thread::Builder::new()
+                .name(format!("borges-wal-pwritev-s{s}"))
+                .spawn(move || pwritev_worker_loop(file, off, sync_policy, rx))?;
+            small_shards.push(tx);
+        }
         let (jumbo_file, jumbo_off) = Self::open_wal_file(&Self::jumbo_path(&path))?;
-        let (small_tx, small_rx) = crossbeam_channel::bounded::<WriteReq>(4096);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
-            .name("borges-wal-pwritev-small".into())
-            .spawn(move || pwritev_worker_loop(small_file, small_off, small_rx))?;
-        std::thread::Builder::new()
             .name("borges-wal-pwritev-jumbo".into())
-            .spawn(move || pwritev_worker_loop(jumbo_file, jumbo_off, jumbo_rx))?;
-        info!(path = %path.display(), "WAL backend: dual-lane pwritev + fdatasync");
+            .spawn(move || pwritev_worker_loop(jumbo_file, jumbo_off, sync_policy, jumbo_rx))?;
+        info!(
+            path = %path.display(),
+            shards,
+            ?sync_policy,
+            "WAL backend: sharded dual-lane pwritev"
+        );
         Ok(Self {
             inner: WalInner::Threaded {
                 name: "pwritev",
-                small_tx,
+                small_shards: Arc::new(small_shards),
                 jumbo_tx,
+                rr_counter: Arc::new(AtomicU64::new(0)),
             },
         })
     }
 
     #[cfg(target_os = "linux")]
-    fn spawn_io_uring(path: PathBuf) -> Result<Self> {
-        // Probe io_uring availability synchronously before spawning workers
-        // so `WalMode::Auto` can gracefully fall back to `pwritev`.
-        let small_ring = io_uring::IoUring::new(256)
-            .context("io_uring_setup failed (kernel/seccomp restriction)")?;
+    fn spawn_io_uring(path: PathBuf, sync_policy: SyncPolicy, shards: usize) -> Result<Self> {
+        let mut rings = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            rings.push(
+                io_uring::IoUring::new(256)
+                    .context("io_uring_setup failed (kernel/seccomp restriction)")?,
+            );
+        }
         let jumbo_ring =
             io_uring::IoUring::new(64).context("io_uring_setup failed for jumbo WAL lane")?;
-        let (small_file, small_off) = Self::open_wal_file(&path)?;
+
+        let mut small_shards = Vec::with_capacity(shards);
+        for (s, ring) in rings.into_iter().enumerate() {
+            let (file, off) = Self::open_wal_file(&Self::shard_path(&path, s))?;
+            let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+            std::thread::Builder::new()
+                .name(format!("borges-wal-iouring-s{s}"))
+                .spawn(move || io_uring_worker_loop(ring, file, off, sync_policy, rx))?;
+            small_shards.push(tx);
+        }
         let (jumbo_file, jumbo_off) = Self::open_wal_file(&Self::jumbo_path(&path))?;
-        let (small_tx, small_rx) = crossbeam_channel::bounded::<WriteReq>(4096);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
-            .name("borges-wal-iouring-small".into())
-            .spawn(move || io_uring_worker_loop(small_ring, small_file, small_off, small_rx))?;
-        std::thread::Builder::new()
             .name("borges-wal-iouring-jumbo".into())
-            .spawn(move || io_uring_worker_loop(jumbo_ring, jumbo_file, jumbo_off, jumbo_rx))?;
-        info!(path = %path.display(), "WAL backend: dual-lane io_uring + fdatasync");
+            .spawn(move || {
+                io_uring_worker_loop(jumbo_ring, jumbo_file, jumbo_off, sync_policy, jumbo_rx)
+            })?;
+        info!(
+            path = %path.display(),
+            shards,
+            ?sync_policy,
+            "WAL backend: sharded dual-lane io_uring"
+        );
         Ok(Self {
             inner: WalInner::Threaded {
                 name: "io_uring",
-                small_tx,
+                small_shards: Arc::new(small_shards),
                 jumbo_tx,
+                rr_counter: Arc::new(AtomicU64::new(0)),
             },
         })
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn spawn_io_uring(_path: PathBuf) -> Result<Self> {
+    fn spawn_io_uring(_path: PathBuf, _sync_policy: SyncPolicy, _shards: usize) -> Result<Self> {
         anyhow::bail!("io_uring is only supported on Linux")
     }
 }
 
-/// Group-commit worker using a single coalesced `write_all` + `sync_data` (`fdatasync`).
-fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) {
+/// Group-commit worker using a single coalesced `write_all` + optional `sync_data` (`fdatasync`).
+fn pwritev_worker_loop(
+    mut file: File,
+    mut offset: u64,
+    sync_policy: SyncPolicy,
+    rx: Receiver<WriteReq>,
+) {
     use std::io::{Seek, SeekFrom};
     if let Err(e) = file.seek(SeekFrom::Start(offset)) {
         warn!("WAL seek failed: {e}");
@@ -269,7 +356,10 @@ fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) 
         }
         let io_err = file
             .write_all(&write_buf)
-            .and_then(|()| file.sync_data())
+            .and_then(|()| match sync_policy {
+                SyncPolicy::EveryBatch => file.sync_data(),
+                SyncPolicy::OsBuffered => Ok(()),
+            })
             .err()
             .map(|e| e.to_string());
         let io_ns = io_start.elapsed().as_nanos() as u64;
@@ -294,12 +384,13 @@ fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) 
 
 /// Group-commit worker using `io-uring` directly on a dedicated OS thread.
 /// Coalesces all queued writes into ONE contiguous buffer and submits a single
-/// `Write` + linked `FSYNC_DATASYNC` pair in one `submit_and_wait` syscall.
+/// `Write` (+ optional linked `FSYNC_DATASYNC`) in one `submit_and_wait` syscall.
 #[cfg(target_os = "linux")]
 fn io_uring_worker_loop(
     mut ring: io_uring::IoUring,
     file: File,
     mut offset: u64,
+    sync_policy: SyncPolicy,
     rx: Receiver<WriteReq>,
 ) {
     use io_uring::{opcode, squeue, types};
@@ -333,30 +424,38 @@ fn io_uring_worker_loop(
             offset += req.data.len() as u64;
         }
 
+        let want_sync = sync_policy == SyncPolicy::EveryBatch;
+        let expected_cqes = if want_sync { 2 } else { 1 };
         let mut io_err: Option<String> = None;
         {
             let mut sq = ring.submission();
-            let write_e = opcode::Write::new(fd, write_buf.as_ptr(), write_buf.len() as u32)
+            let mut write_e = opcode::Write::new(fd, write_buf.as_ptr(), write_buf.len() as u32)
                 .offset(write_start_offset)
                 .build()
-                .flags(squeue::Flags::IO_LINK)
                 .user_data(1);
-            let fsync_e = opcode::Fsync::new(fd)
-                .flags(types::FsyncFlags::DATASYNC)
-                .build()
-                .user_data(2);
-            // SAFETY: `write_buf` and `fd` remain live and unmoved until both CQEs are reaped.
-            if unsafe { sq.push(&write_e) }.is_err() || unsafe { sq.push(&fsync_e) }.is_err() {
+            if want_sync {
+                write_e = write_e.flags(squeue::Flags::IO_LINK);
+            }
+            // SAFETY: `write_buf` and `fd` remain live and unmoved until all CQEs are reaped.
+            if unsafe { sq.push(&write_e) }.is_err() {
                 io_err = Some("io_uring submission queue full".into());
+            } else if want_sync {
+                let fsync_e = opcode::Fsync::new(fd)
+                    .flags(types::FsyncFlags::DATASYNC)
+                    .build()
+                    .user_data(2);
+                if unsafe { sq.push(&fsync_e) }.is_err() {
+                    io_err = Some("io_uring submission queue full on fsync".into());
+                }
             }
         }
 
         if io_err.is_none() {
-            if let Err(e) = ring.submit_and_wait(2) {
+            if let Err(e) = ring.submit_and_wait(expected_cqes) {
                 io_err = Some(format!("io_uring submit_and_wait failed: {e}"));
             } else {
                 let mut reaped = 0usize;
-                while reaped < 2 {
+                while reaped < expected_cqes {
                     for cqe in ring.completion() {
                         reaped += 1;
                         let res = cqe.result();
@@ -368,8 +467,8 @@ fn io_uring_worker_loop(
                             ));
                         }
                     }
-                    if reaped < 2
-                        && let Err(e) = ring.submit_and_wait(2 - reaped)
+                    if reaped < expected_cqes
+                        && let Err(e) = ring.submit_and_wait(expected_cqes - reaped)
                     {
                         io_err = Some(format!("io_uring wait failed: {e}"));
                         break;

@@ -80,12 +80,32 @@ impl BorgesBroker {
     }
 }
 
+/// Handles a single Kafka TCP connection with in-connection pipelining:
+/// up to `MAX_IN_FLIGHT` requests execute concurrently while responses are
+/// written back in strict FIFO request order (matching Kafka wire semantics).
 async fn handle_connection(
-    mut socket: TcpStream,
+    socket: TcpStream,
     config: BrokerConfig,
     storage: StorageManager,
     coordinator: GroupCoordinator,
 ) -> Result<()> {
+    const MAX_IN_FLIGHT: usize = 16;
+    let (mut reader, mut writer) = socket.into_split();
+    let (resp_tx, mut resp_rx) =
+        tokio::sync::mpsc::channel::<tokio::sync::oneshot::Receiver<Result<Bytes>>>(MAX_IN_FLIGHT);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(rx) = resp_rx.recv().await {
+            let resp_bytes = match rx.await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(()),
+            };
+            writer.write_all(&resp_bytes).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     loop {
         while let Some(mut frame) = try_split_frame(&mut read_buf) {
@@ -93,24 +113,37 @@ async fn handle_connection(
             let api_version = header.request_api_version;
             let correlation_id = header.correlation_id;
 
-            let resp_bytes = dispatch_request(
-                api_key,
-                api_version,
-                correlation_id,
-                &mut frame,
-                &config,
-                &storage,
-                &coordinator,
-            )
-            .await?;
-            socket.write_all(&resp_bytes).await?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if resp_tx.send(rx).await.is_err() {
+                break;
+            }
+            let cfg = config.clone();
+            let st = storage.clone();
+            let coord = coordinator.clone();
+            tokio::spawn(async move {
+                let res = dispatch_request(
+                    api_key,
+                    api_version,
+                    correlation_id,
+                    &mut frame,
+                    &cfg,
+                    &st,
+                    &coord,
+                )
+                .await;
+                let _ = tx.send(res);
+            });
         }
 
-        let n = socket.read_buf(&mut read_buf).await?;
+        let n = reader.read_buf(&mut read_buf).await?;
         if n == 0 {
-            return Ok(());
+            break;
         }
     }
+
+    drop(resp_tx);
+    let _ = writer_task.await;
+    Ok(())
 }
 
 async fn dispatch_request(

@@ -8,11 +8,13 @@ use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_proto::build_single_record_batch;
 use borges_storage::{FileMetaStore, MetaStore, StorageManager};
-use borges_wal::{WalBackend, WalMode};
+use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
 use kafka_protocol::messages::{
-    ApiKey, ProduceRequest, ProduceResponse, RequestHeader, ResponseHeader, TopicName,
+    ApiKey, CreateTopicsRequest, CreateTopicsResponse, ProduceRequest, ProduceResponse,
+    RequestHeader, ResponseHeader, TopicName,
+    create_topics_request::CreatableTopic,
     produce_request::{PartitionProduceData, TopicProduceData},
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
@@ -49,6 +51,21 @@ impl From<CliWalMode> for WalMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliSyncPolicy {
+    EveryBatch,
+    OsBuffered,
+}
+
+impl From<CliSyncPolicy> for SyncPolicy {
+    fn from(p: CliSyncPolicy) -> Self {
+        match p {
+            CliSyncPolicy::EveryBatch => SyncPolicy::EveryBatch,
+            CliSyncPolicy::OsBuffered => SyncPolicy::OsBuffered,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Start the Kafka-compatible Borges broker.
@@ -59,6 +76,10 @@ enum Command {
         wal_path: PathBuf,
         #[arg(long, value_enum, default_value = "auto")]
         wal_mode: CliWalMode,
+        #[arg(long, value_enum, default_value = "every-batch")]
+        sync_policy: CliSyncPolicy,
+        #[arg(long, default_value_t = 4)]
+        wal_shards: usize,
         /// Optional shared object-store directory for multi-partition Streamset tiering.
         #[arg(long)]
         object_store_dir: Option<PathBuf>,
@@ -93,6 +114,23 @@ enum Command {
     },
     /// Run adversarial breaking-point benchmarks (partition fan-out, mixed-size HOL, S3 RTT brownout, metadata O(N) storm).
     BenchAdversarial,
+    /// Universal pipelined Kafka TCP Produce benchmark against ANY Kafka-compatible broker (Borges, Redpanda, Kafka KRaft, Tansu).
+    BenchKafka {
+        #[arg(long, default_value = "127.0.0.1:9092")]
+        addr: String,
+        #[arg(long, default_value = "bench-topic")]
+        topic: String,
+        #[arg(long, default_value_t = 16)]
+        partitions: i32,
+        #[arg(long, default_value_t = 16)]
+        clients: usize,
+        #[arg(long, default_value_t = 5)]
+        in_flight: usize,
+        #[arg(long, default_value_t = 1000)]
+        batches_per_client: usize,
+        #[arg(long, default_value_t = 4096)]
+        payload_bytes: usize,
+    },
 }
 
 #[tokio::main]
@@ -110,10 +148,17 @@ async fn main() -> Result<()> {
             listen,
             wal_path,
             wal_mode,
+            sync_policy,
+            wal_shards,
             object_store_dir,
             meta_path,
         } => {
-            let wal = WalBackend::open(&wal_path, wal_mode.into())?;
+            let wal = WalBackend::open_with_options(
+                &wal_path,
+                wal_mode.into(),
+                sync_policy.into(),
+                wal_shards,
+            )?;
             let storage = match object_store_dir {
                 Some(dir) => {
                     std::fs::create_dir_all(&dir)?;
@@ -179,6 +224,26 @@ async fn main() -> Result<()> {
         }
         Command::BenchAdversarial => {
             run_adversarial_suite().await?;
+        }
+        Command::BenchKafka {
+            addr,
+            topic,
+            partitions,
+            clients,
+            in_flight,
+            batches_per_client,
+            payload_bytes,
+        } => {
+            run_universal_kafka_bench(
+                &addr,
+                &topic,
+                partitions,
+                clients,
+                in_flight.max(1),
+                batches_per_client,
+                payload_bytes,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -621,6 +686,164 @@ impl object_store::ObjectStore for SlowPutStore {
     ) -> object_store::Result<()> {
         self.inner.copy_if_not_exists(from, to).await
     }
+}
+
+/// Universal pipelined Kafka Produce benchmark that runs identically against
+/// Borges, Apache Kafka (KRaft), Redpanda, or Tansu.
+async fn run_universal_kafka_bench(
+    addr: &str,
+    topic: &str,
+    partitions: i32,
+    clients: usize,
+    in_flight: usize,
+    batches_per_client: usize,
+    payload_bytes: usize,
+) -> Result<()> {
+    // 1. Ensure topic exists via CreateTopics v5 (ignore TOPIC_ALREADY_EXISTS=36).
+    {
+        let mut admin = TcpStream::connect(addr).await?;
+        let _ = admin.set_nodelay(true);
+        let req = CreateTopicsRequest::default()
+            .with_timeout_ms(10_000)
+            .with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(TopicName(StrBytes::from_string(topic.to_string())))
+                    .with_num_partitions(partitions)
+                    .with_replication_factor(1),
+            ]);
+        let header = RequestHeader::default()
+            .with_request_api_key(ApiKey::CreateTopics as i16)
+            .with_request_api_version(5)
+            .with_correlation_id(1)
+            .with_client_id(Some(StrBytes::from_static_str("borges-bench")));
+        let mut buf = BytesMut::new();
+        buf.put_i32(0);
+        header.encode(&mut buf, ApiKey::CreateTopics.request_header_version(5))?;
+        req.encode(&mut buf, 5)?;
+        let len = (buf.len() - 4) as i32;
+        buf[0..4].copy_from_slice(&len.to_be_bytes());
+        admin.write_all(&buf).await?;
+
+        let mut len_buf = [0u8; 4];
+        admin.read_exact(&mut len_buf).await?;
+        let rlen = i32::from_be_bytes(len_buf) as usize;
+        let mut rbuf = vec![0u8; rlen];
+        admin.read_exact(&mut rbuf).await?;
+        let mut bytes = Bytes::from(rbuf);
+        let _ = ResponseHeader::decode(&mut bytes, CreateTopicsResponse::header_version(5))?;
+        let resp = CreateTopicsResponse::decode(&mut bytes, 5)?;
+        let code = resp.topics.first().map_or(0, |t| t.error_code);
+        if code != 0 && code != 36 {
+            anyhow::bail!("CreateTopics failed with Kafka error_code={code}");
+        }
+    }
+
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(clients);
+    let mut sample_batch_len = 0usize;
+
+    for cid in 0..clients {
+        let pid = (cid as i32) % partitions.max(1);
+        let addr_owned = addr.to_string();
+        let topic_owned = topic.to_string();
+        let payload = high_entropy_bytes(payload_bytes, cid as u64 + 101);
+        let batch = build_single_record_batch(0, b"k", &payload);
+        sample_batch_len = batch.len();
+
+        handles.push(tokio::spawn(async move {
+            let stream = TcpStream::connect(&addr_owned).await?;
+            let _ = stream.set_nodelay(true);
+            let (mut reader, mut writer) = stream.into_split();
+
+            // Pre-build ProduceRequest v8 (widely supported by Kafka, Redpanda, Tansu, Borges).
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(10_000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_string(topic_owned)))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(pid)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let header = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(8)
+                .with_correlation_id(1)
+                .with_client_id(Some(StrBytes::from_static_str("borges-bench")));
+            let mut frame = BytesMut::new();
+            frame.put_i32(0);
+            header.encode(&mut frame, ApiKey::Produce.request_header_version(8))?;
+            req.encode(&mut frame, 8)?;
+            let flen = (frame.len() - 4) as i32;
+            frame[0..4].copy_from_slice(&flen.to_be_bytes());
+            let frame = frame.freeze();
+
+            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::channel::<Instant>(in_flight);
+            let writer_task = tokio::spawn(async move {
+                for _ in 0..batches_per_client {
+                    let t0 = Instant::now();
+                    ts_tx
+                        .send(t0)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("reader exited"))?;
+                    writer.write_all(&frame).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            });
+
+            let mut lats_us = Vec::with_capacity(batches_per_client);
+            let mut len_buf = [0u8; 4];
+            let mut resp_buf = Vec::new();
+            for _ in 0..batches_per_client {
+                let t0 = ts_rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("writer exited early"))?;
+                reader.read_exact(&mut len_buf).await?;
+                let rlen = i32::from_be_bytes(len_buf) as usize;
+                resp_buf.resize(rlen, 0);
+                reader.read_exact(&mut resp_buf).await?;
+                let mut bytes = Bytes::copy_from_slice(&resp_buf);
+                let _ = ResponseHeader::decode(&mut bytes, ProduceResponse::header_version(8))?;
+                let resp = ProduceResponse::decode(&mut bytes, 8)?;
+                let code = resp.responses[0].partition_responses[0].error_code;
+                if code != 0 {
+                    anyhow::bail!("Produce failed with Kafka error_code={code}");
+                }
+                lats_us.push(t0.elapsed().as_micros() as u64);
+            }
+            writer_task.await??;
+            Ok::<Vec<u64>, anyhow::Error>(lats_us)
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(clients * batches_per_client);
+    for h in handles {
+        all_lats.extend(h.await??);
+    }
+    let elapsed = start.elapsed();
+    all_lats.sort_unstable();
+    let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+    let total_ops = all_lats.len();
+    let ops_s = total_ops as f64 / elapsed.as_secs_f64();
+    let mb_s = (total_ops * sample_batch_len) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+
+    println!("=== Universal Kafka Produce Bench ({addr}) ===");
+    println!(
+        "clients={clients}, partitions={partitions}, in_flight={in_flight}, ops={total_ops}, batch={sample_batch_len}B, elapsed={:.2}s",
+        elapsed.as_secs_f64()
+    );
+    println!("throughput: {ops_s:.0} batches/s ({mb_s:.1} MiB/s)");
+    println!(
+        "latency us: p50={}  p99={}  p99.9={}",
+        pct(&all_lats, 0.50),
+        pct(&all_lats, 0.99),
+        pct(&all_lats, 0.999)
+    );
+    Ok(())
 }
 
 async fn run_tcp_bench(

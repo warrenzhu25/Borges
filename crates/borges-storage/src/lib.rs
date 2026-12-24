@@ -174,7 +174,10 @@ async fn partition_actor_loop(
         match cmd {
             PartitionCmd::Produce { raw_records, reply } => {
                 let res = match patch_record_batch_offsets(raw_records, next_offset) {
-                    Ok((patched, count)) => match wal.append(patched.clone()).await {
+                    Ok((patched, count)) => match wal
+                        .append_sharded(Some(partition as usize), patched.clone())
+                        .await
+                    {
                         Ok(wal_res) => {
                             let base_offset = next_offset;
                             next_offset += count;
