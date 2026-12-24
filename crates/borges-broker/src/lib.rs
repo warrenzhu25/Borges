@@ -1,20 +1,35 @@
 //! Borges Kafka-compatible TCP broker server built on Tokio.
 
+pub mod coordinator;
+
 use std::net::SocketAddr;
 
 use anyhow::Result;
 use borges_proto::{decode_request_header, encode_response, try_split_frame};
 use borges_storage::StorageManager;
 use bytes::{Bytes, BytesMut};
+use coordinator::GroupCoordinator;
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
-    CreateTopicsResponse, FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse,
-    MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse, TopicName,
+    CreateTopicsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
+    FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
+    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
+    SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_topics_response::CreatableTopicResult,
     fetch_response::{FetchableTopicResponse, PartitionData as FetchPartitionData},
+    find_coordinator_response::Coordinator,
+    join_group_response::JoinGroupResponseMember,
+    leave_group_response::MemberResponse,
     list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse},
     metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic},
+    offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic},
+    offset_fetch_response::{
+        OffsetFetchResponseGroup, OffsetFetchResponsePartition, OffsetFetchResponsePartitions,
+        OffsetFetchResponseTopic, OffsetFetchResponseTopics,
+    },
     produce_response::{PartitionProduceResponse, TopicProduceResponse},
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
@@ -32,11 +47,16 @@ pub struct BrokerConfig {
 pub struct BorgesBroker {
     config: BrokerConfig,
     storage: StorageManager,
+    coordinator: GroupCoordinator,
 }
 
 impl BorgesBroker {
     pub fn new(config: BrokerConfig, storage: StorageManager) -> Self {
-        Self { config, storage }
+        Self {
+            config,
+            storage,
+            coordinator: GroupCoordinator::new(),
+        }
     }
 
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
@@ -50,8 +70,9 @@ impl BorgesBroker {
             let _ = socket.set_nodelay(true);
             let storage = self.storage.clone();
             let config = self.config.clone();
+            let coordinator = self.coordinator.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(socket, config, storage).await {
+                if let Err(e) = handle_connection(socket, config, storage, coordinator).await {
                     debug!(%peer, error = %e, "connection closed");
                 }
             });
@@ -63,6 +84,7 @@ async fn handle_connection(
     mut socket: TcpStream,
     config: BrokerConfig,
     storage: StorageManager,
+    coordinator: GroupCoordinator,
 ) -> Result<()> {
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     loop {
@@ -78,6 +100,7 @@ async fn handle_connection(
                 &mut frame,
                 &config,
                 &storage,
+                &coordinator,
             )
             .await?;
             socket.write_all(&resp_bytes).await?;
@@ -97,6 +120,7 @@ async fn dispatch_request(
     body: &mut Bytes,
     config: &BrokerConfig,
     storage: &StorageManager,
+    coordinator: &GroupCoordinator,
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {
@@ -127,6 +151,34 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::CreateTopics as i16)
                     .with_min_version(0)
                     .with_max_version(7),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::OffsetCommit as i16)
+                    .with_min_version(0)
+                    .with_max_version(8),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::OffsetFetch as i16)
+                    .with_min_version(0)
+                    .with_max_version(8),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::FindCoordinator as i16)
+                    .with_min_version(0)
+                    .with_max_version(4),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::JoinGroup as i16)
+                    .with_min_version(0)
+                    .with_max_version(9),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::Heartbeat as i16)
+                    .with_min_version(0)
+                    .with_max_version(4),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::LeaveGroup as i16)
+                    .with_min_version(0)
+                    .with_max_version(5),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::SyncGroup as i16)
+                    .with_min_version(0)
+                    .with_max_version(5),
             ];
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
@@ -312,6 +364,232 @@ async fn dispatch_request(
                 );
             }
             let resp = ListOffsetsResponse::default().with_topics(topic_resps);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::FindCoordinator => {
+            let req = FindCoordinatorRequest::decode(body, api_version)?;
+            let resp = if api_version >= 4 {
+                let keys = if req.coordinator_keys.is_empty() {
+                    vec![req.key]
+                } else {
+                    req.coordinator_keys
+                };
+                FindCoordinatorResponse::default().with_coordinators(
+                    keys.into_iter()
+                        .map(|k| {
+                            Coordinator::default()
+                                .with_key(k)
+                                .with_node_id(BrokerId(0))
+                                .with_host(StrBytes::from_string(config.advertised_host.clone()))
+                                .with_port(config.advertised_port)
+                                .with_error_code(0)
+                        })
+                        .collect(),
+                )
+            } else {
+                FindCoordinatorResponse::default()
+                    .with_error_code(0)
+                    .with_node_id(BrokerId(0))
+                    .with_host(StrBytes::from_string(config.advertised_host.clone()))
+                    .with_port(config.advertised_port)
+            };
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::JoinGroup => {
+            let req = JoinGroupRequest::decode(body, api_version)?;
+            let (proto_name, proto_meta) = req
+                .protocols
+                .first()
+                .map(|p| (p.name.to_string(), p.metadata.clone()))
+                .unwrap_or_default();
+            let joined = coordinator
+                .join_group(
+                    req.group_id.as_str(),
+                    req.member_id.as_str(),
+                    proto_name,
+                    proto_meta,
+                )
+                .await;
+            let resp = JoinGroupResponse::default()
+                .with_error_code(0)
+                .with_generation_id(joined.generation_id)
+                .with_protocol_type(Some(req.protocol_type))
+                .with_protocol_name(Some(StrBytes::from_string(joined.protocol_name)))
+                .with_leader(StrBytes::from_string(joined.leader_id))
+                .with_member_id(StrBytes::from_string(joined.member_id))
+                .with_members(
+                    joined
+                        .members
+                        .into_iter()
+                        .map(|(mid, meta)| {
+                            JoinGroupResponseMember::default()
+                                .with_member_id(StrBytes::from_string(mid))
+                                .with_metadata(meta)
+                        })
+                        .collect(),
+                );
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::SyncGroup => {
+            let req = SyncGroupRequest::decode(body, api_version)?;
+            let assignments = req
+                .assignments
+                .into_iter()
+                .map(|a| (a.member_id.to_string(), a.assignment))
+                .collect();
+            let resp = match coordinator
+                .sync_group(req.group_id.as_str(), req.member_id.as_str(), assignments)
+                .await
+            {
+                Ok(assignment) => SyncGroupResponse::default()
+                    .with_error_code(0)
+                    .with_assignment(assignment),
+                Err(code) => SyncGroupResponse::default().with_error_code(code),
+            };
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::Heartbeat => {
+            let req = HeartbeatRequest::decode(body, api_version)?;
+            let code = coordinator
+                .heartbeat(
+                    req.group_id.as_str(),
+                    req.generation_id,
+                    req.member_id.as_str(),
+                )
+                .await;
+            let resp = HeartbeatResponse::default().with_error_code(code);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::LeaveGroup => {
+            let req = LeaveGroupRequest::decode(body, api_version)?;
+            let member_ids: Vec<String> = if req.members.is_empty() {
+                vec![req.member_id.to_string()]
+            } else {
+                req.members
+                    .iter()
+                    .map(|m| m.member_id.to_string())
+                    .collect()
+            };
+            let code = coordinator
+                .leave_group(req.group_id.as_str(), &member_ids)
+                .await;
+            let resp = LeaveGroupResponse::default()
+                .with_error_code(code)
+                .with_members(
+                    member_ids
+                        .into_iter()
+                        .map(|m| {
+                            MemberResponse::default()
+                                .with_member_id(StrBytes::from_string(m))
+                                .with_error_code(0)
+                        })
+                        .collect(),
+                );
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::OffsetCommit => {
+            let req = OffsetCommitRequest::decode(body, api_version)?;
+            let group_id = req.group_id.to_string();
+            let mut topic_resps = Vec::with_capacity(req.topics.len());
+            for t in req.topics {
+                let topic_name = t.name.to_string();
+                let mut part_resps = Vec::with_capacity(t.partitions.len());
+                for p in t.partitions {
+                    let code = match storage
+                        .commit_consumer_offset(
+                            &group_id,
+                            &topic_name,
+                            p.partition_index,
+                            p.committed_offset,
+                        )
+                        .await
+                    {
+                        Ok(()) => 0,
+                        Err(_) => -1,
+                    };
+                    part_resps.push(
+                        OffsetCommitResponsePartition::default()
+                            .with_partition_index(p.partition_index)
+                            .with_error_code(code),
+                    );
+                }
+                topic_resps.push(
+                    OffsetCommitResponseTopic::default()
+                        .with_name(TopicName(StrBytes::from_string(topic_name)))
+                        .with_partitions(part_resps),
+                );
+            }
+            let resp = OffsetCommitResponse::default().with_topics(topic_resps);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::OffsetFetch => {
+            let req = OffsetFetchRequest::decode(body, api_version)?;
+            let resp = if api_version >= 8 {
+                let mut group_resps = Vec::with_capacity(req.groups.len());
+                for g in req.groups {
+                    let gid = g.group_id.to_string();
+                    let mut topics_out = Vec::new();
+                    for t in g.topics.unwrap_or_default() {
+                        let tname = t.name.to_string();
+                        let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
+                        for pid in t.partition_indexes {
+                            let committed = storage
+                                .fetch_consumer_offset(&gid, &tname, pid)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(-1);
+                            parts_out.push(
+                                OffsetFetchResponsePartitions::default()
+                                    .with_partition_index(pid)
+                                    .with_committed_offset(committed)
+                                    .with_error_code(0),
+                            );
+                        }
+                        topics_out.push(
+                            OffsetFetchResponseTopics::default()
+                                .with_name(TopicName(StrBytes::from_string(tname)))
+                                .with_partitions(parts_out),
+                        );
+                    }
+                    group_resps.push(
+                        OffsetFetchResponseGroup::default()
+                            .with_group_id(g.group_id)
+                            .with_topics(topics_out)
+                            .with_error_code(0),
+                    );
+                }
+                OffsetFetchResponse::default().with_groups(group_resps)
+            } else {
+                let gid = req.group_id.to_string();
+                let mut topics_out = Vec::new();
+                for t in req.topics.unwrap_or_default() {
+                    let tname = t.name.to_string();
+                    let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
+                    for pid in t.partition_indexes {
+                        let committed = storage
+                            .fetch_consumer_offset(&gid, &tname, pid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(-1);
+                        parts_out.push(
+                            OffsetFetchResponsePartition::default()
+                                .with_partition_index(pid)
+                                .with_committed_offset(committed)
+                                .with_error_code(0),
+                        );
+                    }
+                    topics_out.push(
+                        OffsetFetchResponseTopic::default()
+                            .with_name(TopicName(StrBytes::from_string(tname)))
+                            .with_partitions(parts_out),
+                    );
+                }
+                OffsetFetchResponse::default()
+                    .with_topics(topics_out)
+                    .with_error_code(0)
+            };
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         other => anyhow::bail!("unsupported Kafka API key: {other:?}"),
@@ -649,6 +927,272 @@ mod tests {
             stale_commit,
             Err(MetaError::StaleLeaseEpoch { .. })
         ));
+
+        task_b.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consumer_group_lifecycle_and_offset_persistence_across_restart() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use borges_storage::{FileMetaStore, MetaStore};
+        use kafka_protocol::messages::{
+            GroupId,
+            join_group_request::JoinGroupRequestProtocol,
+            offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic},
+            offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopics},
+            sync_group_request::SyncGroupRequestAssignment,
+        };
+        use object_store::local::LocalFileSystem;
+
+        let root = std::env::temp_dir().join(format!("borges-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join("obj");
+        let meta_path = root.join("meta.json");
+        std::fs::create_dir_all(&obj_dir)?;
+
+        let store_a = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta_a: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let wal_a = WalBackend::open(root.join("a.wal"), WalMode::Null)?;
+        let storage_a = StorageManager::with_shared_storage(
+            wal_a,
+            store_a,
+            meta_a,
+            1024 * 1024,
+            Duration::from_secs(60),
+        );
+        let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_a = listener_a.local_addr()?;
+        let broker_a = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr_a,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr_a.port() as i32,
+            },
+            storage_a,
+        );
+        let task_a = tokio::spawn(async move { broker_a.serve(listener_a).await });
+
+        let mut client = TcpStream::connect(addr_a).await?;
+        let _ = client.set_nodelay(true);
+
+        // 1. FindCoordinator
+        let fc_req = FindCoordinatorRequest::default()
+            .with_key_type(0)
+            .with_coordinator_keys(vec![StrBytes::from_static_str("analytics-cg")]);
+        let fc_resp: FindCoordinatorResponse =
+            round_trip(&mut client, ApiKey::FindCoordinator, 4, 1, &fc_req).await?;
+        assert_eq!(fc_resp.coordinators.len(), 1);
+        assert_eq!(fc_resp.coordinators[0].error_code, 0);
+
+        // 2. JoinGroup
+        let jg_req = JoinGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_protocol_type(StrBytes::from_static_str("consumer"))
+            .with_protocols(vec![
+                JoinGroupRequestProtocol::default()
+                    .with_name(StrBytes::from_static_str("range"))
+                    .with_metadata(Bytes::from_static(b"sub-meta")),
+            ]);
+        let jg_resp: JoinGroupResponse =
+            round_trip(&mut client, ApiKey::JoinGroup, 9, 2, &jg_req).await?;
+        assert_eq!(jg_resp.error_code, 0);
+        assert_eq!(jg_resp.generation_id, 1);
+        assert_eq!(jg_resp.leader, jg_resp.member_id);
+        let member_id = jg_resp.member_id.clone();
+
+        // 3. SyncGroup
+        let sg_req = SyncGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_generation_id(1)
+            .with_member_id(member_id.clone())
+            .with_assignments(vec![
+                SyncGroupRequestAssignment::default()
+                    .with_member_id(member_id.clone())
+                    .with_assignment(Bytes::from_static(b"assigned-p0")),
+            ]);
+        let sg_resp: SyncGroupResponse =
+            round_trip(&mut client, ApiKey::SyncGroup, 5, 3, &sg_req).await?;
+        assert_eq!(sg_resp.error_code, 0);
+        assert_eq!(sg_resp.assignment, Bytes::from_static(b"assigned-p0"));
+
+        // 4. Heartbeat
+        let hb_req = HeartbeatRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_generation_id(1)
+            .with_member_id(member_id.clone());
+        let hb_resp: HeartbeatResponse =
+            round_trip(&mut client, ApiKey::Heartbeat, 4, 4, &hb_req).await?;
+        assert_eq!(hb_resp.error_code, 0);
+
+        // 5. OffsetCommit (persisted to shared MetaStore)
+        let oc_req = OffsetCommitRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_generation_id_or_member_epoch(1)
+            .with_member_id(member_id.clone())
+            .with_topics(vec![
+                OffsetCommitRequestTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("events")))
+                    .with_partitions(vec![
+                        OffsetCommitRequestPartition::default()
+                            .with_partition_index(0)
+                            .with_committed_offset(42),
+                    ]),
+            ]);
+        let oc_resp: OffsetCommitResponse =
+            round_trip(&mut client, ApiKey::OffsetCommit, 8, 5, &oc_req).await?;
+        assert_eq!(oc_resp.topics[0].partitions[0].error_code, 0);
+
+        // 6. Kill Broker A and start brand-new Broker B against the same MetaStore
+        drop(client);
+        task_a.abort();
+
+        let store_b = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta_b: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let wal_b = WalBackend::open(root.join("b.wal"), WalMode::Null)?;
+        let storage_b = StorageManager::with_shared_storage(
+            wal_b,
+            store_b,
+            meta_b,
+            1024 * 1024,
+            Duration::from_secs(60),
+        );
+        let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_b = listener_b.local_addr()?;
+        let broker_b = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr_b,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr_b.port() as i32,
+            },
+            storage_b,
+        );
+        let task_b = tokio::spawn(async move { broker_b.serve(listener_b).await });
+
+        let mut client_b = TcpStream::connect(addr_b).await?;
+        let of_req = OffsetFetchRequest::default().with_groups(vec![
+            OffsetFetchRequestGroup::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+                .with_topics(Some(vec![
+                    OffsetFetchRequestTopics::default()
+                        .with_name(TopicName(StrBytes::from_static_str("events")))
+                        .with_partition_indexes(vec![0, 1]),
+                ])),
+        ]);
+        let of_resp: OffsetFetchResponse =
+            round_trip(&mut client_b, ApiKey::OffsetFetch, 8, 6, &of_req).await?;
+        let parts = &of_resp.groups[0].topics[0].partitions;
+        assert_eq!(parts[0].committed_offset, 42);
+        assert_eq!(parts[1].committed_offset, -1);
+
+        task_b.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use borges_lakehouse::LakehouseCompactor;
+        use borges_proto::decode_record_batches;
+        use borges_storage::{FileMetaStore, MetaStore};
+        use object_store::ObjectStore;
+        use object_store::local::LocalFileSystem;
+        use object_store::path::Path as ObjectPath;
+
+        let root = std::env::temp_dir().join(format!("borges-3tier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join("obj");
+        let meta_path = root.join("meta.json");
+        std::fs::create_dir_all(&obj_dir)?;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let compactor = Arc::new(LakehouseCompactor::new(
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            2,
+        )?);
+
+        // Broker A writes 10 batches, flushes Streamset, compacts to Parquet, then GCs Streamset.
+        let wal_a = WalBackend::open(root.join("a.wal"), WalMode::Null)?;
+        let storage_a = StorageManager::with_shared_storage(
+            wal_a,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            Duration::from_secs(60),
+        );
+        let handle = storage_a
+            .get_or_create_partition("metrics", 0)
+            .await
+            .unwrap();
+        for i in 0..10i64 {
+            let b = build_single_record_batch(0, b"k", format!("cold-{i:02}").as_bytes());
+            handle.produce(b).await?;
+        }
+        let flush = storage_a.flush_streamsets().await?;
+        let seg_key = flush.object_key.unwrap();
+        let report = compactor.compact_topic("metrics").await?;
+        assert_eq!(report.rows_compacted, 10);
+
+        // Delete raw Streamset object (simulate log retention GC).
+        store.delete(&ObjectPath::from(seg_key.as_str())).await?;
+        drop(storage_a);
+
+        // Broker B starts empty with `ColdReader` attached; standard Kafka TCP Fetch(0)
+        // must seamlessly fall back to Lakehouse Parquet and return all 10 records!
+        let wal_b = WalBackend::open(root.join("b.wal"), WalMode::Null)?;
+        let storage_b = StorageManager::with_shared_storage(
+            wal_b,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            Duration::from_secs(60),
+        )
+        .with_cold_reader(compactor);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker_b = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage_b,
+        );
+        let task_b = tokio::spawn(async move { broker_b.serve(listener).await });
+
+        let mut client = TcpStream::connect(addr).await?;
+        let fetch_req = FetchRequest::default()
+            .with_max_wait_ms(100)
+            .with_min_bytes(1)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("metrics")))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(0)
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ]);
+        let fetch_resp: FetchResponse =
+            round_trip(&mut client, ApiKey::Fetch, 12, 1, &fetch_req).await?;
+        let p = &fetch_resp.responses[0].partitions[0];
+        assert_eq!(p.error_code, 0);
+        assert_eq!(p.high_watermark, 10);
+        let decoded = decode_record_batches(p.records.as_ref().unwrap())?;
+        assert_eq!(decoded.len(), 10);
+        assert_eq!(decoded[0].value.as_deref(), Some(b"cold-00".as_slice()));
+        assert_eq!(decoded[9].value.as_deref(), Some(b"cold-09".as_slice()));
 
         task_b.abort();
         let _ = std::fs::remove_dir_all(&root);

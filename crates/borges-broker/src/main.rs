@@ -117,7 +117,12 @@ async fn main() -> Result<()> {
                     std::fs::create_dir_all(&dir)?;
                     let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
                     let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.json"));
-                    let meta = Arc::new(FileMetaStore::open(meta_file)?);
+                    let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(meta_file)?);
+                    let compactor = Arc::new(LakehouseCompactor::new(
+                        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+                        Arc::clone(&meta),
+                        2,
+                    )?);
                     StorageManager::with_shared_storage(
                         wal,
                         store,
@@ -125,6 +130,7 @@ async fn main() -> Result<()> {
                         8 * 1024 * 1024,
                         Duration::from_millis(250),
                     )
+                    .with_cold_reader(compactor)
                 }
                 None => StorageManager::new(wal),
             };

@@ -9,6 +9,8 @@ pub mod meta;
 pub mod streamset;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +24,19 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 
 pub use meta::{FileMetaStore, MetaError, MetaStore, PartitionMeta, SegmentCommit, SegmentEntry};
 pub use streamset::{FlushStats, PendingBatch, StreamsetFlusher};
+
+/// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
+/// can transparently replay historical records from Parquet after raw Streamset
+/// log objects are garbage-collected.
+pub trait ColdReader: Send + Sync {
+    fn cold_fetch<'a>(
+        &'a self,
+        topic: &'a str,
+        partition: i32,
+        fetch_offset: i64,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>>;
+}
 
 #[derive(Debug, Clone)]
 pub struct StoredBatch {
@@ -67,6 +82,7 @@ pub struct PartitionHandle {
 }
 
 impl PartitionHandle {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         topic: String,
         partition: i32,
@@ -75,6 +91,7 @@ impl PartitionHandle {
         object_store: Option<Arc<dyn ObjectStore>>,
         meta_store: Option<Arc<dyn MetaStore>>,
         flusher: Option<StreamsetFlusher>,
+        cold_reader: Option<Arc<dyn ColdReader>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(partition_actor_loop(
@@ -85,6 +102,7 @@ impl PartitionHandle {
             object_store,
             meta_store,
             flusher,
+            cold_reader,
             rx,
         ));
         Self { tx }
@@ -134,6 +152,7 @@ async fn partition_actor_loop(
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
+    cold_reader: Option<Arc<dyn ColdReader>>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
@@ -193,6 +212,7 @@ async fn partition_actor_loop(
                     &tail_cache,
                     object_store.as_ref(),
                     meta_store.as_ref(),
+                    cold_reader.as_ref(),
                 )
                 .await;
                 let _ = reply.send(res);
@@ -230,13 +250,16 @@ async fn fetch_records(
     tail_cache: &[StoredBatch],
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
+    cold_reader: Option<&Arc<dyn ColdReader>>,
 ) -> Result<FetchResult> {
     let mut out = BytesMut::new();
     let mut cursor = fetch_offset;
 
-    // 1. If `cursor` precedes the hot tail cache (e.g. cold read or freshly taken-over
-    //    stateless broker), read matching segment byte ranges from ObjectStore.
+    // 1. Warm tier: if `cursor` precedes the hot tail cache (e.g. cold read or freshly
+    //    taken-over stateless broker), read matching segment byte ranges from ObjectStore.
+    //    If a Streamset object was GC'd (`NotFound`), fall back to the Cold Parquet tier.
     let tail_start = tail_cache.first().map_or(i64::MAX, |b| b.base_offset);
+    let mut need_cold_fallback = false;
     if cursor < tail_start
         && let (Some(store), Some(meta)) = (object_store, meta_store)
     {
@@ -253,13 +276,31 @@ async fn fetch_records(
             }
             let path = ObjectPath::from(seg.object_key.as_str());
             let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
-            let bytes = store.get_range(&path, range).await?;
-            out.extend_from_slice(&bytes);
-            cursor = seg.next_offset;
+            match store.get_range(&path, range).await {
+                Ok(bytes) => {
+                    out.extend_from_slice(&bytes);
+                    cursor = seg.next_offset;
+                }
+                Err(object_store::Error::NotFound { .. }) => {
+                    need_cold_fallback = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
-    // 2. Append any remaining newer batches from the hot in-memory tail cache.
+    // 2. Cold tier: replay from Lakehouse Parquet if warm Streamset was GC'd.
+    if need_cold_fallback && let Some(cold) = cold_reader {
+        let remaining = max_bytes.saturating_sub(out.len()).max(1024);
+        let cold_bytes = cold.cold_fetch(topic, partition, cursor, remaining).await?;
+        if !cold_bytes.is_empty() {
+            out.extend_from_slice(&cold_bytes);
+            cursor = tail_start;
+        }
+    }
+
+    // 3. Hot tier: append any remaining newer batches from the in-memory tail cache.
     if !tail_cache.is_empty() && cursor >= tail_start {
         let start_idx = tail_cache.partition_point(|b| b.next_offset <= cursor);
         for batch in &tail_cache[start_idx..] {
@@ -276,15 +317,20 @@ async fn fetch_records(
     })
 }
 
+type OffsetMap = Arc<RwLock<HashMap<(String, String, i32), i64>>>;
+
 /// Manages topics and their partition actors, optionally backed by shared
-/// `ObjectStore` + `MetaStore` for stateless broker failover.
+/// `ObjectStore` + `MetaStore` + `ColdReader` for stateless failover & 3-tier reads.
 #[derive(Clone)]
 pub struct StorageManager {
     wal: WalBackend,
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
+    cold_reader: Option<Arc<dyn ColdReader>>,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
+    /// Fallback in-memory consumer offsets when running without a `MetaStore`.
+    mem_consumer_offsets: OffsetMap,
 }
 
 impl StorageManager {
@@ -295,7 +341,9 @@ impl StorageManager {
             object_store: None,
             meta_store: None,
             flusher: None,
+            cold_reader: None,
             topics: Arc::new(RwLock::new(HashMap::new())),
+            mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -319,7 +367,51 @@ impl StorageManager {
             object_store: Some(object_store),
             meta_store: Some(meta_store),
             flusher: Some(flusher),
+            cold_reader: None,
             topics: Arc::new(RwLock::new(HashMap::new())),
+            mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Attaches a cold-tier Parquet reader for transparent 3-tier Kafka `Fetch`.
+    pub fn with_cold_reader(mut self, cold_reader: Arc<dyn ColdReader>) -> Self {
+        self.cold_reader = Some(cold_reader);
+        self
+    }
+
+    pub async fn commit_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        if let Some(meta) = &self.meta_store {
+            meta.commit_consumer_offset(group_id, topic, partition, offset)?;
+        } else {
+            self.mem_consumer_offsets
+                .write()
+                .await
+                .insert((group_id.to_string(), topic.to_string(), partition), offset);
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<i64>> {
+        if let Some(meta) = &self.meta_store {
+            meta.fetch_consumer_offset(group_id, topic, partition)
+        } else {
+            Ok(self
+                .mem_consumer_offsets
+                .read()
+                .await
+                .get(&(group_id.to_string(), topic.to_string(), partition))
+                .copied())
         }
     }
 
@@ -397,6 +489,7 @@ impl StorageManager {
             self.object_store.clone(),
             self.meta_store.clone(),
             self.flusher.clone(),
+            self.cold_reader.clone(),
         );
         parts[pid] = Some(handle.clone());
         Some(handle)

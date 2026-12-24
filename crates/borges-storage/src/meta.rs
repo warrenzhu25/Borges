@@ -72,6 +72,24 @@ pub trait MetaStore: Send + Sync {
 
     /// Allocates a monotonically increasing Streamset object ID.
     fn next_streamset_id(&self) -> Result<u64>;
+
+    /// Persists a consumer group's committed offset for `(group_id, topic, partition)`.
+    fn commit_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()>;
+
+    /// Fetches a consumer group's committed offset for `(group_id, topic, partition)`,
+    /// returning `None` if no offset has been committed yet.
+    fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<i64>>;
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -80,11 +98,18 @@ struct PersistedState {
     topics: HashMap<String, i32>,
     /// Keyed by `"{topic}:{partition}"` for clean JSON serialization.
     partitions: HashMap<String, PartitionMeta>,
+    /// Keyed by `"{group_id}:{topic}:{partition}"`.
+    #[serde(default)]
+    consumer_offsets: HashMap<String, i64>,
 }
 
 impl PersistedState {
     fn part_key(topic: &str, partition: i32) -> String {
         format!("{topic}:{partition}")
+    }
+
+    fn offset_key(group_id: &str, topic: &str, partition: i32) -> String {
+        format!("{group_id}:{topic}:{partition}")
     }
 }
 
@@ -216,5 +241,32 @@ impl MetaStore for FileMetaStore {
         let id = state.next_streamset_id;
         self.save_state(&state)?;
         Ok(id)
+    }
+
+    fn commit_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut state = self.load_state()?;
+        let key = PersistedState::offset_key(group_id, topic, partition);
+        state.consumer_offsets.insert(key, offset);
+        self.save_state(&state)?;
+        Ok(())
+    }
+
+    fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<i64>> {
+        let _guard = self.lock.lock().unwrap();
+        let state = self.load_state()?;
+        let key = PersistedState::offset_key(group_id, topic, partition);
+        Ok(state.consumer_offsets.get(&key).copied())
     }
 }

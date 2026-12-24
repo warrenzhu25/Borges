@@ -10,6 +10,8 @@
 //!   Streamset log objects have been garbage-collected.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -19,7 +21,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use borges_proto::{DecodedRecord, build_single_record_batch, decode_record_batches};
-use borges_storage::MetaStore;
+use borges_storage::{ColdReader, MetaStore};
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
@@ -284,6 +286,18 @@ impl LakehouseCompactor {
             }
         }
         Ok(out.freeze())
+    }
+}
+
+impl ColdReader for LakehouseCompactor {
+    fn cold_fetch<'a>(
+        &'a self,
+        topic: &'a str,
+        partition: i32,
+        fetch_offset: i64,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>> {
+        Box::pin(self.cold_fetch_from_parquet(topic, partition, fetch_offset, max_bytes))
     }
 }
 
