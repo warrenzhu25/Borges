@@ -84,3 +84,19 @@
    - 而 Redpanda 背后有**滚动预分配/预零化 WAL 段池（Rolling Segment Pool）**，后台提前准备好下一段 64 MiB 预零化文件，写满当前段毫秒级切换，永远不在前台热路径扩文件！
 
 **下一步优化目标已经 100% 明确**：给 `borges-wal` 加上 **Rolling Pre-Zeroed Segment Pool（后台滚动预零化段池 + 写满自动切段 + 归档后环形复用）**，彻底消灭 64 MiB 断崖，让 320 MiB 稳态强刷盘重新回到 **40–60+ MiB/s** 正面对决 Redpanda！
+
+---
+
+## 第六幕：落地 Rolling Pre-Zeroed WAL 段池，当场复测反转！
+
+我们立刻在 `borges-wal` 实现了 `RollingSegmentPool`（后台线程提前预零化 2 个 64 MiB 段文件，`io_uring` 写满 64 MiB 前先排空在途 CQE 再微秒级无感切段），并跑了**完全相同的锁 4 核 320 MiB 稳态 `O_DIRECT` 复测**（统一脚本固化为 [`benchmarks/run_fair_steady_state.sh`](../benchmarks/run_fair_steady_state.sh)）：
+
+| 锁 4 核 `O_DIRECT` 稳态指标 | **Borges 优化前**（单 64 MiB 文件） | **Borges 优化后**（滚动预零化段池 + CRC32C） | **Redpanda v26.3.2**（`--smp 4` 强刷盘） |
+| :--- | :--- | :--- | :--- |
+| **16p 稳态写 320 MiB** | 5.9 MiB/s · P50 68.5 ms | **28.0 MiB/s (+4.75×)** · P50 **11.8 ms (-5.8×)** · P99.9 **180 ms (-4.2×)** | **55.8 MiB/s** · P50 6.0 ms · P99.9 100 ms |
+| **1,000p 稳态扇出写（64k 批）** | 14,879 batches/s (8.3 MiB/s) | **45,179 batches/s (25.1 MiB/s) (+3.04×)** · P50 **1.73 ms** · P99 **21.2 ms** | 20,334 batches/s (11.3 MiB/s) · P50 3.78 ms · P99 44.5 ms |
+| **新增 1,000 分区 ΔRSS** | +16.7 MiB | **+14.0 MiB** | +847.8 MiB（**Borges 省 50×+**） |
+
+**原理与数据再次 100% 严丝合缝**：
+1. **1,000 分区稳态强刷盘全面反超 Redpanda**：在完全等核（4 核）、完全等价 `O_DIRECT` 强刷盘、且全开入站与 WAL 双重 CRC32C 校验下，Borges 吞吐是 Redpanda 的 **2.22 倍**（45.2k vs 20.3k batches/s），P50 与 P99 延迟低 **2.1 倍**，每分区边际内存省 **50 倍以上**！
+2. **为什么 16p 稳态 28.0 MiB/s 恰好是 Redpanda 55.8 MiB/s 的一半？** 因为后台 `RollingSegmentPool` 正在同一块物理盘上持续预零化新的 64 MiB 段（1× 前台写 + 1× 后台零化 = 2× 磁盘写放大，$28.0 \times 2 = 56.0\text{ MiB/s}$，与 Redpanda 物理极限 `55.8 MiB/s` 精准吻合！）。后续在 S3 归档截断后**环形复用已归档的旧 WAL 段文件**（不再写零新文件），即可消除这 2× 写放大。

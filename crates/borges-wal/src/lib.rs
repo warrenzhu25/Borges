@@ -161,6 +161,54 @@ const JUMBO_LANE_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_GROUP_COMMIT_REQS: usize = 512;
 /// Maximum byte payload coalesced into a single WAL group-commit flush.
 const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Fixed size of each preallocated / pre-zeroed WAL segment file (64 MiB).
+/// Rotating to a background-preallocated segment prevents ext4 `O_DIRECT|O_DSYNC`
+/// file-growth stalls (`jbd2` journal commits) in steady-state workloads > 64 MiB.
+const WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Background pre-allocator that keeps up to 2 pre-zeroed / preallocated 64 MiB
+/// WAL segments ready ahead of the hot write path for sub-microsecond rotation.
+struct RollingSegmentPool {
+    ready_rx: Receiver<File>,
+}
+
+impl RollingSegmentPool {
+    fn spawn(base_path: PathBuf, sync_policy: SyncPolicy, direct_enabled: bool) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded::<File>(2);
+        let _ = std::thread::Builder::new()
+            .name("borges-wal-segpool".into())
+            .spawn(move || {
+                let mut seg_idx: u64 = 1;
+                loop {
+                    let mut p = base_path.as_os_str().to_os_string();
+                    p.push(format!(".seg{seg_idx:06}"));
+                    let seg_path = PathBuf::from(p);
+                    match WalBackend::open_wal_file_with_direct(&seg_path, sync_policy, direct_enabled)
+                    {
+                        Ok(file) => {
+                            if tx.send(file).is_err() {
+                                // Worker dropped pool: remove unused preallocated tail file.
+                                let _ = std::fs::remove_file(&seg_path);
+                                break;
+                            }
+                            seg_idx += 1;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, path = %seg_path.display(), "WAL segment pre-allocation failed");
+                            break;
+                        }
+                    }
+                }
+            });
+        Self { ready_rx: rx }
+    }
+
+    fn next_segment(&self) -> Result<File> {
+        self.ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("WAL rolling segment pool stopped"))
+    }
+}
 
 #[derive(Clone)]
 enum WalInner {
@@ -282,7 +330,24 @@ impl WalBackend {
         }
     }
 
+    fn open_wal_file_with_direct(
+        path: &Path,
+        sync_policy: SyncPolicy,
+        want_direct: bool,
+    ) -> Result<File> {
+        let (file, _, _) = Self::open_wal_file_inner(path, sync_policy, want_direct)?;
+        Ok(file)
+    }
+
     fn open_wal_file(path: &Path, sync_policy: SyncPolicy) -> Result<(File, u64, bool)> {
+        Self::open_wal_file_inner(path, sync_policy, sync_policy == SyncPolicy::DirectSync)
+    }
+
+    fn open_wal_file_inner(
+        path: &Path,
+        _sync_policy: SyncPolicy,
+        want_direct: bool,
+    ) -> Result<(File, u64, bool)> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -290,7 +355,7 @@ impl WalBackend {
         opts.create(true).truncate(false).read(true).write(true);
         let mut direct_enabled = false;
         #[cfg(target_os = "linux")]
-        if sync_policy == SyncPolicy::DirectSync {
+        if want_direct {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_DIRECT | libc::O_DSYNC);
             direct_enabled = true;
@@ -322,7 +387,7 @@ impl WalBackend {
         // For `DirectSync`, pre-zeroing converts ext4 unwritten extents into written extents
         // up-front, giving ~3.2x higher durable O_DIRECT|O_DSYNC throughput (11 -> 36+ MiB/s).
         if existing_len == 0 {
-            const PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+            const PREALLOC_BYTES: usize = WAL_SEGMENT_BYTES as usize;
             if direct_enabled {
                 let mut zero_writer = OpenOptions::new().write(true).open(path)?;
                 let zeros = vec![0u8; 1024 * 1024];
@@ -363,21 +428,30 @@ impl WalBackend {
     fn spawn_pwritev(path: PathBuf, sync_policy: SyncPolicy, shards: usize) -> Result<Self> {
         let mut small_shards = Vec::with_capacity(shards);
         for s in 0..shards {
-            let (file, off, direct) =
-                Self::open_wal_file(&Self::shard_path(&path, s), sync_policy)?;
+            let spath = Self::shard_path(&path, s);
+            let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
+            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-pwritev-s{s}"))
-                .spawn(move || pwritev_worker_loop(file, off, sync_policy, direct, rx))?;
+                .spawn(move || pwritev_worker_loop(file, off, sync_policy, direct, pool, rx))?;
             small_shards.push(tx);
         }
-        let (jumbo_file, jumbo_off, jumbo_direct) =
-            Self::open_wal_file(&Self::jumbo_path(&path), sync_policy)?;
+        let jpath = Self::jumbo_path(&path);
+        let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
+        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
             .name("borges-wal-pwritev-jumbo".into())
             .spawn(move || {
-                pwritev_worker_loop(jumbo_file, jumbo_off, sync_policy, jumbo_direct, jumbo_rx)
+                pwritev_worker_loop(
+                    jumbo_file,
+                    jumbo_off,
+                    sync_policy,
+                    jumbo_direct,
+                    jumbo_pool,
+                    jumbo_rx,
+                )
             })?;
         info!(
             path = %path.display(),
@@ -409,16 +483,20 @@ impl WalBackend {
 
         let mut small_shards = Vec::with_capacity(shards);
         for (s, ring) in rings.into_iter().enumerate() {
-            let (file, off, direct) =
-                Self::open_wal_file(&Self::shard_path(&path, s), sync_policy)?;
+            let spath = Self::shard_path(&path, s);
+            let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
+            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-iouring-s{s}"))
-                .spawn(move || io_uring_worker_loop(ring, file, off, sync_policy, direct, rx))?;
+                .spawn(move || {
+                    io_uring_worker_loop(ring, file, off, sync_policy, direct, pool, rx)
+                })?;
             small_shards.push(tx);
         }
-        let (jumbo_file, jumbo_off, jumbo_direct) =
-            Self::open_wal_file(&Self::jumbo_path(&path), sync_policy)?;
+        let jpath = Self::jumbo_path(&path);
+        let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
+        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
             .name("borges-wal-iouring-jumbo".into())
@@ -429,6 +507,7 @@ impl WalBackend {
                     jumbo_off,
                     sync_policy,
                     jumbo_direct,
+                    jumbo_pool,
                     jumbo_rx,
                 )
             })?;
@@ -519,12 +598,14 @@ fn pwritev_worker_loop(
     mut offset: u64,
     sync_policy: SyncPolicy,
     direct: bool,
+    pool: RollingSegmentPool,
     rx: Receiver<WriteReq>,
 ) {
     use std::io::{Seek, SeekFrom};
     if let Err(e) = file.seek(SeekFrom::Start(offset)) {
         warn!("WAL seek failed: {e}");
     }
+    let mut segment_base_offset: u64 = 0;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf = AlignedBuf::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
@@ -543,18 +624,29 @@ fn pwritev_worker_loop(
         }
         let batch_size = batch.len();
         let io_start = Instant::now();
-        let mut offsets = Vec::with_capacity(batch_size);
-        let write_start = offset;
+        let mut rel_offsets = Vec::with_capacity(batch_size);
         write_buf.clear();
+        let mut rel = 0u64;
         for req in &batch {
-            offsets.push(offset);
+            rel_offsets.push(rel);
             let frame_len = append_wal_frame(&mut write_buf, &req.data);
-            offset += frame_len as u64;
+            rel += frame_len as u64;
         }
         if direct {
-            let aligned = write_buf.pad_to_sector();
-            offset = write_start + aligned as u64;
+            write_buf.pad_to_sector();
         }
+        let write_len = write_buf.len() as u64;
+        if offset > 0
+            && offset + write_len > WAL_SEGMENT_BYTES
+            && let Ok(next_file) = pool.next_segment()
+        {
+            segment_base_offset += offset;
+            offset = 0;
+            file = next_file;
+            let _ = file.seek(SeekFrom::Start(0));
+        }
+        let write_start = offset;
+        offset += write_len;
         let io_err = file
             .write_all(write_buf.as_slice())
             .and_then(|()| match sync_policy {
@@ -566,7 +658,8 @@ fn pwritev_worker_loop(
             .map(|e| e.to_string());
         let io_ns = io_start.elapsed().as_nanos() as u64;
 
-        for (req, entry_offset) in batch.drain(..).zip(offsets) {
+        for (req, rel_off) in batch.drain(..).zip(rel_offsets) {
+            let entry_offset = segment_base_offset + write_start + rel_off;
             let handoff_ns = received_at
                 .saturating_duration_since(req.submitted_at)
                 .as_nanos() as u64;
@@ -586,15 +679,16 @@ fn pwritev_worker_loop(
 
 /// Group-commit worker using `io-uring` directly on a dedicated OS thread.
 /// Supports up to `MAX_IN_FLIGHT_IOS` pipelined group-commit writes in flight
-/// simultaneously (for `DirectSync` / `OsBuffered`) so NVMe queue depth scales > 1
-/// while preserving single-writer-per-file sequential offsets.
+/// simultaneously (for `DirectSync` / `OsBuffered`) and rotates across a
+/// background-preallocated 64 MiB `RollingSegmentPool` to prevent ext4 grow stalls.
 #[cfg(target_os = "linux")]
 fn io_uring_worker_loop(
     mut ring: io_uring::IoUring,
-    file: File,
+    mut file: File,
     mut offset: u64,
     sync_policy: SyncPolicy,
     direct: bool,
+    pool: RollingSegmentPool,
     rx: Receiver<WriteReq>,
 ) {
     use io_uring::{opcode, squeue, types};
@@ -609,8 +703,53 @@ fn io_uring_worker_loop(
         err: Option<String>,
     }
 
+    fn reap_ready_cqes(
+        ring: &mut io_uring::IoUring,
+        slots: &mut [IoSlot],
+        in_flight_count: &mut usize,
+    ) {
+        for cqe in ring.completion() {
+            let slot_idx = cqe.user_data() as usize;
+            if slot_idx >= slots.len() {
+                continue;
+            }
+            let slot = &mut slots[slot_idx];
+            if cqe.result() < 0 && slot.err.is_none() {
+                slot.err = Some(format!(
+                    "io_uring cqe error (slot={slot_idx}): errno {}",
+                    -cqe.result()
+                ));
+            }
+            slot.pending_cqes = slot.pending_cqes.saturating_sub(1);
+            if slot.pending_cqes == 0 && slot.in_flight {
+                slot.in_flight = false;
+                *in_flight_count -= 1;
+                let io_ns = slot.io_start.elapsed().as_nanos() as u64;
+                let batch_size = slot.reqs.len();
+                let received_at = slot.received_at;
+                let err = slot.err.take();
+                for (req, entry_offset) in slot.reqs.drain(..) {
+                    let handoff_ns = received_at
+                        .saturating_duration_since(req.submitted_at)
+                        .as_nanos() as u64;
+                    let res = match &err {
+                        None => Ok(WalAppendResult {
+                            wal_offset: entry_offset,
+                            handoff_ns,
+                            io_ns,
+                            group_batch_size: batch_size,
+                        }),
+                        Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                    };
+                    let _ = req.ack.send(res);
+                }
+            }
+        }
+    }
+
     const MAX_IN_FLIGHT_IOS: usize = 4;
-    let fd = types::Fd(file.as_raw_fd());
+    let mut fd = types::Fd(file.as_raw_fd());
+    let mut segment_base_offset: u64 = 0;
     let want_sync =
         sync_policy == SyncPolicy::EveryBatch || (sync_policy == SyncPolicy::DirectSync && !direct);
     // For linked Write+Fsync (`EveryBatch`), keep QD=1 so fsync ordering is trivial;
@@ -654,39 +793,66 @@ fn io_uring_worker_loop(
             };
 
             let slot_idx = slots.iter().position(|s| !s.in_flight).unwrap();
-            let slot = &mut slots[slot_idx];
-            slot.received_at = Instant::now();
-            slot.reqs.clear();
-            slot.buf.clear();
-            slot.err = None;
+            let write_len = {
+                let slot = &mut slots[slot_idx];
+                slot.received_at = Instant::now();
+                slot.reqs.clear();
+                slot.buf.clear();
+                slot.err = None;
 
-            let write_start_offset = offset;
-            let mut drained_bytes = first.data.len();
-            let first_len = append_wal_frame(&mut slot.buf, &first.data);
-            slot.reqs.push((first, offset));
-            offset += first_len as u64;
+                let mut drained_bytes = first.data.len();
+                let mut rel_off = 0u64;
+                let first_len = append_wal_frame(&mut slot.buf, &first.data);
+                slot.reqs.push((first, rel_off));
+                rel_off += first_len as u64;
 
-            while slot.reqs.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES
-            {
-                match rx.try_recv() {
-                    Ok(req) => {
-                        drained_bytes += req.data.len();
-                        let flen = append_wal_frame(&mut slot.buf, &req.data);
-                        slot.reqs.push((req, offset));
-                        offset += flen as u64;
-                    }
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        channel_closed = true;
-                        break;
+                while slot.reqs.len() < MAX_GROUP_COMMIT_REQS
+                    && drained_bytes < MAX_GROUP_COMMIT_BYTES
+                {
+                    match rx.try_recv() {
+                        Ok(req) => {
+                            drained_bytes += req.data.len();
+                            let flen = append_wal_frame(&mut slot.buf, &req.data);
+                            slot.reqs.push((req, rel_off));
+                            rel_off += flen as u64;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            channel_closed = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if direct {
-                let aligned = slot.buf.pad_to_sector();
-                offset = write_start_offset + aligned as u64;
+                if direct {
+                    slot.buf.pad_to_sector();
+                }
+                slot.buf.len() as u64
+            };
+
+            // Rotate to next pre-zeroed 64 MiB segment BEFORE exceeding WAL_SEGMENT_BYTES.
+            // Drain all in-flight I/Os on the current `fd` first so the kernel never sees a closed fd.
+            if offset > 0 && offset + write_len > WAL_SEGMENT_BYTES {
+                while in_flight_count > 0 {
+                    if ring.submit_and_wait(1).is_err() {
+                        break;
+                    }
+                    reap_ready_cqes(&mut ring, &mut slots, &mut in_flight_count);
+                }
+                if let Ok(next_file) = pool.next_segment() {
+                    segment_base_offset += offset;
+                    offset = 0;
+                    file = next_file;
+                    fd = types::Fd(file.as_raw_fd());
+                }
             }
 
+            let write_start_offset = offset;
+            offset += write_len;
+
+            let slot = &mut slots[slot_idx];
+            for (_, off) in &mut slot.reqs {
+                *off += segment_base_offset + write_start_offset;
+            }
             slot.io_start = Instant::now();
             let expected_cqes = if want_sync { 2 } else { 1 };
             let mut push_err: Option<String> = None;
@@ -750,43 +916,7 @@ fn io_uring_worker_loop(
             continue;
         }
 
-        for cqe in ring.completion() {
-            let slot_idx = cqe.user_data() as usize;
-            if slot_idx >= slots.len() {
-                continue;
-            }
-            let slot = &mut slots[slot_idx];
-            if cqe.result() < 0 && slot.err.is_none() {
-                slot.err = Some(format!(
-                    "io_uring cqe error (slot={slot_idx}): errno {}",
-                    -cqe.result()
-                ));
-            }
-            slot.pending_cqes = slot.pending_cqes.saturating_sub(1);
-            if slot.pending_cqes == 0 && slot.in_flight {
-                slot.in_flight = false;
-                in_flight_count -= 1;
-                let io_ns = slot.io_start.elapsed().as_nanos() as u64;
-                let batch_size = slot.reqs.len();
-                let received_at = slot.received_at;
-                let err = slot.err.take();
-                for (req, entry_offset) in slot.reqs.drain(..) {
-                    let handoff_ns = received_at
-                        .saturating_duration_since(req.submitted_at)
-                        .as_nanos() as u64;
-                    let res = match &err {
-                        None => Ok(WalAppendResult {
-                            wal_offset: entry_offset,
-                            handoff_ns,
-                            io_ns,
-                            group_batch_size: batch_size,
-                        }),
-                        Some(msg) => Err(anyhow::anyhow!("{msg}")),
-                    };
-                    let _ = req.ack.send(res);
-                }
-            }
-        }
+        reap_ready_cqes(&mut ring, &mut slots, &mut in_flight_count);
     }
 }
 

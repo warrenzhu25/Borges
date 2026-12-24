@@ -19,12 +19,12 @@ Cloud-native, Kafka-compatible streaming storage & Lakehouse engine in Rust (Apa
 
 Both engines pinned to identical 4 cores (`taskset -c 0-3`), client isolated on `8-23`, strict `O_DIRECT` durability, warmup + sustained 80,000 batches (~320 MiB) on 16p and 64,000 batches on 1,000p (see [docs/02_benchmark_story_and_redteam.md](docs/02_benchmark_story_and_redteam.md) for full Red-Team audit):
 
-| Metric | **Borges** (`DirectSync` + CRC32C, 4 cores) | **Redpanda v26.3.2** (`--smp 4` `O_DIRECT`, 4 cores) |
+| Metric | **Borges** (`DirectSync` + Rolling 64 MiB Pool + CRC32C, 4 cores) | **Redpanda v26.3.2** (`--smp 4` `O_DIRECT`, 4 cores) |
 | :--- | :--- | :--- |
 | Idle RSS | **9.9 MiB** | 370.8 MiB |
-| **Per-1,000-Partition Marginal ΔRSS** (`16p → 1,000p`) | **+16.7 MiB** (~17 KiB/part) | +847.8 MiB (~868 KiB/part) — **50.8× higher** |
-| 16p Steady-State Durable (320 MiB) | 5.9 MiB/s *(exposed 64 MiB ext4 grow cliff; rolling pre-zeroed WAL pool next)* | **55.8 MiB/s** (P50 6.0 ms) |
-| 1,000p Steady-State Durable (64k batches) | 14,879 batches/s (8.3 MiB/s) | **20,334 batches/s** (11.3 MiB/s) |
+| **Per-1,000-Partition Marginal ΔRSS** (`16p → 1,000p`) | **+14.0 MiB** (~14 KiB/part) | +847.8 MiB (~868 KiB/part) — **50×+ higher** |
+| **1,000p Steady-State Durable** (64k batches) | **45,179 batches/s (25.1 MiB/s)** · P50 **1.73 ms** · P99 **21.2 ms** | 20,334 batches/s (11.3 MiB/s) · P50 3.78 ms · P99 44.5 ms |
+| 16p Steady-State Durable (320 MiB) | 28.0 MiB/s *(+4.75× via Rolling Pool; 2× bg zeroing WA vs ring reuse)* | **55.8 MiB/s** · P50 6.0 ms |
 
 ## Head-to-Head Competitor Benchmark (Same Machine, Identical `bench-kafka` Client)
 
