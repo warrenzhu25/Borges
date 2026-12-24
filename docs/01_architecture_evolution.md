@@ -1,77 +1,109 @@
-# 从零设计 Borges：为什么我们放弃 Thread-per-Core，押注单 Tokio + 共享顺序 WAL + 云原生极速扩缩容
+# 从零设计 Borges：为什么我们放弃流行的 Thread-per-Core，押注云原生共享日志与秒级扩缩容？
 
-> 这是 Borges 架构演进系列的第一篇。本文记录我们从调研 Kafka / Redpanda / Iggy / AutoMQ / WarpStream / Tansu 开始，如何通过第一性原理推演与三方前沿模型交叉验证，定下最终架构，并在真实压测与联调中踩坑、修正、落地的全过程。
-
----
-
-## 1. 起点：为什么要做一个“全新的” Kafka 替代品？
-
-我们最初的想法很直接：做一个 **Apache 2.0、Rust 原生、兼容 Kafka 协议、具备云原生极速扩缩容与 Zero-ETL 湖仓一体能力**的流存储引擎。
-
-动手之前，我们把市面上最强的几个竞品全部拆了一遍，看清了各自的天花板和硬伤：
-
-| 竞品 | 技术路线 | 它最强的维度 | 核心短板 / 我们的切入点 |
-| :--- | :--- | :--- | :--- |
-| **Redpanda** | C++ / Seastar（Thread-per-Core + `O_DIRECT` + `io_uring`） | 单机/3 节点 NVMe 极低尾延迟与强刷盘吞吐 | BSL 非开源协议；每分区独立目录 + 独立 Raft，千/万级分区内存暴涨、扩缩容需搬运 TB 级数据 |
-| **Apache Iggy** | Rust（Thread-per-Core + `io_uring`） | 单机极限小包 QPS 与微秒级延迟 | 不兼容 Kafka 协议，偏单机定位，缺乏云原生对象存储分层与湖仓生态 |
-| **AutoMQ** | Java/Scala（Kafka 内核 + S3Stream 共享日志） | 秒级无状态扩缩容、跨 AZ 零流量费、十万级分区 | 仍是 JVM 生态，内存底噪高、GC 尾延迟难彻底根除 |
-| **WarpStream** | Go（100% 写 S3，无本地盘） | 极致运维简单、零本地盘成本 | 写入延迟受限于 S3 RTT（P50 常在 150–400 ms），不适合 `< 10 ms` 实时场景 |
-| **Tansu** | Rust（Tokio + 对象存储/SQLite） | 轻量简洁、Zero-ETL 直出 Parquet/Iceberg | 吞吐和尾延迟较弱，面向轻量场景 |
-
-**我们的定位由此清晰**：
-> 用 **Rust + Apache 2.0**，同时吃下 **AutoMQ 的云原生秒级扩缩容/高分区扇出优势** + **逼近 Redpanda 的裸机低延迟** + **Zero-ETL 原生 Parquet/Iceberg 湖仓能力**。
+> 如果你用过 Apache Kafka，大概率经历过这些痛点：集群扩容一次要搬运几 TB 历史数据、等上几个小时；分区数一上千，磁盘随机写和内存占用就开始失控；为了把流数据导进数据湖（Iceberg / Parquet），还要额外部署一整套 Flink / Kafka Connect 链路。
+>
+> **Borges** 是我们用 Rust 从零打造的新一代云原生流存储引擎（Apache 2.0 开源、原生兼容 Kafka 协议）。这篇文章不堆砌术语，从头讲清我们为什么做这个项目、在最关键的架构岔路口做了哪些取舍，以及如何解决云原生消息队列最难啃的两块骨头：**秒级扩缩容**与**冷热缓存切换**。
 
 ---
 
-## 2. 第一个关键岔路口：要不要学 Iggy / Redpanda 搞 Thread-per-Core？
+## 一、先看清战场：市面上的“下一代 Kafka”各自强在哪？
 
-这是一个必须在写第一行代码前就定死的不可逆决策。我们也曾动摇：Rust 做高性能存储，是不是必须上 `monoio` / `compio`（Thread-per-Core + `io_uring`）？
+动手写第一行代码之前，我们把业界公认最强的几个流存储项目拆了一遍，看看它们各自把哪一块做到了极致，又留下了哪些空白：
 
-我们专门让三方前沿模型交叉验证，并结合第一性原理做了拆解：
+- **Redpanda（C++ / Seastar）**：单机和 3 节点 NVMe 场景的性能王者。它彻底告别了 JVM 和垃圾回收（GC）卡顿，延迟极低。但它的短板同样明显：首先，协议采用 BSL 商业许可，并非纯粹的 Apache 2.0 开源；其次，它延续了 Kafka“**每个分区独立目录、独立文件、独立 Raft 共识组**”的设计，一旦集群跑到几千、上万个分区，内存开销会随分区数线性暴涨，扩容时依然需要跨节点搬运海量历史数据。
+- **Apache Iggy（Rust）**：单机极限速度的标杆，用 Rust 把本地磁盘和网络压榨到了每秒数百万条消息。但它的定位偏向单机/嵌入式，**不兼容 Kafka 协议**，也没有围绕云端对象存储（S3/GCS）和湖仓一体（Lakehouse）去设计。
+- **AutoMQ（Java/Scala）**：云原生架构的先行者。它把历史数据直接存到共享对象存储（S3），实现了秒级扩缩容、零数据迁移和跨可用区零流量费，单集群可以稳稳扛住十万级分区。但它的内核仍然建立在 JVM 和 Kafka 历史代码之上，内存底噪高、GC 尾延迟问题依然存在。
+- **WarpStream（Go）**：走到了另一个极端——彻底不要本地磁盘，所有消息直接写进 S3。运维极其简单，但因为每次写入都要等 S3 的网络往返（RTT），写入延迟通常在 **150–400 毫秒**，无法满足要求 `< 10 毫秒` 延迟的实时业务。
 
-1. **为什么 Iggy / Redpanda 选 Thread-per-Core？**
-   - 它们的目标是在本地 NVMe 上把单机微秒级极限压榨干净，且整条栈（网络、存储、共识）全部自研 C++/Rust，不依赖 Tokio 生态。
-2. **为什么 Borges 坚决选「单 Tokio 运行时 + 专用 WAL OS 线程 + Rayon 隔离池」（Option A）？**
-   - **生态决定上限**：Kafka 协议（`kafka-protocol`）、云对象存储（`object_store`）、Iceberg/Parquet（`arrow`/`parquet`）、分布式共识（`openraft`）在 Rust 生态里 100% 原生基于 Tokio。如果在 Tokio 上硬桥接另一套 Thread-per-Core 运行时，跨运行时 channel 桥接不仅复杂度爆炸，反而引入额外延迟。
-   - **瓶颈不在异步运行时**：流存储真正的瓶颈在**磁盘持久化（`fdatasync` / `O_DIRECT`）和对象存储 RTT**，而不是 epoll/Tokio 调度。我们在原型 Day 1 就用 `wal=null` 实测证伪了“Tokio 是瓶颈”的担忧：纯 Tokio + Kafka 协议基线跑到了 **63,945 batches/s、P50 = 0.15 ms**，比物理磁盘刷盘快 20 倍以上。
+看清这四家的定位后，**Borges 的目标就非常清晰了**：
+> 用 **Rust + Apache 2.0**，把 **AutoMQ 的云原生秒级扩缩容与万级分区能力**、**逼近 Redpanda 的低延迟与极低内存**，以及 **Zero-ETL 原生输出 Parquet/Iceberg 数据湖** 揉进同一个简洁的引擎里。
 
-于是，Borges 定下了 **4 域 CPU 隔离模型**：
+---
+
+## 二、第一个生死抉择：要不要学 Redpanda / Iggy 搞“每核独立线程（Thread-per-Core）”？
+
+在 Rust 高性能基础设施圈子里，有一个非常流行的话题叫 **Thread-per-Core（每核一线程，也常称 Shared-Nothing 运行时）**。
+
+> **概念小贴士：什么是 Thread-per-Core？**
+> 传统多线程程序（如标准 Tokio）是“线程池”模式：多个 CPU 核心共享一个任务队列，任务可以在不同核心间自由调度迁移，共享数据时需要加锁。而 Thread-per-Core（如 C++ 的 Seastar、Rust 的 `monoio` / `compio`）是把每个 CPU 核变成一座孤岛：每个核跑一个独立事件循环，独享一部分内存和网络连接，核与核之间完全不共享锁，只靠消息队列通信。
+
+做 Redis 这类纯内存、计算密集型数据库时，Thread-per-Core 非常管用，因为省掉的每一纳秒锁竞争和 CPU 缓存失效都能直接变成 QPS。
+
+**但消息队列和 Redis 不一样。** 我们专门组织了三方前沿模型做架构交叉验证，最后得出了一个反直觉但非常扎实的结论：**Borges 应该坚决放弃 Thread-per-Core，采用「单 Tokio 异步运行时 + 专用磁盘写入 OS 线程 + 独立 CPU 压缩池」架构。**
+
+理由只有两条，都非常实在：
+
+1. **瓶颈不在 CPU 调度，而在磁盘与对象存储 I/O**
+   为了不拍脑袋，我们在原型第一天就做了一个极端实验：把磁盘写入换成空操作（`wal=null`），纯测 Tokio + Kafka 协议解析 + 内存队列的极限速度。结果跑出了 **63,945 batches/s、中位延迟 0.15 毫秒**——比物理磁盘持久化刷盘快了 20 倍以上。这直接证明：在流存储引擎里，Tokio 根本不是瓶颈。
+2. **Rust 生态是决定工程上限的关键**
+   我们要做的是云原生流存储 + 湖仓一体，核心依赖包括 Kafka 协议库（`kafka-protocol`）、云对象存储库（`object_store`）、列式存储库（`arrow`/`parquet`）和分布式共识库（`openraft`）。它们在 Rust 世界里 **100% 原生基于 Tokio**。如果强行引入另一套 Thread-per-Core 运行时，不仅要自己重写大量轮子，跨运行时桥接带来的复杂性和延迟反而得不偿失。
+
+但我们也没有因此放弃“无锁”的好处。Borges 把整个进程清晰地拆成了 **4 个互不干扰的执行域**：
 
 ```text
-1. Tokio Async Runtime      -> TCP 接入 + Kafka 协议 + 共享无锁 Partition Actor（协程，非 OS 线程）
-2. WAL Dedicated OS Threads -> 严格「一文件一写入线程」，直调 io_uring（自动降级 pwritev）
-3. StreamsetFlusher (Tokio) -> 多分区聚合打包 + Semaphore 8 路并发 ObjectStore::put
-4. Rayon CPU Pool (OS 线程) -> 专跑 Zstd / Parquet 湖仓压缩，与前台 Kafka 流量物理隔离
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 1. Tokio 异步运行时（网络接入 + Kafka 协议 + Partition Actor 协程）        │
+│    • 每个分区是一个轻量的 Tokio 协程（Actor），不是操作系统线程！           │
+│    • 即使开 10,000 个分区，也只占极少内存，且每个分区的状态完全独占、无需加锁  │
+└───────────────────────────┬──────────────────────────┬──────────────────┘
+                            │ 无锁有界队列              │ 异步批处理队列
+                            ▼                          ▼
+┌────────────────────────────────────┐  ┌─────────────────────────────────┐
+│ 2. 专用磁盘 WAL 操作系统线程         │  │ 3. StreamsetFlusher（后台上传）  │
+│    • 严格「一个文件只由一个线程写」    │  │    • 把多个分区的小批次打成一个大包│
+│    • 直接调用 Linux io_uring        │  │    • 8 路并发上传至 S3 对象存储   │
+│    • 不受限环境自动降级 pwritev      │  │    • 原子提交元数据到 MetaStore   │
+└────────────────────────────────────┘  └────────────────┬────────────────┘
+                                                         ▼
+                                        ┌─────────────────────────────────┐
+                                        │ 4. Rayon 独立 CPU 压缩池         │
+                                        │    • 专跑 Parquet / Zstd 压缩    │
+                                        │    • 与前台 Tokio 线程物理隔离    │
+                                        └─────────────────────────────────┘
 ```
 
----
-
-## 3. 核心架构支柱：极速扩缩容（零数据迁移）是怎么做的？
-
-传统 Kafka / Redpanda 扩缩容动辄数小时，根源在于**计算节点和本地磁盘历史数据强耦合**。Borges 将数据生命周期拆为三层：
-
-1. **热写 WAL + 共享对象存储 Streamset**
-   - 本地 WAL 只负责兜住最近几百毫秒的未刷盘窗口；后台 `StreamsetFlusher` 将多个分区的 `RecordBatch` 打包为不可变 Streamset 对象（每个分区在对象内连续存放，支持 S3 精确 `GET Range`），并发上传至 S3 后即可截断本地 WAL。
-   - 历史数据 100% 沉淀在共享 S3 上，新 Broker 接管分区时**零字节历史数据迁移**。
-
-2. **分布式 `openraft` 共识 `MetaStore` + 单调 `lease_epoch` Fencing**
-   - 每个分区的 `(lease_epoch, next_offset, segments[])` 由 3 节点 `openraft` 共识状态机维护。
-   - 故障转移或扩缩容时，新 Broker 只需调用 `acquire_partition_lease(topic, partition)` 将 `lease_epoch` 原子 `+1`；僵尸旧 Broker 携带旧 epoch 的任何 `commit_streamset` 都会被状态机直接拒绝（`StaleLeaseEpoch`）。
-   - **真实踩坑记录**：在首次接入真实 SeaweedFS HTTP S3 联调时，我们抓到了一个教科书级别的并发 Bug——`get_or_create_partition` 在拿写锁之前先调了 `acquire_partition_lease`，导致 4 个并发首写请求把同一个分区的 `lease_epoch` 连续顶到 5，把第一个拿到写锁的 Actor 自己 fence 掉了！将租约获取移入写锁内的双重检查后彻底根治。
-
-3. **解决极速扩缩容的最大痛点：新节点「热缓存为空」引发的 S3 GET 风暴**
-   - 写路径无状态了，但读路径怎么办？新 Broker 刚接管分区时内存 `TailCache` 是空的，若大量消费者同时拉旧数据，会瞬间打爆 S3 GET。
-   - Borges 采用 **4 套组合拳**：
-     1. **实时追尾零冷读**：新写入流量直接进入新 Broker 的 `TailCache`，90% 的实时消费者几百毫秒内自然切回内存热读。
-     2. **独立有界 `WarmSegmentCache`（Singleflight 合并）**：每个分区 Actor 内部维护独立于 `TailCache` 的 8 MiB 温读缓存。10 个消费组同时拉取同一段冷数据时，只触发 **1 次 S3 `GET Range`**，其余 9 次直接命中内存，且绝不驱逐热写 `TailCache`。
-     3. **优雅迁移前异步预热**：计划内扩缩容切流前，新节点先异步预加载最近几十 MB 尾部数据再切 `lease_epoch`。
-     4. **3 层统一 `Fetch` 降级**：热 `TailCache` → 温 `WarmSegmentCache` / S3 Streamset → 冷 `borges-lakehouse` Parquet（即使 Streamset 已被 GC，仍可直接从 Parquet 透明回放 Kafka `RecordBatch`）。
+这样做的好处一目了然：**既拿到了单 Tokio 的完整生态和低开发成本，又通过 Actor 模式拿到了分区级无锁并发，还把重度的磁盘 I/O 和 Parquet 压缩彻底隔离出了前台网络线程。**
 
 ---
 
-## 4. 诚实的边界：距离生产级“完全体”还差什么？
+## 三、核心杀手锏：云原生“极速扩缩容”到底是怎么实现的？
 
-经过三方红队审计，我们明确记录当前架构的 3 个生产必补项（将在后续里程碑中逐一落地）：
-1. **数据面共享 WAL**：当前本地 ext4 WAL 若遇宿主机永久损坏，会丢失最后 ~250ms 未刷 S3 的窗口；生产 RPO=0 需要对接跨故障域共享 WAL（如云盘 Multi-Attach 或轻量 3 副本 WAL 池），且将 `lease_epoch` fencing 下沉到 WAL 存储层。
-2. **控制面与数据面租约续约隔离**：避免 MetaStore 慢盘导致大面积租约同时过期引发惊群，需要独立续约线程 + 租约 TTL 随机抖动 + 孤儿 S3 对象 GC。
-3. **更完整的 Kafka 协议语义**：当前已通过 Apache Kafka 4.x 官方 `kafka-topics.sh`、`kafka-producer-perf-test.sh`（含 `InitProducerId` 幂等）、`kafka-consumer-perf-test.sh`（Consumer Group + Rebalance）全链路兼容验证；后续继续补齐事务、压缩编解码与 `LogAppendTime`。
+传统 Kafka 扩容之所以慢，是因为 **“算力”和“数据”绑死在同一台机器上**。想把 1 个分区从机器 A 迁到机器 B，机器 B 必须先把机器 A 硬盘里的几百 GB 历史日志跨网拷完，才能接管流量。
+
+Borges 参考 AutoMQ 的核心理念，把**存算彻底分离**：
+
+### 1. 本地盘只留“热缓冲”，历史数据全上云（Streamset）
+- 当生产者（Producer）发来消息时，Borges 先把数据追加到本地顺序 **WAL（Write-Ahead Log，预写日志）**，保证低延迟返回 ACK。
+- 后台的 `StreamsetFlusher` 每隔约 250 毫秒（或攒满 8 MiB）就会把多个分区的数据**拼成一个不可变的大对象（Streamset）**，并发上传到共享的 S3 对象存储。
+- 对象内的数据按分区连续排列，元数据记录了每个分区在对象里的精确起止字节偏移（`byte_offset .. byte_offset + byte_len`），消费冷数据时可以直接用 S3 的 `GET Range` 精确拉取，避免读放大。
+- 一旦上传 S3 并提交元数据成功，本地 WAL 就可以安全回收。**这意味着历史数据 100% 都在共享 S3 上，新扩容出来的机器根本不需要搬运任何历史数据！**
+
+### 2. 如何防止“脑裂”（两个节点同时觉得自己是主节点）？
+当机器 A 发生网络抖动、集群把分区切给机器 B 时，最可怕的场景是：机器 A 过一会儿恢复了，继续往 S3 写数据并提交元数据，把机器 B 的数据覆盖掉（俗称“僵尸写者 / 脑裂”）。
+
+Borges 用 **`openraft` 分布式共识元数据存储（MetaStore） + 单调递增租约版本号（`lease_epoch`）** 彻底堵死这个漏洞：
+- 每个分区在 `MetaStore` 里都有一个只增不减的整数 `lease_epoch`（比如初始为 1）。
+- 新节点 B 接管分区时，必须先向 `MetaStore` 申请租约，把 `lease_epoch` 原子递增为 `2`。
+- 之后旧节点 A 哪怕醒过来，它手里拿的还是旧的 `lease_epoch = 1`；只要它试图向 `MetaStore` 提交任何数据段，Raft 状态机一核对版本号（`1 != 2`），立刻拒绝（`StaleLeaseEpoch`），直接把它隔离在外。
+
+> **一个真实的踩坑插曲**：我们在接真实 SeaweedFS S3 联调时，还真撞上了一个教科书级别的并发 Bug。当时 4 个并发写入请求同时打到一个刚创建的分区，我们的代码在**拿到写锁之前**就调用了 `acquire_partition_lease`，导致 4 个请求把同一个分区的 `lease_epoch` 连续顶到了 5，结果第一个真正创建分区 Actor 的请求手里拿着 `epoch = 1`，后台刷盘时居然把自己给 fence 拒绝了！把租约申请放进写锁的双重检查里后，问题瞬间根治。
+
+### 3. 灵魂拷问：写入可以秒级无状态切换，但新节点「本地热缓存是空的」，读数据不会很慢吗？
+这是一个非常犀利、直击要害的问题。新节点 B 刚接管分区时，内存里的热缓存（`TailCache`）确实是空的。如果此时有 10 个消费者同时来拉取几分钟前的数据，全部打到 S3，就会引发 **S3 GET 风暴**，延迟瞬间飙升、费用也跟着暴涨。
+
+Borges 用 **4 套组合拳**化解这个问题：
+
+1. **90% 以上的实时消费者其实「零冷读」**：绝大多数消息队列业务是“实时追尾消费”（消费刚发进来的最新消息）。新节点 B 接管后，新的写入流量会直接进入 B 的内存 `TailCache`，实时消费者几百毫秒内就会自然切回内存热读，根本碰不到 S3。
+2. **优雅扩缩容（计划内迁移）的「无感预热」**：主动扩容或负载均衡不是突然断电。切流量之前，控制面可以先让新节点 B 异步把该分区最近几十 MB 的尾部数据预加载进内存，等预热完成后再原子切换 `lease_epoch`——对消费者而言 **0 冷读、0 抖动**。
+3. **突发宕机时的「温缓存请求合并（WarmSegmentCache / Singleflight）」**：如果是旧节点突然崩溃来不及预热，多个消费组同时来拉同一段冷数据怎么办？我们在每个分区 Actor 内部专门划出了一块独立的有界温缓存（`WarmSegmentCache`，默认 8 MiB，**与热写 `TailCache` 物理隔离**）。当 10 个消费组同时拉取 `offset 0..1000` 时，只有第 1 个请求真正发一次 S3 `GET Range` 并回填温缓存，后面 9 个请求全部直接命中内存，**把 10 次 S3 请求合并成 1 次**，同时绝不会把热写数据挤出内存。
+4. **冷读透明兜底到 Parquet 数据湖**：即使 S3 上的原始 Streamset 对象因为过期被后台压缩成了 Parquet 文件并被清理，消费者依然可以通过标准的 Kafka `Fetch` 接口无缝读出数据（Borges 会自动从 Parquet 还原成 Kafka `RecordBatch` 返回）。
+
+---
+
+## 四、实话实说：距离生产级“完全体”还差哪几步？
+
+我们坚持不隐瞒短板。目前 Borges 已经跑通了官方 Apache Kafka 4.x 客户端（`kafka-topics.sh`、`kafka-producer-perf-test.sh` 含幂等 `InitProducerId`、`kafka-consumer-perf-test.sh` 含消费组 Rebalance）、3 节点 `openraft` 集群选主容灾、Zero-ETL Parquet 压缩和 3 层冷热回放。但在真正上线扛核心生产流量前，还有 3 件硬骨头必须补齐：
+
+1. **跨故障域共享 WAL**：目前本地 WAL 写在单机 ext4 盘上；如果宿主机彻底物理损坏，最后几百毫秒还没刷到 S3 的数据会丢失。生产级“零丢数（RPO=0）”需要把 WAL 层对接到跨机共享存储（如云盘 Multi-Attach 或轻量 3 副本 WAL 池），并把 `lease_epoch` 校验下沉到 WAL 存储层。
+2. **控制面防惊群保护**：租约续约必须与数据面线程隔离，并给租约超时加上随机抖动（Jitter），防止元数据节点短暂抖动导致全集群租约同时过期、触发集体接管风暴；同时需要后台定时清理被 fence 掉的旧节点遗留在 S3 上的孤儿对象。
+3. **更完整的 Kafka 协议生态**：逐步补齐事务消息、全压缩算法解码以及 `LogAppendTime` 时间戳模式。
