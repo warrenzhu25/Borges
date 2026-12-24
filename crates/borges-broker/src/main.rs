@@ -7,7 +7,11 @@ use anyhow::Result;
 use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_proto::build_single_record_batch;
-use borges_storage::{FileMetaStore, MetaStore, RedbMetaStore, StorageManager};
+use borges_storage::{
+    FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId, RedbMetaStore,
+    RedbRaftLogStore, RedbRaftStateMachine, StorageManager, TcpRaftNetworkFactory,
+    serve_raft_rpc_with_heartbeats,
+};
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -80,6 +84,7 @@ enum BenchKafkaMode {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Start the Kafka-compatible Borges broker.
     Serve {
@@ -115,9 +120,27 @@ enum Command {
         /// S3 secret access key (used with `--s3-endpoint`).
         #[arg(long, default_value = "borges123")]
         s3_secret_key: String,
-        /// Optional shared metadata JSON path (used together with `--object-store-dir` or `--s3-endpoint`).
+        /// Optional shared metadata JSON or `.redb` path (used together with `--object-store-dir` or `--s3-endpoint`).
         #[arg(long)]
         meta_path: Option<PathBuf>,
+        /// Broker ID in a multi-broker cluster (must be unique per broker; >= 1 for Raft nodes).
+        #[arg(long, default_value_t = 0)]
+        broker_id: i32,
+        /// Optional internal Raft RPC listen address (enables persistent 3-node openraft cluster mode).
+        #[arg(long)]
+        raft_listen: Option<SocketAddr>,
+        /// Comma-separated Raft peers as `id=host:port` (e.g. `1=127.0.0.1:19101,2=127.0.0.1:19102,3=127.0.0.1:19103`).
+        #[arg(long)]
+        raft_peers: Option<String>,
+        /// Directory for persistent `raft-log.redb` and `raft-sm.redb`.
+        #[arg(long)]
+        raft_dir: Option<PathBuf>,
+        /// One-time cluster bootstrap flag (only initializes when Raft log is fresh).
+        #[arg(long, default_value_t = false)]
+        raft_bootstrap: bool,
+        /// Shared-secret token authenticating internal Raft RPC traffic.
+        #[arg(long, default_value = "borges-raft-dev-token")]
+        raft_token: String,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -240,6 +263,12 @@ async fn async_main() -> Result<()> {
             s3_access_key,
             s3_secret_key,
             meta_path,
+            broker_id,
+            raft_listen,
+            raft_peers,
+            raft_dir,
+            raft_bootstrap,
+            raft_token,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
@@ -250,6 +279,9 @@ async fn async_main() -> Result<()> {
                 sync_policy.into(),
                 wal_shards,
             )?;
+            let adv_host = advertised_host.unwrap_or_else(|| listen.ip().to_string());
+            let adv_port = advertised_port.unwrap_or(listen.port() as i32);
+
             let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> =
                 if let Some(endpoint) = s3_endpoint {
                     let s3 = AmazonS3Builder::new()
@@ -264,29 +296,119 @@ async fn async_main() -> Result<()> {
                     let default_meta = wal_path
                         .parent()
                         .unwrap_or_else(|| std::path::Path::new("/tmp"))
-                        .join("meta.json");
+                        .join("meta.redb");
                     Some((Arc::new(s3), meta_path.unwrap_or(default_meta)))
                 } else if let Some(dir) = object_store_dir {
                     std::fs::create_dir_all(&dir)?;
                     let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
-                    let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.json"));
+                    let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.redb"));
                     Some((store, meta_file))
                 } else {
                     None
                 };
+
+            // Optional multi-broker persistent openraft metadata controller mode.
+            let cluster_store: Option<Arc<NetworkRaftMetaStore>> = if let Some(rlisten) =
+                raft_listen
+            {
+                let mut peers_map = std::collections::BTreeMap::<NodeId, String>::new();
+                let mut openraft_nodes =
+                    std::collections::BTreeMap::<NodeId, openraft::BasicNode>::new();
+                if let Some(peers_str) = raft_peers {
+                    for entry in peers_str.split(',').filter(|s| !s.trim().is_empty()) {
+                        let (id_s, addr_s) = entry.split_once('=').ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "invalid --raft-peers entry '{entry}', expected id=host:port"
+                            )
+                        })?;
+                        let nid: NodeId = id_s.trim().parse()?;
+                        let addr = addr_s.trim().to_string();
+                        peers_map.insert(nid, addr.clone());
+                        openraft_nodes.insert(nid, openraft::BasicNode { addr });
+                    }
+                }
+                let node_id = broker_id.max(1) as NodeId;
+                peers_map
+                    .entry(node_id)
+                    .or_insert_with(|| rlisten.to_string());
+                openraft_nodes
+                    .entry(node_id)
+                    .or_insert_with(|| openraft::BasicNode {
+                        addr: rlisten.to_string(),
+                    });
+
+                let rdir = raft_dir.unwrap_or_else(|| {
+                    wal_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+                        .join(format!("raft-node-{node_id}"))
+                });
+                let log_store = RedbRaftLogStore::open(rdir.join("raft-log.redb"))?;
+                let is_fresh = log_store.is_fresh()?;
+                let sm = RedbRaftStateMachine::open(&rdir)?;
+                let cfg = Arc::new(
+                    openraft::Config {
+                        heartbeat_interval: 150,
+                        election_timeout_min: 450,
+                        election_timeout_max: 900,
+                        ..Default::default()
+                    }
+                    .validate()?,
+                );
+                let net = TcpRaftNetworkFactory::new(raft_token.clone());
+                let raft = openraft::Raft::new(node_id, cfg, net, log_store, sm.clone()).await?;
+                let hb = HeartbeatTracker::default();
+                let raft_listener = TcpListener::bind(rlisten).await?;
+                tokio::spawn(serve_raft_rpc_with_heartbeats(
+                    raft_listener,
+                    raft.clone(),
+                    raft_token.clone(),
+                    hb.clone(),
+                ));
+                if raft_bootstrap && is_fresh {
+                    let _ = raft.initialize(openraft_nodes).await;
+                }
+                let incarnation_id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64);
+                let net_meta = Arc::new(NetworkRaftMetaStore::new(
+                    node_id as i32,
+                    incarnation_id,
+                    raft,
+                    sm,
+                    peers_map,
+                    raft_token,
+                    hb,
+                    Duration::from_secs(3),
+                    Duration::from_secs(5),
+                ));
+                net_meta
+                    .register_self(adv_host.clone(), adv_port, rlisten.to_string())
+                    .await?;
+                net_meta.spawn_background_loops();
+                Some(net_meta)
+            } else {
+                None
+            };
+
             let storage = match shared_store {
                 Some((store, meta_file)) => {
-                    let use_redb =
-                        meta_file
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| {
-                                ext.eq_ignore_ascii_case("redb") || ext.eq_ignore_ascii_case("db")
-                            });
-                    let meta: Arc<dyn MetaStore> = if use_redb {
-                        Arc::new(RedbMetaStore::open(meta_file)?)
+                    let meta: Arc<dyn MetaStore> = if let Some(ref cluster) = cluster_store {
+                        Arc::clone(cluster) as Arc<dyn MetaStore>
                     } else {
-                        Arc::new(FileMetaStore::open(meta_file)?)
+                        let use_redb =
+                            meta_file
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("redb")
+                                        || ext.eq_ignore_ascii_case("db")
+                                });
+                        if use_redb {
+                            Arc::new(RedbMetaStore::open(meta_file)?)
+                        } else {
+                            Arc::new(FileMetaStore::open(meta_file)?)
+                        }
                     };
                     let compactor = Arc::new(LakehouseCompactor::new(
                         Arc::clone(&store),
@@ -314,14 +436,17 @@ async fn async_main() -> Result<()> {
                 }
             }
             let listener = TcpListener::bind(listen).await?;
-            let broker = BorgesBroker::new(
+            let mut broker = BorgesBroker::new(
                 BrokerConfig {
                     listen_addr: listen,
-                    advertised_host: advertised_host.unwrap_or_else(|| listen.ip().to_string()),
-                    advertised_port: advertised_port.unwrap_or(listen.port() as i32),
+                    advertised_host: adv_host,
+                    advertised_port: adv_port,
                 },
                 storage,
             );
+            if let Some(cluster) = cluster_store {
+                broker = broker.with_cluster(cluster);
+            }
             broker.serve(listener).await?;
         }
         Command::BenchWal {

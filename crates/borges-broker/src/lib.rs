@@ -10,7 +10,7 @@ use anyhow::Result;
 use borges_proto::{
     decode_request_header, encode_response, encode_response_with_capacity, try_split_frame,
 };
-use borges_storage::StorageManager;
+use borges_storage::{NetworkRaftMetaStore, StorageManager};
 use bytes::{Bytes, BytesMut};
 use coordinator::GroupCoordinator;
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
@@ -53,6 +53,7 @@ pub struct BorgesBroker {
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
+    cluster: Option<Arc<NetworkRaftMetaStore>>,
 }
 
 impl BorgesBroker {
@@ -61,7 +62,13 @@ impl BorgesBroker {
             config: Arc::new(config),
             storage,
             coordinator: GroupCoordinator::new(),
+            cluster: None,
         }
+    }
+
+    pub fn with_cluster(mut self, cluster: Arc<NetworkRaftMetaStore>) -> Self {
+        self.cluster = Some(cluster);
+        self
     }
 
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
@@ -76,8 +83,11 @@ impl BorgesBroker {
             let storage = self.storage.clone();
             let config = Arc::clone(&self.config);
             let coordinator = self.coordinator.clone();
+            let cluster = self.cluster.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(socket, config, storage, coordinator).await {
+                if let Err(e) =
+                    handle_connection(socket, config, storage, coordinator, cluster).await
+                {
                     debug!(%peer, error = %e, "connection closed");
                 }
             });
@@ -94,6 +104,7 @@ async fn handle_connection(
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
+    cluster: Option<Arc<NetworkRaftMetaStore>>,
 ) -> Result<()> {
     const MAX_IN_FLIGHT: usize = 16;
     let (mut reader, mut writer) = socket.into_split();
@@ -115,6 +126,7 @@ async fn handle_connection(
                 Arc::clone(&config),
                 storage.clone(),
                 coordinator.clone(),
+                cluster.clone(),
             ));
         }
 
@@ -153,6 +165,7 @@ async fn handle_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request_owned(
     api_key: ApiKey,
     api_version: i16,
@@ -161,6 +174,7 @@ async fn dispatch_request_owned(
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
+    cluster: Option<Arc<NetworkRaftMetaStore>>,
 ) -> Result<Bytes> {
     dispatch_request(
         api_key,
@@ -170,10 +184,24 @@ async fn dispatch_request_owned(
         &config,
         &storage,
         &coordinator,
+        cluster.as_deref(),
     )
     .await
 }
 
+/// Checks whether this broker is currently the valid leased leader for `(topic, partition)`.
+fn is_partition_leader(cluster: Option<&NetworkRaftMetaStore>, topic: &str, pid: i32) -> bool {
+    let Some(c) = cluster else {
+        return true;
+    };
+    if !c.is_local_lease_valid() {
+        return false;
+    }
+    let meta = c.partition_meta(topic, pid);
+    meta.leader_id.is_none() || meta.leader_id == Some(c.broker_id())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     api_key: ApiKey,
     api_version: i16,
@@ -182,6 +210,7 @@ async fn dispatch_request(
     config: &BrokerConfig,
     storage: &StorageManager,
     coordinator: &GroupCoordinator,
+    cluster: Option<&NetworkRaftMetaStore>,
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {
@@ -268,14 +297,38 @@ async fn dispatch_request(
         }
         ApiKey::Metadata => {
             let req = MetadataRequest::decode(body, api_version)?;
-            let mut resp = MetadataResponse::default()
-                .with_controller_id(BrokerId(0))
-                .with_brokers(vec![
+            let brokers = if let Some(c) = cluster {
+                let alive = c.list_alive_brokers();
+                if alive.is_empty() {
+                    vec![
+                        MetadataResponseBroker::default()
+                            .with_node_id(BrokerId(c.broker_id()))
+                            .with_host(StrBytes::from_string(config.advertised_host.clone()))
+                            .with_port(config.advertised_port),
+                    ]
+                } else {
+                    alive
+                        .into_iter()
+                        .map(|b| {
+                            MetadataResponseBroker::default()
+                                .with_node_id(BrokerId(b.broker_id))
+                                .with_host(StrBytes::from_string(b.advertised_host))
+                                .with_port(b.advertised_port)
+                        })
+                        .collect()
+                }
+            } else {
+                vec![
                     MetadataResponseBroker::default()
                         .with_node_id(BrokerId(0))
                         .with_host(StrBytes::from_string(config.advertised_host.clone()))
                         .with_port(config.advertised_port),
-                ]);
+                ]
+            };
+            let controller_id = brokers.first().map_or(BrokerId(0), |b| b.node_id);
+            let mut resp = MetadataResponse::default()
+                .with_controller_id(controller_id)
+                .with_brokers(brokers);
 
             let requested_topics: Vec<String> = match req.topics {
                 Some(topics) if !topics.is_empty() => topics
@@ -292,7 +345,9 @@ async fn dispatch_request(
 
             let mut topic_resps = Vec::with_capacity(requested_topics.len());
             for name in requested_topics {
-                let _ = storage.get_or_create_partition(&name, 0).await;
+                if cluster.is_none() {
+                    let _ = storage.get_or_create_partition(&name, 0).await;
+                }
                 let part_count = storage
                     .list_topics()
                     .await
@@ -301,12 +356,35 @@ async fn dispatch_request(
                     .map_or(1, |(_, c)| c);
                 let partitions = (0..part_count as i32)
                     .map(|pid| {
-                        MetadataResponsePartition::default()
-                            .with_error_code(0)
-                            .with_partition_index(pid)
-                            .with_leader_id(BrokerId(0))
-                            .with_replica_nodes(vec![BrokerId(0)])
-                            .with_isr_nodes(vec![BrokerId(0)])
+                        if let Some(c) = cluster {
+                            if !c.is_local_lease_valid() {
+                                return MetadataResponsePartition::default()
+                                    .with_error_code(5) // LEADER_NOT_AVAILABLE
+                                    .with_partition_index(pid)
+                                    .with_leader_id(BrokerId(-1));
+                            }
+                            let pm = c.partition_meta(&name, pid);
+                            match pm.leader_id {
+                                Some(lid) => MetadataResponsePartition::default()
+                                    .with_error_code(0)
+                                    .with_partition_index(pid)
+                                    .with_leader_id(BrokerId(lid))
+                                    .with_leader_epoch(pm.lease_epoch as i32)
+                                    .with_replica_nodes(vec![BrokerId(lid)])
+                                    .with_isr_nodes(vec![BrokerId(lid)]),
+                                None => MetadataResponsePartition::default()
+                                    .with_error_code(5) // LEADER_NOT_AVAILABLE
+                                    .with_partition_index(pid)
+                                    .with_leader_id(BrokerId(-1)),
+                            }
+                        } else {
+                            MetadataResponsePartition::default()
+                                .with_error_code(0)
+                                .with_partition_index(pid)
+                                .with_leader_id(BrokerId(0))
+                                .with_replica_nodes(vec![BrokerId(0)])
+                                .with_isr_nodes(vec![BrokerId(0)])
+                        }
                     })
                     .collect();
                 topic_resps.push(
@@ -352,22 +430,28 @@ async fn dispatch_request(
                 let part = topic.partition_data.into_iter().next().unwrap();
                 let pid = part.index;
                 let raw = part.records.unwrap_or_default();
-                let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
-                    Some(handle) => match handle.produce(raw).await {
-                        Ok(res) => PartitionProduceResponse::default()
-                            .with_index(pid)
-                            .with_error_code(0)
-                            .with_base_offset(res.base_offset),
-                        Err(e) => {
-                            error!(topic = %topic_name, partition = pid, error = %e, "produce failed");
-                            PartitionProduceResponse::default()
-                                .with_index(pid)
-                                .with_error_code(-1)
-                        }
-                    },
-                    None => PartitionProduceResponse::default()
+                let part_resp = if !is_partition_leader(cluster, &topic_name, pid) {
+                    PartitionProduceResponse::default()
                         .with_index(pid)
-                        .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
+                        .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
+                } else {
+                    match storage.get_or_create_partition(&topic_name, pid).await {
+                        Some(handle) => match handle.produce(raw).await {
+                            Ok(res) => PartitionProduceResponse::default()
+                                .with_index(pid)
+                                .with_error_code(0)
+                                .with_base_offset(res.base_offset),
+                            Err(e) => {
+                                error!(topic = %topic_name, partition = pid, error = %e, "produce failed");
+                                PartitionProduceResponse::default()
+                                    .with_index(pid)
+                                    .with_error_code(-1)
+                            }
+                        },
+                        None => PartitionProduceResponse::default()
+                            .with_index(pid)
+                            .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
+                    }
                 };
                 topic_resps.push(
                     TopicProduceResponse::default()
@@ -384,6 +468,11 @@ async fn dispatch_request(
                         async move {
                             let pid = part.index;
                             let raw = part.records.unwrap_or_default();
+                            if !is_partition_leader(cluster, tname, pid) {
+                                return PartitionProduceResponse::default()
+                                    .with_index(pid)
+                                    .with_error_code(6); // NOT_LEADER_OR_FOLLOWER
+                            }
                             match storage.get_or_create_partition(tname, pid).await {
                                 Some(handle) => match handle.produce(raw).await {
                                     Ok(res) => PartitionProduceResponse::default()
@@ -435,46 +524,53 @@ async fn dispatch_request(
                 } else {
                     max_bytes
                 };
-                let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
-                    Some(handle) => {
-                        let cur_hwm = handle.high_watermark();
-                        if part.fetch_offset > cur_hwm {
-                            FetchPartitionData::default()
-                                .with_partition_index(pid)
-                                .with_error_code(1) // OFFSET_OUT_OF_RANGE
-                                .with_high_watermark(cur_hwm)
-                        } else {
-                            // Race-free long-poll via watch::Receiver: only park when caught up.
-                            if want_long_poll && part.fetch_offset == cur_hwm {
-                                let mut hwm_rx = handle.subscribe_hwm();
-                                let deadline = tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(max_wait_ms);
-                                while *hwm_rx.borrow_and_update() <= part.fetch_offset {
-                                    match tokio::time::timeout_at(deadline, hwm_rx.changed()).await
-                                    {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(_)) | Err(_) => break,
+                let part_resp = if !is_partition_leader(cluster, &topic_name, pid) {
+                    FetchPartitionData::default()
+                        .with_partition_index(pid)
+                        .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
+                } else {
+                    match storage.get_or_create_partition(&topic_name, pid).await {
+                        Some(handle) => {
+                            let cur_hwm = handle.high_watermark();
+                            if part.fetch_offset > cur_hwm {
+                                FetchPartitionData::default()
+                                    .with_partition_index(pid)
+                                    .with_error_code(1) // OFFSET_OUT_OF_RANGE
+                                    .with_high_watermark(cur_hwm)
+                            } else {
+                                // Race-free long-poll via watch::Receiver: only park when caught up.
+                                if want_long_poll && part.fetch_offset == cur_hwm {
+                                    let mut hwm_rx = handle.subscribe_hwm();
+                                    let deadline = tokio::time::Instant::now()
+                                        + std::time::Duration::from_millis(max_wait_ms);
+                                    while *hwm_rx.borrow_and_update() <= part.fetch_offset {
+                                        match tokio::time::timeout_at(deadline, hwm_rx.changed())
+                                            .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(_)) | Err(_) => break,
+                                        }
                                     }
                                 }
-                            }
-                            match handle.fetch(part.fetch_offset, p_max).await {
-                                Ok(res) => {
-                                    total_records_bytes += res.records.len();
-                                    FetchPartitionData::default()
+                                match handle.fetch(part.fetch_offset, p_max).await {
+                                    Ok(res) => {
+                                        total_records_bytes += res.records.len();
+                                        FetchPartitionData::default()
+                                            .with_partition_index(pid)
+                                            .with_error_code(0)
+                                            .with_high_watermark(res.high_watermark)
+                                            .with_records(Some(res.records))
+                                    }
+                                    Err(_) => FetchPartitionData::default()
                                         .with_partition_index(pid)
-                                        .with_error_code(0)
-                                        .with_high_watermark(res.high_watermark)
-                                        .with_records(Some(res.records))
+                                        .with_error_code(-1),
                                 }
-                                Err(_) => FetchPartitionData::default()
-                                    .with_partition_index(pid)
-                                    .with_error_code(-1),
                             }
                         }
+                        None => FetchPartitionData::default()
+                            .with_partition_index(pid)
+                            .with_error_code(3),
                     }
-                    None => FetchPartitionData::default()
-                        .with_partition_index(pid)
-                        .with_error_code(3),
                 };
                 vec![
                     FetchableTopicResponse::default()
@@ -497,6 +593,11 @@ async fn dispatch_request(
                         } else {
                             max_bytes
                         };
+                        if !is_partition_leader(cluster, &topic_name, pid) {
+                            any_ready = true;
+                            parts.push((pid, part.fetch_offset, p_max, None, true));
+                            continue;
+                        }
                         let handle = storage.get_or_create_partition(&topic_name, pid).await;
                         if let Some(ref h) = handle {
                             let hwm = h.high_watermark();
@@ -508,7 +609,7 @@ async fn dispatch_request(
                         } else {
                             any_ready = true;
                         }
-                        parts.push((pid, part.fetch_offset, p_max, handle));
+                        parts.push((pid, part.fetch_offset, p_max, handle, false));
                     }
                     resolved.push((topic_name, parts));
                 }
@@ -531,8 +632,16 @@ async fn dispatch_request(
                 }
 
                 let topic_futs = resolved.into_iter().map(|(topic_name, parts)| async move {
-                    let part_futs = parts.into_iter().map(|(pid, fetch_offset, p_max, handle)| {
-                        async move {
+                    let part_futs = parts.into_iter().map(
+                        |(pid, fetch_offset, p_max, handle, not_leader)| async move {
+                            if not_leader {
+                                return (
+                                    0,
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(6), // NOT_LEADER_OR_FOLLOWER
+                                );
+                            }
                             match handle {
                                 Some(handle) => {
                                     let hwm = handle.high_watermark();
@@ -572,8 +681,8 @@ async fn dispatch_request(
                                         .with_error_code(3),
                                 ),
                             }
-                        }
-                    });
+                        },
+                    );
                     let results = futures::future::join_all(part_futs).await;
                     let mut topic_bytes = 0usize;
                     let mut part_resps = Vec::with_capacity(results.len());

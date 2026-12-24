@@ -233,7 +233,11 @@ async fn flush_batches(
     }
 
     let seg_id = meta.next_streamset_id()?;
-    let object_key = format!("streamsets/seg-{seg_id:016x}.bst");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    // Globally unique immutable key prevents zombie brokers from overwriting committed objects.
+    let object_key = format!("streamsets/seg-{seg_id:016x}-{nonce:032x}.bst");
     let mut buf = BytesMut::with_capacity(total_expected_bytes);
     let mut commits = Vec::with_capacity(grouped.len());
 

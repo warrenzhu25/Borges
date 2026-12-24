@@ -16,6 +16,7 @@ borges-proto.workspace = true
 borges-storage.workspace = true
 borges-wal.workspace = true
 object_store.workspace = true
+openraft.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

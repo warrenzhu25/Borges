@@ -1,7 +1,7 @@
 //! Distributed `openraft`-backed `MetaStore` with leader election, quorum log
 //! replication, and monotonic `lease_epoch` fencing across Raft nodes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io::Cursor;
 use std::ops::RangeBounds;
@@ -26,9 +26,25 @@ use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit, SegmentEnt
 
 pub type NodeId = u64;
 
+/// Registered broker descriptor replicated through Raft metadata consensus.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokerInfo {
+    pub broker_id: i32,
+    pub incarnation_id: u64,
+    pub advertised_host: String,
+    pub advertised_port: i32,
+    pub raft_addr: String,
+    pub alive: bool,
+}
+
 /// Replicated metadata mutation committed through Raft consensus.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MetaCommand {
+    RegisterBroker(BrokerInfo),
+    MarkBrokerDead {
+        broker_id: i32,
+        incarnation_id: u64,
+    },
     CreateTopic {
         topic: String,
         num_partitions: i32,
@@ -38,6 +54,8 @@ pub enum MetaCommand {
         partition: i32,
     },
     CommitStreamset {
+        #[serde(default)]
+        commit_id: Option<String>,
         commits: Vec<RaftSegmentCommit>,
     },
     NextStreamsetId,
@@ -82,10 +100,17 @@ pub(crate) struct MetaStateData {
     pub(crate) last_applied: Option<LogId<NodeId>>,
     pub(crate) last_membership: StoredMembership<NodeId, BasicNode>,
     pub(crate) next_streamset_id: u64,
+    #[serde(default)]
+    pub(crate) brokers: BTreeMap<i32, BrokerInfo>,
     pub(crate) topics: HashMap<String, i32>,
     pub(crate) partitions: HashMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: HashMap<String, i64>,
+    /// Bounded ring of recently committed `commit_id`s for idempotent retries.
+    #[serde(default)]
+    pub(crate) recent_commit_ids: VecDeque<String>,
 }
+
+const MAX_RECENT_COMMIT_IDS: usize = 4096;
 
 impl MetaStateData {
     pub(crate) fn part_key(topic: &str, partition: i32) -> String {
@@ -96,14 +121,92 @@ impl MetaStateData {
         format!("{group_id}:{topic}:{partition}")
     }
 
+    fn alive_broker_ids(&self) -> Vec<i32> {
+        self.brokers
+            .values()
+            .filter(|b| b.alive)
+            .map(|b| b.broker_id)
+            .collect()
+    }
+
     pub(crate) fn apply(&mut self, cmd: MetaCommand) -> MetaResponse {
         match cmd {
+            MetaCommand::RegisterBroker(info) => {
+                self.brokers.insert(info.broker_id, info);
+                // If any existing partitions currently have no leader (e.g. after full outage),
+                // assign them to alive brokers with bumped epoch.
+                let alive = self.alive_broker_ids();
+                if !alive.is_empty() {
+                    let mut idx = 0usize;
+                    for meta in self.partitions.values_mut() {
+                        if meta.leader_id.is_none() {
+                            meta.leader_id = Some(alive[idx % alive.len()]);
+                            meta.lease_epoch += 1;
+                            idx += 1;
+                        }
+                    }
+                }
+                MetaResponse::Unit
+            }
+            MetaCommand::MarkBrokerDead {
+                broker_id,
+                incarnation_id,
+            } => {
+                // Conditional on matching incarnation_id so a stale timeout never kills
+                // a freshly restarted broker incarnation.
+                let should_mark = self
+                    .brokers
+                    .get(&broker_id)
+                    .is_some_and(|b| b.alive && b.incarnation_id == incarnation_id);
+                if !should_mark {
+                    return MetaResponse::Bool(false);
+                }
+                if let Some(b) = self.brokers.get_mut(&broker_id) {
+                    b.alive = false;
+                }
+                let alive = self.alive_broker_ids();
+                let mut rr = 0usize;
+                let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
+                keys.sort();
+                for k in keys {
+                    if let Some(meta) = self.partitions.get_mut(&k)
+                        && meta.leader_id == Some(broker_id)
+                    {
+                        meta.leader_id = if alive.is_empty() {
+                            None
+                        } else {
+                            let chosen = alive[rr % alive.len()];
+                            rr += 1;
+                            Some(chosen)
+                        };
+                        meta.lease_epoch += 1;
+                    }
+                }
+                MetaResponse::Bool(true)
+            }
             MetaCommand::CreateTopic {
                 topic,
                 num_partitions,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(e) = self.topics.entry(topic) {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.topics.entry(topic.clone())
+                {
                     e.insert(num_partitions);
+                    let alive = self.alive_broker_ids();
+                    for pid in 0..num_partitions.max(1) {
+                        let key = Self::part_key(&topic, pid);
+                        let leader_id = if alive.is_empty() {
+                            None
+                        } else {
+                            Some(alive[(pid as usize) % alive.len()])
+                        };
+                        self.partitions.entry(key).or_insert_with(|| PartitionMeta {
+                            lease_epoch: if leader_id.is_some() { 1 } else { 0 },
+                            next_offset: 0,
+                            leader_id,
+                            segments: Vec::new(),
+                        });
+                    }
                     MetaResponse::Bool(true)
                 } else {
                     MetaResponse::Bool(false)
@@ -115,7 +218,12 @@ impl MetaStateData {
                 meta.lease_epoch += 1;
                 MetaResponse::PartitionMeta(meta.clone())
             }
-            MetaCommand::CommitStreamset { commits } => {
+            MetaCommand::CommitStreamset { commit_id, commits } => {
+                if let Some(ref cid) = commit_id
+                    && self.recent_commit_ids.iter().any(|x| x == cid)
+                {
+                    return MetaResponse::CommitResult(Ok(()));
+                }
                 for c in &commits {
                     let key = Self::part_key(&c.topic, c.partition);
                     let actual = self.partitions.get(&key).map_or(0, |m| m.lease_epoch);
@@ -132,6 +240,12 @@ impl MetaStateData {
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
+                }
+                if let Some(cid) = commit_id {
+                    self.recent_commit_ids.push_back(cid);
+                    while self.recent_commit_ids.len() > MAX_RECENT_COMMIT_IDS {
+                        self.recent_commit_ids.pop_front();
+                    }
                 }
                 MetaResponse::CommitResult(Ok(()))
             }
@@ -549,7 +663,7 @@ impl MetaStore for RaftMetaStore {
     }
 
     fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        let raft_commits = commits
+        let raft_commits: Vec<RaftSegmentCommit> = commits
             .iter()
             .map(|c| RaftSegmentCommit {
                 topic: c.topic.clone(),
@@ -558,8 +672,10 @@ impl MetaStore for RaftMetaStore {
                 entry: c.entry.clone(),
             })
             .collect();
+        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
         match self
             .write_blocking(MetaCommand::CommitStreamset {
+                commit_id,
                 commits: raft_commits,
             })
             .map_err(MetaError::Io)?

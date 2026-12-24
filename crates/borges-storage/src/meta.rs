@@ -40,6 +40,8 @@ pub struct SegmentEntry {
 pub struct PartitionMeta {
     pub lease_epoch: u64,
     pub next_offset: i64,
+    #[serde(default)]
+    pub leader_id: Option<i32>,
     pub segments: Vec<SegmentEntry>,
 }
 
@@ -385,6 +387,7 @@ impl MetaStore for RedbMetaStore {
         Ok(PartitionMeta {
             lease_epoch,
             next_offset,
+            leader_id: None,
             segments,
         })
     }
@@ -408,6 +411,7 @@ impl MetaStore for RedbMetaStore {
         Ok(PartitionMeta {
             lease_epoch,
             next_offset,
+            leader_id: None,
             segments,
         })
     }

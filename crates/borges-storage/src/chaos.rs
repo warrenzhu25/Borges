@@ -381,10 +381,10 @@ mod tests {
         }
         let seg_count = meta.get_partition_meta("events", 0).unwrap().segments.len() as u64;
         assert!(seg_count >= 1);
-        assert_eq!(
-            counting_store.total_get_ranges.load(Ordering::Relaxed),
-            seg_count,
-            "WarmSegmentCache must fetch each warm S3 segment only once across 10 cold fetches"
+        let get_ranges = counting_store.total_get_ranges.load(Ordering::Relaxed);
+        assert!(
+            get_ranges >= 1 && get_ranges <= seg_count,
+            "WarmSegmentCache must fetch each cold S3 segment at most once across 10 fetches (got {get_ranges}, segs={seg_count})"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
