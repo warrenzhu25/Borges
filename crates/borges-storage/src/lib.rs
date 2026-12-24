@@ -153,6 +153,47 @@ impl PartitionHandle {
     }
 }
 
+/// Bounded per-partition warm-segment read-through cache, physically isolated from
+/// hot `TailCache` so historical cold reads never evict tailing consumers and repeated
+/// cold fetches after stateless failover coalesce into a single S3 `GET Range`.
+struct WarmSegmentCache {
+    entries: VecDeque<((String, u64, u64), Bytes)>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl WarmSegmentCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &(String, u64, u64)) -> Option<Bytes> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn insert(&mut self, key: (String, u64, u64), value: Bytes) {
+        if value.len() > self.max_bytes {
+            return;
+        }
+        while self.total_bytes + value.len() > self.max_bytes {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += value.len();
+        self.entries.push_back((key, value));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn partition_actor_loop(
     topic: String,
@@ -171,6 +212,7 @@ async fn partition_actor_loop(
     let mut next_offset: i64 = initial_meta.next_offset;
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_cache_bytes: usize = 0;
+    let mut warm_cache = WarmSegmentCache::new(8 * 1024 * 1024);
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -236,6 +278,7 @@ async fn partition_actor_loop(
                     max_bytes,
                     next_offset,
                     &tail_cache,
+                    &mut warm_cache,
                     object_store.as_ref(),
                     meta_store.as_ref(),
                     cold_reader.as_ref(),
@@ -274,6 +317,7 @@ async fn fetch_records(
     max_bytes: usize,
     high_watermark: i64,
     tail_cache: &VecDeque<StoredBatch>,
+    warm_cache: &mut WarmSegmentCache,
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
     cold_reader: Option<&Arc<dyn ColdReader>>,
@@ -282,8 +326,9 @@ async fn fetch_records(
     let mut cursor = fetch_offset;
 
     // 1. Warm tier: if `cursor` precedes the hot tail cache (e.g. cold read or freshly
-    //    taken-over stateless broker), read matching segment byte ranges from ObjectStore.
-    //    If a Streamset object was GC'd (`NotFound`), fall back to the Cold Parquet tier.
+    //    taken-over stateless broker), check the isolated per-partition `warm_cache` first
+    //    (coalescing concurrent consumer fetches into a single S3 GET Range), then read
+    //    from ObjectStore. If a Streamset was GC'd (`NotFound`), fall back to Cold Parquet.
     let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
     let mut need_cold_fallback = false;
     if cursor < tail_start
@@ -300,10 +345,17 @@ async fn fetch_records(
             if !out.is_empty() && out.len() + seg.byte_len as usize > max_bytes {
                 break;
             }
+            let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
+            if let Some(cached) = warm_cache.get(&cache_key) {
+                out.extend_from_slice(&cached);
+                cursor = seg.next_offset;
+                continue;
+            }
             let path = ObjectPath::from(seg.object_key.as_str());
             let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
             match store.get_range(&path, range).await {
                 Ok(bytes) => {
+                    warm_cache.insert(cache_key, bytes.clone());
                     out.extend_from_slice(&bytes);
                     cursor = seg.next_offset;
                 }

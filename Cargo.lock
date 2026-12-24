@@ -382,6 +382,7 @@ name = "borges-proto"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crc32c",
  "kafka-protocol",
  "thiserror 2.0.24",
 ]
@@ -410,6 +411,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "crc32c",
  "crossbeam-channel",
  "io-uring",
  "libc",

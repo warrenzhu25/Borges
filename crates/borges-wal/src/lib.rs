@@ -454,6 +454,65 @@ impl WalBackend {
     }
 }
 
+/// Magic prefix for every CRC32C-protected WAL frame (`[magic:4][len:4][crc32c:4][payload]`).
+pub const WAL_FRAME_MAGIC: u32 = 0xB06E_5A01;
+/// Byte length of the WAL frame header (`magic` + `payload_len` + `crc32c`).
+pub const WAL_FRAME_HEADER_LEN: usize = 12;
+
+/// Appends a single CRC32C-protected WAL frame into `buf` and returns bytes written.
+fn append_wal_frame(buf: &mut AlignedBuf, payload: &[u8]) -> usize {
+    let crc = crc32c::crc32c(payload);
+    let mut hdr = [0u8; WAL_FRAME_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    hdr[8..12].copy_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(payload);
+    WAL_FRAME_HEADER_LEN + payload.len()
+}
+
+/// Scans a WAL file from offset 0, verifying frame magic and hardware CRC32C on every
+/// record, and stops cleanly at the first zeroed region or torn/corrupt tail write.
+pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
+    let data = std::fs::read(path.as_ref())
+        .with_context(|| format!("reading WAL file {}", path.as_ref().display()))?;
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + WAL_FRAME_HEADER_LEN <= data.len() {
+        let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        if magic == 0 {
+            // In `O_DIRECT` mode, each flushed batch is zero-padded to a 4 KiB sector boundary.
+            let next_sector = (pos / AlignedBuf::ALIGN + 1) * AlignedBuf::ALIGN;
+            if next_sector + WAL_FRAME_HEADER_LEN <= data.len()
+                && u32::from_le_bytes(data[next_sector..next_sector + 4].try_into().unwrap())
+                    == WAL_FRAME_MAGIC
+            {
+                pos = next_sector;
+                continue;
+            }
+            break;
+        }
+        if magic != WAL_FRAME_MAGIC {
+            break;
+        }
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        let end = pos + WAL_FRAME_HEADER_LEN + len;
+        if end > data.len() {
+            // Torn write at tail: stop cleanly.
+            break;
+        }
+        let payload = &data[pos + WAL_FRAME_HEADER_LEN..end];
+        if crc32c::crc32c(payload) != expected_crc {
+            // Corrupt/torn payload: stop cleanly.
+            break;
+        }
+        frames.push(Bytes::copy_from_slice(payload));
+        pos = end;
+    }
+    Ok(frames)
+}
+
 /// Group-commit worker using a single coalesced `write_all` + optional `sync_data` (`fdatasync`).
 fn pwritev_worker_loop(
     mut file: File,
@@ -489,8 +548,8 @@ fn pwritev_worker_loop(
         write_buf.clear();
         for req in &batch {
             offsets.push(offset);
-            write_buf.extend_from_slice(&req.data);
-            offset += req.data.len() as u64;
+            let frame_len = append_wal_frame(&mut write_buf, &req.data);
+            offset += frame_len as u64;
         }
         if direct {
             let aligned = write_buf.pad_to_sector();
@@ -526,8 +585,9 @@ fn pwritev_worker_loop(
 }
 
 /// Group-commit worker using `io-uring` directly on a dedicated OS thread.
-/// Coalesces all queued writes into ONE contiguous buffer and submits a single
-/// `Write` (+ optional linked `FSYNC_DATASYNC`) in one `submit_and_wait` syscall.
+/// Supports up to `MAX_IN_FLIGHT_IOS` pipelined group-commit writes in flight
+/// simultaneously (for `DirectSync` / `OsBuffered`) so NVMe queue depth scales > 1
+/// while preserving single-writer-per-file sequential offsets.
 #[cfg(target_os = "linux")]
 fn io_uring_worker_loop(
     mut ring: io_uring::IoUring,
@@ -539,109 +599,193 @@ fn io_uring_worker_loop(
 ) {
     use io_uring::{opcode, squeue, types};
 
+    struct IoSlot {
+        buf: AlignedBuf,
+        reqs: Vec<(WriteReq, u64)>,
+        received_at: Instant,
+        io_start: Instant,
+        in_flight: bool,
+        pending_cqes: usize,
+        err: Option<String>,
+    }
+
+    const MAX_IN_FLIGHT_IOS: usize = 4;
     let fd = types::Fd(file.as_raw_fd());
-    let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
-    let mut write_buf = AlignedBuf::with_capacity(256 * 1024);
+    let want_sync =
+        sync_policy == SyncPolicy::EveryBatch || (sync_policy == SyncPolicy::DirectSync && !direct);
+    // For linked Write+Fsync (`EveryBatch`), keep QD=1 so fsync ordering is trivial;
+    // for `DirectSync` (`O_DIRECT|O_DSYNC`) and `OsBuffered`, pipeline up to 4 writes.
+    let max_qd = if want_sync { 1 } else { MAX_IN_FLIGHT_IOS };
 
-    while let Ok(first) = rx.recv() {
-        let received_at = Instant::now();
-        batch.clear();
-        let mut drained_bytes = first.data.len();
-        batch.push(first);
-        while batch.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES {
-            match rx.try_recv() {
-                Ok(req) => {
-                    drained_bytes += req.data.len();
-                    batch.push(req);
-                }
-                Err(_) => break,
-            }
-        }
-        let batch_size = batch.len();
-        let io_start = Instant::now();
-        let mut offsets = Vec::with_capacity(batch_size);
-        let write_start_offset = offset;
-        write_buf.clear();
-        for req in &batch {
-            offsets.push(offset);
-            write_buf.extend_from_slice(&req.data);
-            offset += req.data.len() as u64;
-        }
-        if direct {
-            let aligned = write_buf.pad_to_sector();
-            offset = write_start_offset + aligned as u64;
-        }
+    let mut slots: Vec<IoSlot> = (0..max_qd)
+        .map(|_| IoSlot {
+            buf: AlignedBuf::with_capacity(256 * 1024),
+            reqs: Vec::with_capacity(MAX_GROUP_COMMIT_REQS),
+            received_at: Instant::now(),
+            io_start: Instant::now(),
+            in_flight: false,
+            pending_cqes: 0,
+            err: None,
+        })
+        .collect();
+    let mut in_flight_count = 0usize;
+    let mut channel_closed = false;
 
-        // With `O_DIRECT | O_DSYNC`, durability is guaranteed when the Write CQE completes.
-        let want_sync = sync_policy == SyncPolicy::EveryBatch
-            || (sync_policy == SyncPolicy::DirectSync && !direct);
-        let expected_cqes = if want_sync { 2 } else { 1 };
-        let mut io_err: Option<String> = None;
-        {
-            let mut sq = ring.submission();
-            let mut write_e = opcode::Write::new(fd, write_buf.as_ptr(), write_buf.len() as u32)
-                .offset(write_start_offset)
-                .build()
-                .user_data(1);
-            if want_sync {
-                write_e = write_e.flags(squeue::Flags::IO_LINK);
-            }
-            // SAFETY: `write_buf` and `fd` remain live and unmoved until all CQEs are reaped.
-            if unsafe { sq.push(&write_e) }.is_err() {
-                io_err = Some("io_uring submission queue full".into());
-            } else if want_sync {
-                let fsync_e = opcode::Fsync::new(fd)
-                    .flags(types::FsyncFlags::DATASYNC)
-                    .build()
-                    .user_data(2);
-                if unsafe { sq.push(&fsync_e) }.is_err() {
-                    io_err = Some("io_uring submission queue full on fsync".into());
-                }
-            }
-        }
-
-        if io_err.is_none() {
-            if let Err(e) = ring.submit_and_wait(expected_cqes) {
-                io_err = Some(format!("io_uring submit_and_wait failed: {e}"));
-            } else {
-                let mut reaped = 0usize;
-                while reaped < expected_cqes {
-                    for cqe in ring.completion() {
-                        reaped += 1;
-                        let res = cqe.result();
-                        if res < 0 && io_err.is_none() {
-                            io_err = Some(format!(
-                                "io_uring cqe error (user_data={}): errno {}",
-                                cqe.user_data(),
-                                -res
-                            ));
-                        }
+    loop {
+        // 1. Fill free I/O slots from channel (block only when nothing is in flight).
+        while in_flight_count < max_qd && !channel_closed {
+            let first = if in_flight_count == 0 {
+                match rx.recv() {
+                    Ok(r) => r,
+                    Err(_) => {
+                        channel_closed = true;
+                        break;
                     }
-                    if reaped < expected_cqes
-                        && let Err(e) = ring.submit_and_wait(expected_cqes - reaped)
-                    {
-                        io_err = Some(format!("io_uring wait failed: {e}"));
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(r) => r,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            };
+
+            let slot_idx = slots.iter().position(|s| !s.in_flight).unwrap();
+            let slot = &mut slots[slot_idx];
+            slot.received_at = Instant::now();
+            slot.reqs.clear();
+            slot.buf.clear();
+            slot.err = None;
+
+            let write_start_offset = offset;
+            let mut drained_bytes = first.data.len();
+            let first_len = append_wal_frame(&mut slot.buf, &first.data);
+            slot.reqs.push((first, offset));
+            offset += first_len as u64;
+
+            while slot.reqs.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES
+            {
+                match rx.try_recv() {
+                    Ok(req) => {
+                        drained_bytes += req.data.len();
+                        let flen = append_wal_frame(&mut slot.buf, &req.data);
+                        slot.reqs.push((req, offset));
+                        offset += flen as u64;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        channel_closed = true;
                         break;
                     }
                 }
             }
+            if direct {
+                let aligned = slot.buf.pad_to_sector();
+                offset = write_start_offset + aligned as u64;
+            }
+
+            slot.io_start = Instant::now();
+            let expected_cqes = if want_sync { 2 } else { 1 };
+            let mut push_err: Option<String> = None;
+            {
+                let mut sq = ring.submission();
+                let mut write_e = opcode::Write::new(fd, slot.buf.as_ptr(), slot.buf.len() as u32)
+                    .offset(write_start_offset)
+                    .build()
+                    .user_data(slot_idx as u64);
+                if want_sync {
+                    write_e = write_e.flags(squeue::Flags::IO_LINK);
+                }
+                // SAFETY: `slot.buf` stays pinned inside `slots[slot_idx]` until all CQEs complete.
+                if unsafe { sq.push(&write_e) }.is_err() {
+                    push_err = Some("io_uring submission queue full".into());
+                } else if want_sync {
+                    let fsync_e = opcode::Fsync::new(fd)
+                        .flags(types::FsyncFlags::DATASYNC)
+                        .build()
+                        .user_data(slot_idx as u64);
+                    if unsafe { sq.push(&fsync_e) }.is_err() {
+                        push_err = Some("io_uring submission queue full on fsync".into());
+                    }
+                }
+            }
+
+            if let Some(msg) = push_err {
+                for (req, _) in slot.reqs.drain(..) {
+                    let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
+                }
+            } else {
+                slot.in_flight = true;
+                slot.pending_cqes = expected_cqes;
+                in_flight_count += 1;
+                if let Err(e) = ring.submit() {
+                    slot.err = Some(format!("io_uring submit failed: {e}"));
+                }
+            }
         }
 
-        let io_ns = io_start.elapsed().as_nanos() as u64;
-        for (req, entry_offset) in batch.drain(..).zip(offsets) {
-            let handoff_ns = received_at
-                .saturating_duration_since(req.submitted_at)
-                .as_nanos() as u64;
-            let res = match &io_err {
-                None => Ok(WalAppendResult {
-                    wal_offset: entry_offset,
-                    handoff_ns,
-                    io_ns,
-                    group_batch_size: batch_size,
-                }),
-                Some(msg) => Err(anyhow::anyhow!("{msg}")),
-            };
-            let _ = req.ack.send(res);
+        if in_flight_count == 0 {
+            if channel_closed {
+                break;
+            }
+            continue;
+        }
+
+        // 2. Wait for at least 1 CQE completion and reap all ready completions.
+        if let Err(e) = ring.submit_and_wait(1) {
+            let msg = format!("io_uring submit_and_wait failed: {e}");
+            for slot in &mut slots {
+                if slot.in_flight {
+                    slot.in_flight = false;
+                    slot.pending_cqes = 0;
+                    for (req, _) in slot.reqs.drain(..) {
+                        let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
+                    }
+                }
+            }
+            in_flight_count = 0;
+            continue;
+        }
+
+        for cqe in ring.completion() {
+            let slot_idx = cqe.user_data() as usize;
+            if slot_idx >= slots.len() {
+                continue;
+            }
+            let slot = &mut slots[slot_idx];
+            if cqe.result() < 0 && slot.err.is_none() {
+                slot.err = Some(format!(
+                    "io_uring cqe error (slot={slot_idx}): errno {}",
+                    -cqe.result()
+                ));
+            }
+            slot.pending_cqes = slot.pending_cqes.saturating_sub(1);
+            if slot.pending_cqes == 0 && slot.in_flight {
+                slot.in_flight = false;
+                in_flight_count -= 1;
+                let io_ns = slot.io_start.elapsed().as_nanos() as u64;
+                let batch_size = slot.reqs.len();
+                let received_at = slot.received_at;
+                let err = slot.err.take();
+                for (req, entry_offset) in slot.reqs.drain(..) {
+                    let handoff_ns = received_at
+                        .saturating_duration_since(req.submitted_at)
+                        .as_nanos() as u64;
+                    let res = match &err {
+                        None => Ok(WalAppendResult {
+                            wal_offset: entry_offset,
+                            handoff_ns,
+                            io_ns,
+                            group_batch_size: batch_size,
+                        }),
+                        Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                    };
+                    let _ = req.ack.send(res);
+                }
+            }
         }
     }
 }
@@ -664,8 +808,38 @@ mod tests {
             let r1 = wal.append(Bytes::from_static(b"hello-borges")).await?;
             let r2 = wal.append(Bytes::from_static(b"second-batch")).await?;
             assert_eq!(r1.wal_offset, 0);
-            assert_eq!(r2.wal_offset, 12);
+            if mode == WalMode::Null {
+                assert_eq!(r2.wal_offset, 12);
+            } else {
+                assert_eq!(r2.wal_offset, (WAL_FRAME_HEADER_LEN + 12) as u64);
+            }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_recovery_stops_cleanly_at_torn_write() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("borges-wal-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("rec.wal");
+        {
+            let wal = WalBackend::open(&path, WalMode::Pwritev)?;
+            wal.append(Bytes::from_static(b"batch-one")).await?;
+            wal.append(Bytes::from_static(b"batch-two")).await?;
+            wal.append(Bytes::from_static(b"batch-three")).await?;
+        }
+        // Corrupt the 3rd frame's payload to simulate a power-loss torn write.
+        let mut raw = std::fs::read(&path)?;
+        let third_frame_payload_byte = (WAL_FRAME_HEADER_LEN + 9) * 2 + WAL_FRAME_HEADER_LEN + 2;
+        raw[third_frame_payload_byte] ^= 0xFF;
+        std::fs::write(&path, raw)?;
+
+        let recovered = recover_wal_frames(&path)?;
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0], Bytes::from_static(b"batch-one"));
+        assert_eq!(recovered[1], Bytes::from_static(b"batch-two"));
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

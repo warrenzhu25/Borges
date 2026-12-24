@@ -9,6 +9,23 @@ Cloud-native, Kafka-compatible streaming storage & Lakehouse engine in Rust (Apa
 - **Pluggable `WalBackend` (`borges-wal`)**: Dedicated OS thread with 64 MiB `fallocate` preallocation + single-buffer coalesced group commit via `io-uring` (`IO_LINK` Write + `FSYNC_DATASYNC`), auto-falling back to `pwritev` + `fdatasync` on restricted kernels/containers, plus a `null` baseline.
 - **Zero-ETL Lakehouse (`borges-lakehouse`)**: Dedicated `rayon` CPU-pool compactor encoding committed Streamsets into Zstd Parquet with Iceberg-style `TableSnapshot` (`committed_kafka_offsets` for Exactly-Once) and cold Kafka replay directly from Parquet after Streamset GC.
 
+## Engineering Deep-Dive Series (`docs/`)
+- [01 — Architecture Evolution & Stateless Elastic Scaling](docs/01_architecture_evolution.md)
+- [02 — Benchmark Story & Tri-Family Red-Team Audit (Borges vs Redpanda v26.3.2)](docs/02_benchmark_story_and_redteam.md)
+- [03 — End-to-End Performance Optimization Playbook](docs/03_performance_optimizations.md)
+- [Architecture & Threading Model Design Notes](docs/architecture_design.md)
+
+## Audited Pinned-4-Core Steady-State Bare-Metal Comparison (Borges vs Redpanda v26.3.2)
+
+Both engines pinned to identical 4 cores (`taskset -c 0-3`), client isolated on `8-23`, strict `O_DIRECT` durability, warmup + sustained 80,000 batches (~320 MiB) on 16p and 64,000 batches on 1,000p (see [docs/02_benchmark_story_and_redteam.md](docs/02_benchmark_story_and_redteam.md) for full Red-Team audit):
+
+| Metric | **Borges** (`DirectSync` + CRC32C, 4 cores) | **Redpanda v26.3.2** (`--smp 4` `O_DIRECT`, 4 cores) |
+| :--- | :--- | :--- |
+| Idle RSS | **9.9 MiB** | 370.8 MiB |
+| **Per-1,000-Partition Marginal ΔRSS** (`16p → 1,000p`) | **+16.7 MiB** (~17 KiB/part) | +847.8 MiB (~868 KiB/part) — **50.8× higher** |
+| 16p Steady-State Durable (320 MiB) | 5.9 MiB/s *(exposed 64 MiB ext4 grow cliff; rolling pre-zeroed WAL pool next)* | **55.8 MiB/s** (P50 6.0 ms) |
+| 1,000p Steady-State Durable (64k batches) | 14,879 batches/s (8.3 MiB/s) | **20,334 batches/s** (11.3 MiB/s) |
+
 ## Head-to-Head Competitor Benchmark (Same Machine, Identical `bench-kafka` Client)
 
 Workload: `16` concurrent TCP clients, `16` partitions, `in_flight = 5` (pipelined), `4 KiB` high-entropy random payloads (`4,167 B` Kafka `RecordBatch v2` wire size), `24,000` batches (~96 MiB) on a 64-core Linux host (`--release`).

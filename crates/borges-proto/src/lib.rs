@@ -58,6 +58,14 @@ pub fn patch_record_batch_offsets(
                 "expected RecordBatch magic=2, got {magic}"
             )));
         }
+        // Validate hardware-accelerated CRC32C over bytes 21..total_len before ingest.
+        let stored_crc = u32::from_be_bytes(buf[pos + 17..pos + 21].try_into().unwrap());
+        let computed_crc = crc32c::crc32c(&buf[pos + 21..pos + total_len]);
+        if stored_crc != computed_crc {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "CRC32C mismatch at offset {pos}: header={stored_crc:#010x}, computed={computed_crc:#010x}"
+            )));
+        }
         let last_offset_delta = i32::from_be_bytes(buf[pos + 23..pos + 27].try_into().unwrap());
         if last_offset_delta < 0 {
             return Err(ProtoError::InvalidRecordBatch(format!(
@@ -142,7 +150,7 @@ pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> 
     crc_body.put_i32(1); // recordsCount = 1
     crc_body.put_slice(&rec);
 
-    let crc = crc32c_sw(&crc_body);
+    let crc = crc32c::crc32c(&crc_body);
 
     let batch_len = (4 + 1 + 4 + crc_body.len()) as i32;
     let mut out = BytesMut::with_capacity(12 + batch_len as usize);
@@ -295,19 +303,6 @@ fn put_varint(buf: &mut BytesMut, val: i64) {
     }
 }
 
-/// Standard Castagnoli CRC32C (used by Kafka RecordBatch v2).
-fn crc32c_sw(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
-}
-
 /// Reads a single 4-byte length-prefixed frame from `buf` if complete.
 pub fn try_split_frame(buf: &mut BytesMut) -> Option<Bytes> {
     if buf.len() < 4 {
@@ -339,5 +334,15 @@ mod tests {
         assert_eq!(record_batch_base_offset(&patched[b1.len()..]), Some(101));
         // CRC bytes (17..21) must remain identical.
         assert_eq!(&patched[17..21], &b1[17..21]);
+    }
+
+    #[test]
+    fn corrupt_crc_batch_is_rejected() {
+        let mut raw = BytesMut::from(build_single_record_batch(0, b"k", b"payload").as_ref());
+        // Flip a bit inside the payload (covered by CRC32C).
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let err = patch_record_batch_offsets(raw.freeze(), 0).unwrap_err();
+        assert!(err.to_string().contains("CRC32C mismatch"));
     }
 }
