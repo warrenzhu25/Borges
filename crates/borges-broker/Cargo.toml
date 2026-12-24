@@ -9,6 +9,7 @@ anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 kafka-protocol.workspace = true
+borges-lakehouse.workspace = true
 borges-proto.workspace = true
 borges-storage.workspace = true
 borges-wal.workspace = true

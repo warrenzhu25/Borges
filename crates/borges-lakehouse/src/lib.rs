@@ -1,0 +1,499 @@
+//! Zero-ETL Lakehouse Compactor & Cold Parquet Replay for Borges.
+//!
+//! - Decodes committed Kafka `RecordBatch` v2 segments from `ObjectStore` and
+//!   encodes Zstd-compressed Parquet files on a **dedicated `rayon` CPU pool**
+//!   so CPU-heavy columnar encoding never starves Tokio network tasks.
+//! - Commits an Iceberg-style table metadata snapshot recording
+//!   `committed_kafka_offsets` for Exactly-Once idempotency and per-file
+//!   `(partition, min_offset, max_offset)` bounds for manifest pruning.
+//! - Supports cold Kafka `Fetch` replay directly from Parquet after raw
+//!   Streamset log objects have been garbage-collected.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use arrow::array::{
+    Array, BinaryArray, BinaryBuilder, Int32Array, Int32Builder, Int64Array, Int64Builder,
+    RecordBatch,
+};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use borges_proto::{DecodedRecord, build_single_record_batch, decode_record_batches};
+use borges_storage::MetaStore;
+use bytes::{Bytes, BytesMut};
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, PutPayload};
+use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+/// Fixed wide-table schema for schema-less Kafka topics in Lakehouse Parquet.
+pub fn topic_table_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("_partition", DataType::Int32, false),
+        Field::new("_offset", DataType::Int64, false),
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("_key", DataType::Binary, true),
+        Field::new("_value", DataType::Binary, true),
+    ]))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartitionOffsetBounds {
+    pub partition: i32,
+    pub min_offset: i64,
+    pub max_offset: i64,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParquetFileMeta {
+    pub object_key: String,
+    pub byte_len: usize,
+    pub total_rows: usize,
+    pub partitions: Vec<PartitionOffsetBounds>,
+}
+
+/// Iceberg-style table snapshot metadata with Exactly-Once Kafka offset watermarks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TableSnapshot {
+    pub snapshot_id: u64,
+    pub topic: String,
+    /// Per-partition next uncommitted offset (acts as Exactly-Once watermark).
+    pub committed_kafka_offsets: HashMap<i32, i64>,
+    pub data_files: Vec<ParquetFileMeta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactionReport {
+    pub snapshot_id: u64,
+    pub rows_compacted: usize,
+    pub parquet_bytes: usize,
+    pub object_key: Option<String>,
+}
+
+/// Runs Parquet compaction on a dedicated `rayon` CPU pool isolated from Tokio.
+pub struct LakehouseCompactor {
+    store: Arc<dyn ObjectStore>,
+    meta: Arc<dyn MetaStore>,
+    cpu_pool: Arc<rayon::ThreadPool>,
+}
+
+impl LakehouseCompactor {
+    pub fn new(
+        store: Arc<dyn ObjectStore>,
+        meta: Arc<dyn MetaStore>,
+        cpu_threads: usize,
+    ) -> Result<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(cpu_threads.max(1))
+            .thread_name(|i| format!("borges-lakehouse-cpu-{i}"))
+            .build()
+            .context("building lakehouse rayon CPU pool")?;
+        Ok(Self {
+            store,
+            meta,
+            cpu_pool: Arc::new(pool),
+        })
+    }
+
+    fn snapshot_path(topic: &str) -> ObjectPath {
+        ObjectPath::from(format!("lakehouse/{topic}/metadata/current.snapshot.json"))
+    }
+
+    /// Loads the latest committed `TableSnapshot` for `topic`, or a fresh empty one.
+    pub async fn load_snapshot(&self, topic: &str) -> Result<TableSnapshot> {
+        let path = Self::snapshot_path(topic);
+        match self.store.get(&path).await {
+            Ok(resp) => {
+                let bytes = resp.bytes().await?;
+                let snap: TableSnapshot = serde_json::from_slice(&bytes)?;
+                Ok(snap)
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(TableSnapshot {
+                snapshot_id: 0,
+                topic: topic.to_string(),
+                committed_kafka_offsets: HashMap::new(),
+                data_files: Vec::new(),
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Compacts all uncommitted Streamset segments for `topic` into a single
+    /// Zstd-compressed Parquet file and atomically advances the Iceberg-style
+    /// `TableSnapshot` (Exactly-Once via `committed_kafka_offsets`).
+    pub async fn compact_topic(&self, topic: &str) -> Result<CompactionReport> {
+        let mut snap = self.load_snapshot(topic).await?;
+        let topics = self.meta.list_topics()?;
+        let Some((_, num_partitions)) = topics.into_iter().find(|(t, _)| t == topic) else {
+            return Ok(CompactionReport {
+                snapshot_id: snap.snapshot_id,
+                rows_compacted: 0,
+                parquet_bytes: 0,
+                object_key: None,
+            });
+        };
+
+        // 1. Collect uncommitted raw segment bytes from ObjectStore (async I/O on Tokio).
+        let mut raw_chunks: Vec<(i32, i64, Bytes)> = Vec::new();
+        for pid in 0..num_partitions {
+            let watermark = snap.committed_kafka_offsets.get(&pid).copied().unwrap_or(0);
+            let pmeta = self.meta.get_partition_meta(topic, pid)?;
+            for seg in &pmeta.segments {
+                if seg.next_offset <= watermark {
+                    continue;
+                }
+                let path = ObjectPath::from(seg.object_key.as_str());
+                let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
+                let bytes = self.store.get_range(&path, range).await?;
+                raw_chunks.push((pid, watermark, bytes));
+            }
+        }
+
+        if raw_chunks.is_empty() {
+            return Ok(CompactionReport {
+                snapshot_id: snap.snapshot_id,
+                rows_compacted: 0,
+                parquet_bytes: 0,
+                object_key: None,
+            });
+        }
+
+        // 2. Offload decoding + Arrow conversion + Zstd Parquet encoding to dedicated rayon CPU pool.
+        let pool = Arc::clone(&self.cpu_pool);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pool.spawn(move || {
+            let res = encode_chunks_to_parquet(raw_chunks);
+            let _ = tx.send(res);
+        });
+        let (parquet_bytes, bounds, new_watermarks, total_rows) = rx
+            .await
+            .map_err(|_| anyhow::anyhow!("lakehouse CPU worker dropped reply"))??;
+
+        if total_rows == 0 {
+            return Ok(CompactionReport {
+                snapshot_id: snap.snapshot_id,
+                rows_compacted: 0,
+                parquet_bytes: 0,
+                object_key: None,
+            });
+        }
+
+        // 3. Write immutable Parquet file and commit updated snapshot.
+        let next_snap_id = snap.snapshot_id + 1;
+        let object_key = format!("lakehouse/{topic}/data/part-{next_snap_id:016x}.parquet");
+        let parquet_len = parquet_bytes.len();
+        self.store
+            .put(
+                &ObjectPath::from(object_key.as_str()),
+                PutPayload::from_bytes(parquet_bytes),
+            )
+            .await?;
+
+        snap.snapshot_id = next_snap_id;
+        for (pid, next_off) in new_watermarks {
+            snap.committed_kafka_offsets.insert(pid, next_off);
+        }
+        snap.data_files.push(ParquetFileMeta {
+            object_key: object_key.clone(),
+            byte_len: parquet_len,
+            total_rows,
+            partitions: bounds,
+        });
+
+        let snap_json = serde_json::to_vec_pretty(&snap)?;
+        self.store
+            .put(
+                &Self::snapshot_path(topic),
+                PutPayload::from_bytes(Bytes::from(snap_json)),
+            )
+            .await?;
+
+        debug!(
+            topic,
+            snapshot_id = next_snap_id,
+            rows = total_rows,
+            parquet_bytes = parquet_len,
+            "committed Lakehouse Parquet snapshot"
+        );
+
+        Ok(CompactionReport {
+            snapshot_id: next_snap_id,
+            rows_compacted: total_rows,
+            parquet_bytes: parquet_len,
+            object_key: Some(object_key),
+        })
+    }
+
+    /// Cold Kafka replay: prunes Parquet files by `(partition, min_offset, max_offset)`,
+    /// reads matching rows, and reconstructs valid Kafka `RecordBatch` v2 bytes.
+    pub async fn cold_fetch_from_parquet(
+        &self,
+        topic: &str,
+        partition: i32,
+        fetch_offset: i64,
+        max_bytes: usize,
+    ) -> Result<Bytes> {
+        let snap = self.load_snapshot(topic).await?;
+        let candidate_keys: Vec<String> = snap
+            .data_files
+            .iter()
+            .filter(|f| {
+                f.partitions
+                    .iter()
+                    .any(|p| p.partition == partition && p.max_offset >= fetch_offset)
+            })
+            .map(|f| f.object_key.clone())
+            .collect();
+
+        if candidate_keys.is_empty() {
+            return Ok(Bytes::new());
+        }
+
+        let mut out = BytesMut::new();
+        for key in candidate_keys {
+            let file_bytes = self
+                .store
+                .get(&ObjectPath::from(key.as_str()))
+                .await?
+                .bytes()
+                .await?;
+            let pool = Arc::clone(&self.cpu_pool);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pool.spawn(move || {
+                let res = read_parquet_partition_records(file_bytes, partition, fetch_offset);
+                let _ = tx.send(res);
+            });
+            let records = rx
+                .await
+                .map_err(|_| anyhow::anyhow!("lakehouse reader worker dropped"))??;
+            for rec in records {
+                let batch = build_single_record_batch(
+                    rec.offset,
+                    rec.key.as_deref().unwrap_or(&[]),
+                    rec.value.as_deref().unwrap_or(&[]),
+                );
+                if !out.is_empty() && out.len() + batch.len() > max_bytes {
+                    return Ok(out.freeze());
+                }
+                out.extend_from_slice(&batch);
+            }
+        }
+        Ok(out.freeze())
+    }
+}
+
+type EncodedParquet = (Bytes, Vec<PartitionOffsetBounds>, HashMap<i32, i64>, usize);
+
+fn encode_chunks_to_parquet(raw_chunks: Vec<(i32, i64, Bytes)>) -> Result<EncodedParquet> {
+    let mut part_builder = Int32Builder::new();
+    let mut off_builder = Int64Builder::new();
+    let mut ts_builder = Int64Builder::new();
+    let mut key_builder = BinaryBuilder::new();
+    let mut val_builder = BinaryBuilder::new();
+
+    let mut per_part: HashMap<i32, (i64, i64, usize)> = HashMap::new();
+    let mut total_rows = 0usize;
+
+    for (pid, watermark, raw) in raw_chunks {
+        let records = decode_record_batches(&raw)?;
+        for rec in records {
+            if rec.offset < watermark {
+                continue;
+            }
+            part_builder.append_value(pid);
+            off_builder.append_value(rec.offset);
+            ts_builder.append_value(rec.timestamp);
+            match &rec.key {
+                Some(k) => key_builder.append_value(k),
+                None => key_builder.append_null(),
+            }
+            match &rec.value {
+                Some(v) => val_builder.append_value(v),
+                None => val_builder.append_null(),
+            }
+            per_part
+                .entry(pid)
+                .and_modify(|(min_o, max_o, cnt)| {
+                    *min_o = (*min_o).min(rec.offset);
+                    *max_o = (*max_o).max(rec.offset);
+                    *cnt += 1;
+                })
+                .or_insert((rec.offset, rec.offset, 1));
+            total_rows += 1;
+        }
+    }
+
+    if total_rows == 0 {
+        return Ok((Bytes::new(), Vec::new(), HashMap::new(), 0));
+    }
+
+    let schema = topic_table_schema();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(part_builder.finish()),
+            Arc::new(off_builder.finish()),
+            Arc::new(ts_builder.finish()),
+            Arc::new(key_builder.finish()),
+            Arc::new(val_builder.finish()),
+        ],
+    )?;
+
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+        .build();
+    {
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+
+    let mut bounds = Vec::with_capacity(per_part.len());
+    let mut watermarks = HashMap::with_capacity(per_part.len());
+    for (pid, (min_offset, max_offset, row_count)) in per_part {
+        bounds.push(PartitionOffsetBounds {
+            partition: pid,
+            min_offset,
+            max_offset,
+            row_count,
+        });
+        watermarks.insert(pid, max_offset + 1);
+    }
+
+    Ok((Bytes::from(buf), bounds, watermarks, total_rows))
+}
+
+fn read_parquet_partition_records(
+    file_bytes: Bytes,
+    partition: i32,
+    fetch_offset: i64,
+) -> Result<Vec<DecodedRecord>> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes)?.build()?;
+    let mut records = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        let parts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let offs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let tss = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let keys = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let vals = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+
+        for row in 0..batch.num_rows() {
+            if parts.value(row) == partition && offs.value(row) >= fetch_offset {
+                let key = (!keys.is_null(row)).then(|| Bytes::copy_from_slice(keys.value(row)));
+                let value = (!vals.is_null(row)).then(|| Bytes::copy_from_slice(vals.value(row)));
+                records.push(DecodedRecord {
+                    offset: offs.value(row),
+                    timestamp: tss.value(row),
+                    key,
+                    value,
+                });
+            }
+        }
+    }
+    records.sort_by_key(|r| r.offset);
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use borges_storage::{FileMetaStore, StorageManager};
+    use borges_wal::{WalBackend, WalMode};
+    use object_store::local::LocalFileSystem;
+
+    #[tokio::test]
+    async fn zero_etl_parquet_compaction_and_cold_replay_after_streamset_gc() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("borges-lakehouse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join("obj");
+        std::fs::create_dir_all(&obj_dir)?;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(root.join("meta.json"))?);
+        let wal = WalBackend::open(root.join("broker.wal"), WalMode::Null)?;
+        let storage = StorageManager::with_shared_storage(
+            wal,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            8 * 1024 * 1024,
+            Duration::from_secs(60),
+        );
+
+        // Produce 20 records across 2 partitions.
+        for pid in 0..2i32 {
+            let handle = storage
+                .get_or_create_partition("clicks", pid)
+                .await
+                .unwrap();
+            for i in 0..10i64 {
+                let payload = format!("p{pid}-event-{i:02}");
+                let batch = build_single_record_batch(0, b"k", payload.as_bytes());
+                handle.produce(batch).await?;
+            }
+        }
+
+        let flush = storage.flush_streamsets().await?;
+        let streamset_key = flush.object_key.expect("expected flushed Streamset");
+
+        // Compact Streamset into Zstd Parquet + Iceberg-style snapshot on rayon pool.
+        let compactor = LakehouseCompactor::new(Arc::clone(&store), Arc::clone(&meta), 2)?;
+        let report = compactor.compact_topic("clicks").await?;
+        assert_eq!(report.snapshot_id, 1);
+        assert_eq!(report.rows_compacted, 20);
+        assert!(report.parquet_bytes > 0);
+
+        // Idempotency check: re-running compaction must be a no-op (Exactly-Once).
+        let report2 = compactor.compact_topic("clicks").await?;
+        assert_eq!(report2.rows_compacted, 0);
+        assert_eq!(report2.snapshot_id, 1);
+
+        // GC (delete) the raw Streamset object from ObjectStore!
+        store
+            .delete(&ObjectPath::from(streamset_key.as_str()))
+            .await?;
+
+        // Cold Kafka replay directly from Parquet must recover every record intact!
+        let replayed = compactor
+            .cold_fetch_from_parquet("clicks", 1, 5, 1024 * 1024)
+            .await?;
+        let decoded = decode_record_batches(&replayed)?;
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0].offset, 5);
+        assert_eq!(decoded[0].value.as_deref(), Some(b"p1-event-05".as_slice()));
+        assert_eq!(decoded[4].offset, 9);
+        assert_eq!(decoded[4].value.as_deref(), Some(b"p1-event-09".as_slice()));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+}

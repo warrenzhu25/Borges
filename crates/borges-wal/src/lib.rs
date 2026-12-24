@@ -142,8 +142,22 @@ impl WalBackend {
             .write(true)
             .open(path)
             .with_context(|| format!("opening WAL file {}", path.display()))?;
-        let len = file.metadata()?.len();
-        Ok((file, len))
+        let existing_len = file.metadata()?.len();
+        // Preallocate 64 MiB on fresh WAL files so `fdatasync` avoids ext4
+        // extent/size metadata journal flushes on every append.
+        if existing_len == 0 {
+            const PREALLOC_BYTES: i64 = 64 * 1024 * 1024;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Best-effort fallocate; ignore if filesystem doesn't support it.
+                let _ = libc::fallocate(file.as_raw_fd(), 0, 0, PREALLOC_BYTES);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = file.set_len(PREALLOC_BYTES as u64);
+            }
+        }
+        Ok((file, 0))
     }
 
     fn spawn_pwritev(path: PathBuf) -> Result<Self> {
@@ -187,13 +201,14 @@ impl WalBackend {
     }
 }
 
-/// Group-commit worker using standard `write_all` + `sync_data` (`fdatasync`).
+/// Group-commit worker using a single coalesced `write_all` + `sync_data` (`fdatasync`).
 fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) {
     use std::io::{Seek, SeekFrom};
     if let Err(e) = file.seek(SeekFrom::Start(offset)) {
         warn!("WAL seek failed: {e}");
     }
     let mut batch: Vec<WriteReq> = Vec::with_capacity(64);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
         let received_at = Instant::now();
         batch.clear();
@@ -207,23 +222,17 @@ fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) 
         let batch_size = batch.len();
         let io_start = Instant::now();
         let mut offsets = Vec::with_capacity(batch_size);
-        let mut io_err: Option<String> = None;
-
+        write_buf.clear();
         for req in &batch {
             offsets.push(offset);
-            if io_err.is_none() {
-                if let Err(e) = file.write_all(&req.data) {
-                    io_err = Some(e.to_string());
-                } else {
-                    offset += req.data.len() as u64;
-                }
-            }
+            write_buf.extend_from_slice(&req.data);
+            offset += req.data.len() as u64;
         }
-        if io_err.is_none()
-            && let Err(e) = file.sync_data()
-        {
-            io_err = Some(e.to_string());
-        }
+        let io_err = file
+            .write_all(&write_buf)
+            .and_then(|()| file.sync_data())
+            .err()
+            .map(|e| e.to_string());
         let io_ns = io_start.elapsed().as_nanos() as u64;
 
         for (req, entry_offset) in batch.drain(..).zip(offsets) {
@@ -245,7 +254,8 @@ fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) 
 }
 
 /// Group-commit worker using `io-uring` directly on a dedicated OS thread.
-/// Submits all coalesced writes + a linked `FSYNC_DATASYNC` in a single `submit_and_wait`.
+/// Coalesces all queued writes into ONE contiguous buffer and submits a single
+/// `Write` + linked `FSYNC_DATASYNC` pair in one `submit_and_wait` syscall.
 #[cfg(target_os = "linux")]
 fn io_uring_worker_loop(
     mut ring: io_uring::IoUring,
@@ -257,12 +267,12 @@ fn io_uring_worker_loop(
 
     let fd = types::Fd(file.as_raw_fd());
     let mut batch: Vec<WriteReq> = Vec::with_capacity(64);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
     while let Ok(first) = rx.recv() {
         let received_at = Instant::now();
         batch.clear();
         batch.push(first);
-        // Drain up to 64 requests into one group-commit submission.
         while batch.len() < 64 {
             match rx.try_recv() {
                 Ok(req) => batch.push(req),
@@ -272,49 +282,38 @@ fn io_uring_worker_loop(
         let batch_size = batch.len();
         let io_start = Instant::now();
         let mut offsets = Vec::with_capacity(batch_size);
-        let mut io_err: Option<String> = None;
+        let write_start_offset = offset;
+        write_buf.clear();
+        for req in &batch {
+            offsets.push(offset);
+            write_buf.extend_from_slice(&req.data);
+            offset += req.data.len() as u64;
+        }
 
-        // Keep `batch` alive across `submit_and_wait` so every `req.data.as_ptr()`
-        // remains pinned and valid until all CQEs are reaped.
-        let mut expected_cqes = 0usize;
+        let mut io_err: Option<String> = None;
         {
             let mut sq = ring.submission();
-            for (idx, req) in batch.iter().enumerate() {
-                offsets.push(offset);
-                let len = req.data.len();
-                let write_e = opcode::Write::new(fd, req.data.as_ptr(), len as u32)
-                    .offset(offset)
-                    .build()
-                    .flags(squeue::Flags::IO_LINK)
-                    .user_data(idx as u64);
-                // SAFETY: `req.data` is owned by `batch` which outlives `submit_and_wait`.
-                if unsafe { sq.push(&write_e) }.is_err() {
-                    io_err = Some("io_uring submission queue full".into());
-                    break;
-                }
-                offset += len as u64;
-                expected_cqes += 1;
-            }
-            if io_err.is_none() {
-                let fsync_e = opcode::Fsync::new(fd)
-                    .flags(types::FsyncFlags::DATASYNC)
-                    .build()
-                    .user_data(u64::MAX);
-                // SAFETY: `fd` stays open for the lifetime of `io_uring_worker_loop`.
-                if unsafe { sq.push(&fsync_e) }.is_err() {
-                    io_err = Some("io_uring submission queue full on fsync".into());
-                } else {
-                    expected_cqes += 1;
-                }
+            let write_e = opcode::Write::new(fd, write_buf.as_ptr(), write_buf.len() as u32)
+                .offset(write_start_offset)
+                .build()
+                .flags(squeue::Flags::IO_LINK)
+                .user_data(1);
+            let fsync_e = opcode::Fsync::new(fd)
+                .flags(types::FsyncFlags::DATASYNC)
+                .build()
+                .user_data(2);
+            // SAFETY: `write_buf` and `fd` remain live and unmoved until both CQEs are reaped.
+            if unsafe { sq.push(&write_e) }.is_err() || unsafe { sq.push(&fsync_e) }.is_err() {
+                io_err = Some("io_uring submission queue full".into());
             }
         }
 
         if io_err.is_none() {
-            if let Err(e) = ring.submit_and_wait(expected_cqes) {
+            if let Err(e) = ring.submit_and_wait(2) {
                 io_err = Some(format!("io_uring submit_and_wait failed: {e}"));
             } else {
                 let mut reaped = 0usize;
-                while reaped < expected_cqes {
+                while reaped < 2 {
                     for cqe in ring.completion() {
                         reaped += 1;
                         let res = cqe.result();
@@ -326,8 +325,8 @@ fn io_uring_worker_loop(
                             ));
                         }
                     }
-                    if reaped < expected_cqes
-                        && let Err(e) = ring.submit_and_wait(expected_cqes - reaped)
+                    if reaped < 2
+                        && let Err(e) = ring.submit_and_wait(2 - reaped)
                     {
                         io_err = Some(format!("io_uring wait failed: {e}"));
                         break;

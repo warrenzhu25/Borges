@@ -4,6 +4,7 @@ members = [
     "crates/borges-proto",
     "crates/borges-wal",
     "crates/borges-storage",
+    "crates/borges-lakehouse",
     "crates/borges-broker",
 ]
 
@@ -14,6 +15,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+arrow = { version = "55", default-features = false, features = ["prettyprint"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
@@ -21,6 +23,8 @@ io-uring = "0.7"
 kafka-protocol = "0.17"
 libc = "0.2"
 object_store = { version = "0.12", features = ["fs"] }
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -31,3 +35,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 borges-proto = { path = "crates/borges-proto" }
 borges-wal = { path = "crates/borges-wal" }
 borges-storage = { path = "crates/borges-storage" }
+borges-lakehouse = { path = "crates/borges-lakehouse" }

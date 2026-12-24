@@ -1,0 +1,22 @@
+[package]
+name = "borges-lakehouse"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arrow.workspace = true
+borges-proto.workspace = true
+borges-storage.workspace = true
+bytes.workspace = true
+object_store.workspace = true
+parquet.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+borges-wal.workspace = true

@@ -155,6 +155,123 @@ pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> 
     out.freeze()
 }
 
+/// A single decoded record extracted from a Kafka `RecordBatch` v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedRecord {
+    pub offset: i64,
+    pub timestamp: i64,
+    pub key: Option<Bytes>,
+    pub value: Option<Bytes>,
+}
+
+/// Decodes one or more concatenated uncompressed Kafka `RecordBatch` v2 frames
+/// into individual [`DecodedRecord`]s (used by Lakehouse Parquet compaction).
+pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < raw.len() {
+        if raw.len() - pos < RECORD_BATCH_V2_HEADER_LEN {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "truncated batch header at {pos}"
+            )));
+        }
+        let base_offset = i64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap());
+        let batch_len = i32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let total_len = 12usize.saturating_add(batch_len);
+        if total_len < RECORD_BATCH_V2_HEADER_LEN || pos + total_len > raw.len() {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "invalid batch_len {batch_len} at {pos}"
+            )));
+        }
+        let magic = raw[pos + 16];
+        if magic != 2 {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "expected magic=2, got {magic}"
+            )));
+        }
+        let attributes = i16::from_be_bytes(raw[pos + 21..pos + 23].try_into().unwrap());
+        let compression = attributes & 0x07;
+        if compression != 0 {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "compressed RecordBatch (codec={compression}) not yet supported in decoder"
+            )));
+        }
+        let base_timestamp = i64::from_be_bytes(raw[pos + 27..pos + 35].try_into().unwrap());
+        let records_count = i32::from_be_bytes(raw[pos + 57..pos + 61].try_into().unwrap());
+        if records_count < 0 {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "negative records_count {records_count}"
+            )));
+        }
+
+        let mut rec_pos = pos + RECORD_BATCH_V2_HEADER_LEN;
+        let batch_end = pos + total_len;
+        for _ in 0..records_count {
+            let rec_len = read_varint(raw, &mut rec_pos)? as usize;
+            if rec_pos + rec_len > batch_end {
+                return Err(ProtoError::InvalidRecordBatch(
+                    "truncated record body".into(),
+                ));
+            }
+            let rec_end = rec_pos + rec_len;
+            rec_pos += 1; // attributes
+            let ts_delta = read_varint(raw, &mut rec_pos)?;
+            let offset_delta = read_varint(raw, &mut rec_pos)?;
+            let key_len = read_varint(raw, &mut rec_pos)?;
+            let key = if key_len < 0 {
+                None
+            } else {
+                let klen = key_len as usize;
+                let slice = Bytes::copy_from_slice(&raw[rec_pos..rec_pos + klen]);
+                rec_pos += klen;
+                Some(slice)
+            };
+            let val_len = read_varint(raw, &mut rec_pos)?;
+            let value = if val_len < 0 {
+                None
+            } else {
+                let vlen = val_len as usize;
+                let slice = Bytes::copy_from_slice(&raw[rec_pos..rec_pos + vlen]);
+                Some(slice)
+            };
+            rec_pos = rec_end; // skip headers
+            out.push(DecodedRecord {
+                offset: base_offset + offset_delta,
+                timestamp: base_timestamp + ts_delta,
+                key,
+                value,
+            });
+        }
+        pos = batch_end;
+    }
+
+    Ok(out)
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Result<i64, ProtoError> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= buf.len() {
+            return Err(ProtoError::InvalidRecordBatch(
+                "unexpected EOF in varint".into(),
+            ));
+        }
+        let byte = buf[*pos];
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err(ProtoError::InvalidRecordBatch("varint overflow".into()));
+        }
+    }
+    Ok(((value >> 1) as i64) ^ (-((value & 1) as i64)))
+}
+
 /// Reads the `baseOffset` of a `RecordBatch` v2.
 pub fn record_batch_base_offset(raw: &[u8]) -> Option<i64> {
     if raw.len() < 8 {
