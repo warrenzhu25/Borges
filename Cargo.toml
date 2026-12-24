@@ -24,7 +24,8 @@ futures = "0.3"
 io-uring = "0.7"
 kafka-protocol = "0.17"
 libc = "0.2"
-object_store = { version = "0.12", features = ["fs"] }
+object_store = { version = "0.12", features = ["fs", "aws"] }
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
 rayon = "1.10"
 redb = "2"

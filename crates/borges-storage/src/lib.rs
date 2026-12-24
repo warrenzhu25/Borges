@@ -6,6 +6,7 @@
 //! reads directly from `ObjectStore` using `MetaStore` segment pointers.
 
 pub mod meta;
+pub mod raft_meta;
 pub mod streamset;
 
 use std::collections::{HashMap, VecDeque};
@@ -25,6 +26,7 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 pub use meta::{
     FileMetaStore, MetaError, MetaStore, PartitionMeta, RedbMetaStore, SegmentCommit, SegmentEntry,
 };
+pub use raft_meta::{LocalRaftRouter, RaftMetaStore};
 pub use streamset::{FlushStats, PendingBatch, StreamsetFlusher};
 
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
@@ -497,13 +499,6 @@ impl StorageManager {
             }
         }
 
-        // Acquire partition lease from MetaStore (bumps lease_epoch and loads
-        // committed segments + next_offset with zero data movement).
-        let initial_meta = match &self.meta_store {
-            Some(meta) => meta.acquire_partition_lease(topic, partition).ok()?,
-            None => PartitionMeta::default(),
-        };
-
         let mut topics = self.topics.write().await;
         let parts = topics
             .entry(topic.to_string())
@@ -514,6 +509,14 @@ impl StorageManager {
         if let Some(existing) = &parts[pid] {
             return Some(existing.clone());
         }
+
+        // Acquire partition lease from MetaStore under the write lock so concurrent
+        // first-touch requests never race and self-fence `lease_epoch`.
+        let initial_meta = match &self.meta_store {
+            Some(meta) => meta.acquire_partition_lease(topic, partition).ok()?,
+            None => PartitionMeta::default(),
+        };
+
         let handle = PartitionHandle::spawn(
             topic.to_string(),
             partition,

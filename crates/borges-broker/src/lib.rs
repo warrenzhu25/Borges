@@ -3,6 +3,7 @@
 pub mod coordinator;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
 use borges_proto::{decode_request_header, encode_response, try_split_frame};
@@ -12,11 +13,11 @@ use coordinator::GroupCoordinator;
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
     CreateTopicsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
-    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListOffsetsRequest,
-    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
-    SyncGroupRequest, SyncGroupResponse, TopicName,
+    FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, InitProducerIdRequest,
+    InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest,
+    LeaveGroupResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
+    OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
+    ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_topics_response::CreatableTopicResult,
     fetch_response::{FetchableTopicResponse, PartitionData as FetchPartitionData},
@@ -212,7 +213,30 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::SyncGroup as i16)
                     .with_min_version(0)
                     .with_max_version(5),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::InitProducerId as i16)
+                    .with_min_version(0)
+                    .with_max_version(5),
             ];
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::InitProducerId => {
+            static NEXT_PRODUCER_ID: AtomicI64 = AtomicI64::new(1);
+            let req = InitProducerIdRequest::decode(body, api_version)?;
+            let pid = if req.producer_id.0 >= 0 {
+                req.producer_id.0
+            } else {
+                NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed)
+            };
+            let epoch = if req.producer_epoch >= 0 {
+                req.producer_epoch.saturating_add(1)
+            } else {
+                0
+            };
+            let resp = InitProducerIdResponse::default()
+                .with_error_code(0)
+                .with_producer_id(ProducerId(pid))
+                .with_producer_epoch(epoch);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Metadata => {
