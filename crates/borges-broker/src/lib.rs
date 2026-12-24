@@ -16,14 +16,16 @@ use coordinator::GroupCoordinator;
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
-    CreateTopicsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, HeartbeatRequest, HeartbeatResponse, InitProducerIdRequest,
-    InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest,
-    LeaveGroupResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
-    OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
-    ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
+    CreateTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse, FetchRequest,
+    FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest,
+    HeartbeatResponse, InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest,
+    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
+    ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_topics_response::CreatableTopicResult,
+    describe_configs_response::DescribeConfigsResult,
     fetch_response::{FetchableTopicResponse, PartitionData as FetchPartitionData},
     find_coordinator_response::Coordinator,
     join_group_response::JoinGroupResponseMember,
@@ -273,6 +275,10 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::InitProducerId as i16)
                     .with_min_version(0)
                     .with_max_version(5),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::DescribeConfigs as i16)
+                    .with_min_version(0)
+                    .with_max_version(4),
             ];
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
@@ -293,6 +299,21 @@ async fn dispatch_request(
                 .with_error_code(0)
                 .with_producer_id(ProducerId(pid))
                 .with_producer_epoch(epoch);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::DescribeConfigs => {
+            let req = DescribeConfigsRequest::decode(body, api_version)?;
+            let results = req
+                .resources
+                .into_iter()
+                .map(|r| {
+                    DescribeConfigsResult::default()
+                        .with_error_code(0)
+                        .with_resource_type(r.resource_type)
+                        .with_resource_name(r.resource_name)
+                })
+                .collect();
+            let resp = DescribeConfigsResponse::default().with_results(results);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Metadata => {
