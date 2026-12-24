@@ -54,16 +54,17 @@ Borges 的 **Option A（嵌入式轻量 DataFusion ETL）** 严格划定能力�
 
 ### 1.3 为什么不直接照搬 Arroyo 的 Exactly-Once？
 
-Borges 的技术栈（Rust + Tokio + DataFusion + Arrow + Parquet + 对象存储）与 **Arroyo** 最接近，我们明确**借鉴了 Arroyo 最精华的一半**（确定性 `tx_id` 幂等提交、租约代际 Fencing、无 RocksDB），但**刻意没有照搬它的另一半**（全图 Chandy-Lamport 对齐 Barrier + 对象存储 `CheckpointManifest`/`EpochRecord`/`CommittedMarker` 状态协议 + 远程 Parquet 状态表）：
+Borges 的技术栈（Rust + Tokio + DataFusion + Arrow + Parquet + 对象存储）与 **Arroyo** 最接近，我们明确**借鉴了 Arroyo 最精华的两部分**（① 确定性 `tx_id` 幂等提交与租约代际 Fencing；② 用紧凑的 **S3 Zstd Parquet 快照 + 本地 NVMe 热副本** 持久化未关闭窗口状态，彻底摒弃重型 RocksDB），但**刻意没有照搬它的多阶段分布式编排层**（全图 Chandy-Lamport 对齐 Barrier + 对象存储 `CheckpointManifest`/`EpochRecord`/`CommittedMarker` 状态协议）：
 
-- **Arroyo 为什么必须做 Chandy-Lamport + 外部状态表 + 2PC？**
-  Arroyo 要支持任意深度的多算子有状态 DAG 和跨机器网络 Shuffle（如双流 Join、多级窗口、多目标 Sink）。一旦数据经过 Shuffle 并在中间算子攒了状态，就无法只靠“记住源头 Kafka Offset”恢复，必须通过全局 Barrier 把所有算子的状态拍成 S3 Parquet 快照，再用 2PC 协调“状态快照”与“外部 Sink 提交”的原子性。
-- **Borges 为什么可以省掉这套重协议？**
-  Borges 主动收敛为“单阶段无状态 ETL / 单流有界滚动窗口 → 单一 Iceberg 目标表”。Iceberg Catalog 提交本身就是基于 CAS 的原子事务——把**数据文件挂载**与 **Kafka Offset / `safe_replay_offsets` 推进**合并进**同一笔 Iceberg 原子提交**，就从根上消灭了“状态存 A 处、数据写 B 处”的跨系统 2PC 复杂度。
-- **必须坦诚面对的 3 个代价（边界）**：
+- **Arroyo 为什么必须做 Chandy-Lamport + 独立状态协议 + 2PC？**
+  Arroyo 要支持任意深度的多算子有状态 DAG 和跨机器网络 Shuffle（如双流 Join、多级窗口、多目标 Sink）。数据跨机器 Shuffle 后，必须用全局 Barrier 对齐多台机器的状态切面，再用 2PC 协调“远程状态表”与“外部 Sink 提交”的原子性。
+- **Borges 如何做到“既不重放 1 小时源流，又不需要 Chandy-Lamport / RocksDB”？**
+  Borges 主动收敛为“单阶段无状态 ETL / 单流有界滚动窗口 → 单一 Iceberg 目标表”。每到 `commit_interval`（30s），在提交已关闭窗口数据的**同一笔 Iceberg 原子事务**中，顺手将内存里紧凑的未关闭窗口 **`Partial` 聚合态**（10 万 Key 仅 ~5–10 MiB）落一份 Zstd Parquet 到 S3（同时保留本地 NVMe 热副本），把它的 URI 原子写进 **Iceberg Table Properties（`borges.pipeline.<uuid>.state_uri`）**：
+  - **本机重启**：直接加载本地 NVMe 热副本（`< 50 ms`），只需重放最近 `< 30s` 的增量 Kafka Offset（绝不重放 1 小时！）；
+  - **跨节点故障接管 / 急速扩缩容**：新节点从 S3 拉取单个 5–10 MiB 的 `state_uri` Parquet（`~100 ms`），同样只需补跑最近 `< 30s` 增量数据——**既保住了本地热状态，又完全不影响无状态秒级扩缩容！**
+- **必须坦诚面对的 2 个边界**：
   1. **仅保证单一目标表原子性**：一条管道若需同时精准一次写入两张独立的表，单表 Table Properties 无法覆盖，需升级为 Multi-Table Transaction 或 2PC；
-  2. **大窗口崩溃恢复需重放源流**：因不写远程窗口状态表，重启需从 `safe_replay_offsets` 重放源 Topic 重建未关窗口（1–5 分钟窗口秒级恢复；1 小时高吞吐窗口恢复速度不如 Arroyo 直接加载状态 Parquet）；
-  3. **依赖目标表具备原子 CAS 能力**：若下游为无 Catalog 的裸 S3 文件，仍需退回 Borges 原生 `TableSnapshot` 或 Arroyo 式对象存储条件写协议。
+  2. **依赖目标表具备原子 CAS 能力**：若下游为无 Catalog 的裸 S3 文件，仍需退回 Borges 原生 `TableSnapshot` 或 Arroyo 式对象存储条件写协议。
 
 ### 1.4 坦诚回答：单进程内“所有内存都记账”到底可不可行？
 
@@ -229,14 +230,17 @@ pub trait PartitionSource: Send + Sync {
    - **单调推进且先分桶后推进**：每个微批先按**上一轮 `watermark`** 对批内所有行分桶/判迟到（防止单批跨多分钟冷回溯时自己把批内前段数据判为迟到），再更新 `max_seen_event_time[p]`，并做单调钳位 `watermark = max(prev_watermark, candidate)`；
    - **异常时间戳钳位**：Kafka 消息时间戳可能为 `-1` 或 `2099` 年；超过 `[processing_time - max_past_skew, processing_time + max_future_skew]` 或负值的记录直接路由 DLQ，绝不污染 Watermark 或把某个未来窗口钉死在内存里；
    - **精确 Idle 定义**：仅当某分区**已追平当前 `HWM/LSO` 且持续 `idle_timeout` 无新数据**时才标记 Idle（冷回溯/重放期间严禁触发 Idle）；当所有分区全部 Idle 时，按处理时间推进 Watermark 确保最后一个窗口能按时关闭。
-4. **精确的 `safe_replay_offsets` 定义**：
-   - 对每个分区 `p`，`safe_replay_offsets[p]` 定义为：**所有未提交状态（包括全部未关闭窗口 + 已关闭但尚未提交 Iceberg 的在途缓冲）所涵盖的最小源 Offset**（若无任何未提交状态，则等于 `committed_offsets[p]`）。
-   - 同时将 `last_committed_window_end` 与 `watermark` 原子持久化进 Checkpoint，确保崩溃重放时迟到判定与窗口过滤完全确定。
+4. **紧凑窗口状态快照（本地 NVMe 热副本 + S3 Parquet 持久化，彻底告别“重启重放 1 小时”）**：
+   - 每个 `commit_interval`（默认 `30s`），将所有未关闭窗口的紧凑 `Partial` 聚合态序列化为单个 Zstd Parquet 文件（UUID 命名，如 `pipelines/<uuid>/state/ckpt-<uuid>.parquet`，同时写一份本地 NVMe 热副本）；
+   - 将该状态文件的 URI（`borges.pipeline.<uuid>.state_uri`）连同精确的 `committed_offsets`、`last_committed_window_end` 与 `watermark` **原子写入同一笔 Iceberg Table Properties 提交**；
+   - **恢复效果**：
+     - **同机重启**：校验本地热副本与 `state_uri` 一致后 `< 50 ms` 直接加载，最多只重放最近 `< 30s` 的未提交 Kafka 数据；
+     - **跨机接管 / 弹性扩缩容**：新节点从 S3 拉取单个几 MB 的 `state_uri` Parquet（`~100 ms`），同样只需重放最近 `< 30s` 数据，完全不破坏无状态扩缩容！
 
-> **决策理由（为什么选“微批增量 `Partial` + 重放源流重建”，而不是缓存原始行或引入 RocksDB？）**
-> - **放弃方案 A（内存缓存未关窗口原始 `RecordBatch`）**：1 小时窗口在 10 MB/s 流量下需 ~36 GB 内存，直接 OOM。
-> - **放弃方案 B（嵌入本地 RocksDB 存窗口态）**：破坏 Borges 无状态存储定位，引入本地盘绑定、SST 压缩抖动与重型扩缩容运维税。
-> - **最终选择与代价**：微批先做 `Partial` 预聚合把内存压到“基数级”而非“原始行数级”，崩溃时从 `safe_replay_offsets` 重放源 Topic 重建未关窗口；代价是超长高吞吐窗口（如 1 小时）重启恢复耗时高于 Arroyo/Flink，但换来了**零本地状态盘、零外部状态库**的极简架构。
+> **决策理由（为什么选“微批 `Partial` + 本地/S3 双份 Parquet 状态快照”，而不是重放 1 小时源流或引入 RocksDB？）**
+> - **放弃方案 A（不存窗口态、重启重放 1 小时 Kafka）**：生产环境下 1 小时高吞吐窗口重放耗时动辄数分钟甚至十几分钟，恢复 SLA 完全不可接受。
+> - **放弃方案 B（嵌入本地 RocksDB 存窗口态）**：强绑定本地盘，跨机扩缩容与故障接管时搬迁 SST 文件极重。
+> - **最终选择**：借鉴 Arroyo/RisingWave 的云原生状态思路，只对压缩后的紧凑 `Partial` 中间态每 30s 拍一次 Parquet 快照（本地 NVMe 留热副本加速同机重启 + S3 存持久副本保障跨机无状态接管），并用 Iceberg 原子提交指针替代独立 Checkpoint 数据库——**本机毫秒级恢复、跨机百毫秒级接管、最多只补跑 30 秒增量**。
 
 ---
 
@@ -254,7 +258,7 @@ pub trait PartitionSource: Send + Sync {
   - `borges.pipeline.<uuid>.epoch`: 当前合法 Fencing 代际；
   - `borges.pipeline.<uuid>.tx_id`: 128-bit（32 hex）逻辑事务 ID = `sha256(pipeline_id, canonical_btreemap(start_offsets, end_offsets))[0..16]`（**不含 `epoch`**，确保切主重放幂等）；
   - `borges.pipeline.<uuid>.offsets`: 规范化 JSON（每个分区下一条待读的 exclusive Offset）；
-  - `borges.pipeline.<uuid>.replay`: 窗口管道的 `safe_replay_offsets` + `last_committed_window_end` + `watermark`。
+  - `borges.pipeline.<uuid>.state_uri`: 未关闭窗口紧凑 `Partial` 聚合态的不可变 S3 Parquet 快照 URI + `last_committed_window_end` + `watermark`（同机保留本地 NVMe 热副本，重启最多只补跑 `< 30s` 增量）。
   *(当分区数超过 256 时，改为在 Table Properties 中存指向不可变对象存储 Sidecar JSON 文件的 URI，避免 `metadata.json` 膨胀。)*
 - **接管强制 Fencing Snapshot（消灭 TOCTOU）**：
   1. 新 Worker 在 `RaftMetaStore` 递增拿到 `epoch = N` 后、**开始读任何数据或写任何 DLQ 之前**，先向 Iceberg REST Catalog 提交一次 **Fencing Snapshot**（推进 `main` 分支的 `snapshot-id` 并将 Table Property `epoch` 原子更新为 `N`）；

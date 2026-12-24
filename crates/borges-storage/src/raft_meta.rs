@@ -45,6 +45,16 @@ pub enum MetaCommand {
         broker_id: i32,
         incarnation_id: u64,
     },
+    /// Gracefully drains a broker (scale-in): marks it offline and hands off all
+    /// its partitions to remaining alive brokers with incremented `lease_epoch`.
+    DrainBroker {
+        broker_id: i32,
+        incarnation_id: u64,
+    },
+    /// Minimal-disruption rebalance across all currently alive brokers (scale-out):
+    /// moves only excess partitions from overloaded brokers to underloaded/new brokers,
+    /// bumping `lease_epoch` only for moved partitions.
+    RebalancePartitions,
     CreateTopic {
         topic: String,
         num_partitions: i32,
@@ -165,24 +175,102 @@ impl MetaStateData {
                     b.alive = false;
                 }
                 let alive = self.alive_broker_ids();
-                let mut rr = 0usize;
+                let mut counts: BTreeMap<i32, usize> = alive.iter().map(|&id| (id, 0)).collect();
+                for meta in self.partitions.values() {
+                    if let Some(lid) = meta.leader_id
+                        && let Some(c) = counts.get_mut(&lid)
+                    {
+                        *c += 1;
+                    }
+                }
                 let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
                 keys.sort();
                 for k in keys {
                     if let Some(meta) = self.partitions.get_mut(&k)
                         && meta.leader_id == Some(broker_id)
                     {
-                        meta.leader_id = if alive.is_empty() {
-                            None
-                        } else {
-                            let chosen = alive[rr % alive.len()];
-                            rr += 1;
+                        meta.leader_id = if let Some((&chosen, _)) =
+                            counts.iter().min_by_key(|&(&id, &c)| (c, id))
+                        {
+                            *counts.get_mut(&chosen).unwrap() += 1;
                             Some(chosen)
+                        } else {
+                            None
                         };
                         meta.lease_epoch += 1;
                     }
                 }
                 MetaResponse::Bool(true)
+            }
+            MetaCommand::DrainBroker {
+                broker_id,
+                incarnation_id,
+            } => {
+                // Reuse the same conditional incarnation check & partition handoff as MarkBrokerDead.
+                self.apply(MetaCommand::MarkBrokerDead {
+                    broker_id,
+                    incarnation_id,
+                })
+            }
+            MetaCommand::RebalancePartitions => {
+                let alive = self.alive_broker_ids();
+                if alive.is_empty() || self.partitions.is_empty() {
+                    return MetaResponse::Bool(false);
+                }
+
+                let mut counts: BTreeMap<i32, usize> = alive.iter().map(|&id| (id, 0)).collect();
+                let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
+                keys.sort();
+                let mut moved = false;
+
+                // First assign any orphaned partitions (dead or missing leader).
+                for k in &keys {
+                    let cur_leader = self.partitions[k].leader_id;
+                    if let Some(lid) = cur_leader
+                        && let Some(c) = counts.get_mut(&lid)
+                    {
+                        *c += 1;
+                    } else if let Some((&target, _)) =
+                        counts.iter().min_by_key(|&(&id, &c)| (c, id))
+                    {
+                        *counts.get_mut(&target).unwrap() += 1;
+                        let pm = self.partitions.get_mut(k).unwrap();
+                        pm.leader_id = Some(target);
+                        pm.lease_epoch += 1;
+                        moved = true;
+                    }
+                }
+
+                // Minimal-disruption balance: move partitions from most-loaded to least-loaded
+                // broker until `max_count - min_count <= 1`.
+                while let Some((&max_id, &max_c)) = counts
+                    .iter()
+                    .max_by_key(|&(&id, &c)| (c, std::cmp::Reverse(id)))
+                {
+                    let Some((&min_id, &min_c)) = counts.iter().min_by_key(|&(&id, &c)| (c, id))
+                    else {
+                        break;
+                    };
+                    if max_c.saturating_sub(min_c) <= 1 {
+                        break;
+                    }
+                    // Pick the last partition owned by `max_id` (deterministic).
+                    if let Some(k) = keys
+                        .iter()
+                        .rev()
+                        .find(|k| self.partitions[*k].leader_id == Some(max_id))
+                    {
+                        *counts.get_mut(&max_id).unwrap() -= 1;
+                        *counts.get_mut(&min_id).unwrap() += 1;
+                        let pm = self.partitions.get_mut(k).unwrap();
+                        pm.leader_id = Some(min_id);
+                        pm.lease_epoch += 1;
+                        moved = true;
+                    } else {
+                        break;
+                    }
+                }
+                MetaResponse::Bool(moved)
             }
             MetaCommand::CreateTopic {
                 topic,

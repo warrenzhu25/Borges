@@ -941,3 +941,104 @@ async fn dst_seeded_20_runs_log_oracle() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Scenario 5: Stateless Data Broker dynamic autoscaling (`3 -> 5 -> 2`) on top of
+/// the fixed 3-node Raft Metadata Controller with zero Raft membership churn.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_scenario_5_dynamic_autoscaling_3_to_5_to_2() {
+    let router = ChaosRaftRouter::default();
+    let (rafts, sms) = boot_3node_chaos_raft(&router).await;
+    let lidx = wait_for_leader(&rafts, None).await;
+
+    // 1. Register initial 3 brokers and create a 6-partition topic (2 partitions/broker).
+    for bid in 1..=3i32 {
+        rafts[lidx]
+            .client_write(MetaCommand::RegisterBroker(BrokerInfo {
+                broker_id: bid,
+                incarnation_id: bid as u64 * 10,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: 19090 + bid,
+                raft_addr: format!("mem://{bid}"),
+                alive: true,
+            }))
+            .await
+            .unwrap();
+    }
+    rafts[lidx]
+        .client_write(MetaCommand::CreateTopic {
+            topic: "autoscale".into(),
+            num_partitions: 6,
+        })
+        .await
+        .unwrap();
+
+    // 2. Scale OUT `3 -> 5`: register 2 pure stateless Data Brokers (#4, #5) — ZERO Raft voter change!
+    for bid in 4..=5i32 {
+        rafts[lidx]
+            .client_write(MetaCommand::RegisterBroker(BrokerInfo {
+                broker_id: bid,
+                incarnation_id: bid as u64 * 10,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: 19090 + bid,
+                raft_addr: String::new(),
+                alive: true,
+            }))
+            .await
+            .unwrap();
+    }
+    rafts[lidx]
+        .client_write(MetaCommand::RebalancePartitions)
+        .await
+        .unwrap();
+
+    // Verify balanced spread across all 5 brokers (max_per_broker = ceil(6/5) = 2,
+    // and at least 1 partition moved to the newly added brokers #4/#5 with bumped epoch).
+    let mut counts_5: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut moved_to_new = 0usize;
+    for pid in 0..6i32 {
+        let pm = sms[lidx].get_partition_meta("autoscale", pid);
+        let lid = pm.leader_id.expect("partition must have leader");
+        *counts_5.entry(lid).or_default() += 1;
+        if lid >= 4 {
+            assert_eq!(pm.lease_epoch, 2, "moved partition must bump lease_epoch");
+            moved_to_new += 1;
+        }
+    }
+    assert!(
+        counts_5.values().all(|&c| c <= 2),
+        "expected <= 2 partitions per broker after 3->5 scale-out, got {counts_5:?}"
+    );
+    assert!(
+        moved_to_new >= 1,
+        "expected new stateless brokers #4/#5 to receive partitions, got {counts_5:?}"
+    );
+
+    // 3. Scale IN `5 -> 2`: gracefully drain brokers #5, #4, #3.
+    for bid in [5, 4, 3] {
+        rafts[lidx]
+            .client_write(MetaCommand::DrainBroker {
+                broker_id: bid,
+                incarnation_id: bid as u64 * 10,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Verify all 6 partitions are now cleanly owned by surviving Brokers #1 and #2 (3 each)!
+    let mut counts_2: BTreeMap<i32, usize> = BTreeMap::new();
+    for pid in 0..6i32 {
+        let pm = sms[lidx].get_partition_meta("autoscale", pid);
+        let lid = pm.leader_id.expect("partition must have surviving leader");
+        assert!(
+            lid == 1 || lid == 2,
+            "drained broker {lid} still owns partition {pid}"
+        );
+        *counts_2.entry(lid).or_default() += 1;
+    }
+    assert_eq!(counts_2.get(&1), Some(&3));
+    assert_eq!(counts_2.get(&2), Some(&3));
+
+    for r in rafts {
+        let _ = r.shutdown().await;
+    }
+}
