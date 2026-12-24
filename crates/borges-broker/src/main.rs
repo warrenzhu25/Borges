@@ -241,6 +241,9 @@ async fn async_main() -> Result<()> {
             s3_secret_key,
             meta_path,
         } => {
+            // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
+            // the fresh WAL generation so unflushed acknowledged writes are never lost.
+            let recovered_frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
             let wal = WalBackend::open_with_options(
                 &wal_path,
                 wal_mode.into(),
@@ -301,6 +304,15 @@ async fn async_main() -> Result<()> {
                 }
                 None => StorageManager::new(wal),
             };
+            if !recovered_frames.is_empty() {
+                let count = storage.replay_recovered_frames(recovered_frames).await?;
+                if count > 0 {
+                    tracing::info!(
+                        replayed_batches = count,
+                        "replayed unflushed WAL batches on startup"
+                    );
+                }
+            }
             let listener = TcpListener::bind(listen).await?;
             let broker = BorgesBroker::new(
                 BrokerConfig {

@@ -10,7 +10,7 @@ pub mod meta;
 pub mod raft_meta;
 pub mod streamset;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -20,10 +20,10 @@ use std::time::Duration;
 use anyhow::Result;
 use borges_proto::patch_record_batch_offsets;
 use borges_wal::{WalAppendResult, WalBackend};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 pub use meta::{
     FileMetaStore, MetaError, MetaStore, PartitionMeta, RedbMetaStore, SegmentCommit, SegmentEntry,
@@ -77,10 +77,84 @@ pub struct FetchResult {
     pub records: Bytes,
 }
 
+/// Magic header identifying a self-describing storage WAL envelope:
+/// `[magic:4][topic_len:2][partition:4][base_offset:8][end_offset:8][topic][payload]`
+const STORAGE_WAL_ENVELOPE_MAGIC: u32 = 0xB06E_5E01;
+const STORAGE_WAL_ENVELOPE_FIXED_LEN: usize = 26;
+
+#[derive(Debug, Clone)]
+pub struct RecoveredWalBatch {
+    pub topic: String,
+    pub partition: i32,
+    pub base_offset: i64,
+    pub end_offset: i64,
+    pub payload: Bytes,
+}
+
+fn encode_wal_envelope(
+    topic: &str,
+    partition: i32,
+    base_offset: i64,
+    end_offset: i64,
+    payloads: &[(i64, i64, Bytes, oneshot::Sender<Result<ProduceResult>>)],
+    total_payload_bytes: usize,
+) -> Bytes {
+    let tbytes = topic.as_bytes();
+    let mut buf = BytesMut::with_capacity(
+        STORAGE_WAL_ENVELOPE_FIXED_LEN + tbytes.len() + total_payload_bytes,
+    );
+    buf.put_u32_le(STORAGE_WAL_ENVELOPE_MAGIC);
+    buf.put_u16_le(tbytes.len() as u16);
+    buf.put_i32_le(partition);
+    buf.put_i64_le(base_offset);
+    buf.put_i64_le(end_offset);
+    buf.put_slice(tbytes);
+    for (_, _, patched, _) in payloads {
+        buf.put_slice(patched);
+    }
+    buf.freeze()
+}
+
+/// Decodes a self-describing storage WAL envelope written by `partition_actor_loop`.
+pub fn decode_wal_envelope(frame: &Bytes) -> Option<RecoveredWalBatch> {
+    if frame.len() < STORAGE_WAL_ENVELOPE_FIXED_LEN {
+        return None;
+    }
+    let magic = u32::from_le_bytes(frame[0..4].try_into().ok()?);
+    if magic != STORAGE_WAL_ENVELOPE_MAGIC {
+        return None;
+    }
+    let topic_len = u16::from_le_bytes(frame[4..6].try_into().ok()?) as usize;
+    let partition = i32::from_le_bytes(frame[6..10].try_into().ok()?);
+    let base_offset = i64::from_le_bytes(frame[10..18].try_into().ok()?);
+    let end_offset = i64::from_le_bytes(frame[18..26].try_into().ok()?);
+    let header_end = STORAGE_WAL_ENVELOPE_FIXED_LEN + topic_len;
+    if frame.len() < header_end || end_offset <= base_offset {
+        return None;
+    }
+    let topic = std::str::from_utf8(&frame[STORAGE_WAL_ENVELOPE_FIXED_LEN..header_end])
+        .ok()?
+        .to_string();
+    let payload = frame.slice(header_end..);
+    Some(RecoveredWalBatch {
+        topic,
+        partition,
+        base_offset,
+        end_offset,
+        payload,
+    })
+}
+
 enum PartitionCmd {
     Produce {
         raw_records: Bytes,
         reply: oneshot::Sender<Result<ProduceResult>>,
+    },
+    RecoverBatch {
+        base_offset: i64,
+        end_offset: i64,
+        payload: Bytes,
+        reply: oneshot::Sender<()>,
     },
     Fetch {
         fetch_offset: i64,
@@ -97,6 +171,8 @@ enum PartitionCmd {
 #[derive(Clone)]
 pub struct PartitionHandle {
     tx: mpsc::Sender<PartitionCmd>,
+    /// Live high-watermark watch channel for zero-lost-wakeup Fetch long-polling.
+    hwm_rx: watch::Receiver<i64>,
 }
 
 impl PartitionHandle {
@@ -115,6 +191,7 @@ impl PartitionHandle {
         warm_cache_global_bytes: Arc<AtomicUsize>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
+        let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
         tokio::spawn(partition_actor_loop(
             topic,
             partition,
@@ -127,9 +204,22 @@ impl PartitionHandle {
             max_tail_cache_bytes,
             tail_cache_global_bytes,
             warm_cache_global_bytes,
+            hwm_tx,
             rx,
         ));
-        Self { tx }
+        Self { tx, hwm_rx }
+    }
+
+    /// Returns the partition's current high-watermark without touching the actor mailbox.
+    #[inline]
+    pub fn high_watermark(&self) -> i64 {
+        *self.hwm_rx.borrow()
+    }
+
+    /// Subscribes to high-watermark updates for race-free Fetch long-polling.
+    #[inline]
+    pub fn subscribe_hwm(&self) -> watch::Receiver<i64> {
+        self.hwm_rx.clone()
     }
 
     pub async fn produce(&self, raw_records: Bytes) -> Result<ProduceResult> {
@@ -160,6 +250,21 @@ impl PartitionHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(PartitionCmd::ListOffsets { timestamp, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("partition actor closed"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("partition actor dropped reply"))
+    }
+
+    async fn recover_batch(&self, base_offset: i64, end_offset: i64, payload: Bytes) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(PartitionCmd::RecoverBatch {
+                base_offset,
+                end_offset,
+                payload,
+                reply,
+            })
             .await
             .map_err(|_| anyhow::anyhow!("partition actor closed"))?;
         rx.await
@@ -285,6 +390,7 @@ async fn partition_actor_loop(
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
+    hwm_tx: watch::Sender<i64>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
@@ -358,15 +464,15 @@ async fn partition_actor_loop(
                     continue;
                 }
 
-                let wal_payload = if prepared.len() == 1 {
-                    prepared[0].2.clone()
-                } else {
-                    let mut combined = BytesMut::with_capacity(total_bytes);
-                    for (_, _, patched, _) in &prepared {
-                        combined.extend_from_slice(patched);
-                    }
-                    combined.freeze()
-                };
+                let first_base_offset = prepared[0].0;
+                let wal_payload = encode_wal_envelope(
+                    &topic,
+                    partition,
+                    first_base_offset,
+                    cur_offset,
+                    &prepared,
+                    total_bytes,
+                );
 
                 match wal
                     .append_sharded(Some(partition as usize), wal_payload)
@@ -413,6 +519,9 @@ async fn partition_actor_loop(
                                     .await;
                             }
                         }
+                        // Publish new high-watermark after TailCache is updated to wake any
+                        // long-polling Fetch consumers with zero lost wakeups.
+                        let _ = hwm_tx.send(next_offset);
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -421,6 +530,45 @@ async fn partition_actor_loop(
                         }
                     }
                 }
+            }
+            PartitionCmd::RecoverBatch {
+                base_offset,
+                end_offset,
+                payload,
+                reply,
+            } => {
+                // Deduplicate against already-committed offsets (e.g. crash after S3 commit).
+                if end_offset > next_offset {
+                    tail_bytes.add(payload.len());
+                    tail_cache.push_back(StoredBatch {
+                        base_offset,
+                        next_offset: end_offset,
+                        payload: payload.clone(),
+                    });
+                    next_offset = end_offset;
+                    let _ = hwm_tx.send(next_offset);
+                    if let Some(flusher) = &flusher {
+                        let _ = flusher
+                            .enqueue(PendingBatch {
+                                topic: topic.clone(),
+                                partition,
+                                lease_epoch,
+                                base_offset,
+                                next_offset: end_offset,
+                                payload,
+                            })
+                            .await;
+                    }
+                    while (tail_bytes.local > effective_tail_cap
+                        || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
+                        && tail_cache.len() > 1
+                    {
+                        if let Some(evicted) = tail_cache.pop_front() {
+                            tail_bytes.sub(evicted.payload.len());
+                        }
+                    }
+                }
+                let _ = reply.send(());
             }
             PartitionCmd::Fetch {
                 fetch_offset,
@@ -783,5 +931,45 @@ impl StorageManager {
                 .or_insert(parts.len());
         }
         merged.into_iter().collect()
+    }
+
+    /// Replays CRC32C-verified WAL frames recovered on startup into partition actors,
+    /// deduplicating against `MetaStore` committed watermarks and flushing any
+    /// recovered unflushed batches to S3 (when shared storage is enabled) before
+    /// the broker accepts client traffic.
+    pub async fn replay_recovered_frames(&self, raw_frames: Vec<Bytes>) -> Result<usize> {
+        let mut by_partition: BTreeMap<(String, i32), Vec<RecoveredWalBatch>> = BTreeMap::new();
+        for frame in &raw_frames {
+            if let Some(rec) = decode_wal_envelope(frame) {
+                by_partition
+                    .entry((rec.topic.clone(), rec.partition))
+                    .or_default()
+                    .push(rec);
+            }
+        }
+        let mut replayed = 0usize;
+        for ((topic, partition), mut batches) in by_partition {
+            batches.sort_by_key(|b| b.base_offset);
+            let committed_watermark = self
+                .meta_store
+                .as_ref()
+                .and_then(|m| m.get_partition_meta(&topic, partition).ok())
+                .map_or(0, |m| m.next_offset);
+            if let Some(handle) = self.get_or_create_partition(&topic, partition).await {
+                for b in batches {
+                    if b.end_offset <= committed_watermark {
+                        continue;
+                    }
+                    handle
+                        .recover_batch(b.base_offset, b.end_offset, b.payload)
+                        .await?;
+                    replayed += 1;
+                }
+            }
+        }
+        if replayed > 0 && self.flusher.is_some() {
+            let _ = self.flush_streamsets().await?;
+        }
+        Ok(replayed)
     }
 }

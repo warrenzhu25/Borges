@@ -633,6 +633,25 @@ pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
     Ok(frames)
 }
 
+/// Recovers all valid CRC32C-protected WAL frames across the primary WAL file,
+/// all shard files (`.s1`..`.s{N-1}`), and the jumbo lane (`.jumbo`) before
+/// opening a fresh WAL generation on startup. Missing files are skipped cleanly.
+pub fn recover_all_shard_frames(base_path: impl AsRef<Path>, shards: usize) -> Result<Vec<Bytes>> {
+    let base = base_path.as_ref();
+    let mut all = Vec::new();
+    for s in 0..shards.max(1) {
+        let p = WalBackend::shard_path(base, s);
+        if p.exists() {
+            all.extend(recover_wal_frames(&p)?);
+        }
+    }
+    let jumbo = WalBackend::jumbo_path(base);
+    if jumbo.exists() {
+        all.extend(recover_wal_frames(&jumbo)?);
+    }
+    Ok(all)
+}
+
 /// Group-commit worker using a single coalesced `write_all` + optional `sync_data` (`fdatasync`).
 fn pwritev_worker_loop(
     mut file: File,

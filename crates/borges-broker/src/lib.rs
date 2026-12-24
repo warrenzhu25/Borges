@@ -420,6 +420,9 @@ async fn dispatch_request(
             } else {
                 1024 * 1024
             };
+            // Clamp long-poll wait to [0, 30_000] ms; `min_bytes <= 0` returns immediately.
+            let max_wait_ms = req.max_wait_ms.clamp(0, 30_000) as u64;
+            let want_long_poll = max_wait_ms > 0 && req.min_bytes > 0;
             let single_partition = req.topics.len() == 1 && req.topics[0].partitions.len() == 1;
             let mut total_records_bytes = 0usize;
             let topic_resps = if single_partition {
@@ -433,19 +436,42 @@ async fn dispatch_request(
                     max_bytes
                 };
                 let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
-                    Some(handle) => match handle.fetch(part.fetch_offset, p_max).await {
-                        Ok(res) => {
-                            total_records_bytes += res.records.len();
+                    Some(handle) => {
+                        let cur_hwm = handle.high_watermark();
+                        if part.fetch_offset > cur_hwm {
                             FetchPartitionData::default()
                                 .with_partition_index(pid)
-                                .with_error_code(0)
-                                .with_high_watermark(res.high_watermark)
-                                .with_records(Some(res.records))
+                                .with_error_code(1) // OFFSET_OUT_OF_RANGE
+                                .with_high_watermark(cur_hwm)
+                        } else {
+                            // Race-free long-poll via watch::Receiver: only park when caught up.
+                            if want_long_poll && part.fetch_offset == cur_hwm {
+                                let mut hwm_rx = handle.subscribe_hwm();
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(max_wait_ms);
+                                while *hwm_rx.borrow_and_update() <= part.fetch_offset {
+                                    match tokio::time::timeout_at(deadline, hwm_rx.changed()).await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(_)) | Err(_) => break,
+                                    }
+                                }
+                            }
+                            match handle.fetch(part.fetch_offset, p_max).await {
+                                Ok(res) => {
+                                    total_records_bytes += res.records.len();
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(0)
+                                        .with_high_watermark(res.high_watermark)
+                                        .with_records(Some(res.records))
+                                }
+                                Err(_) => FetchPartitionData::default()
+                                    .with_partition_index(pid)
+                                    .with_error_code(-1),
+                            }
                         }
-                        Err(_) => FetchPartitionData::default()
-                            .with_partition_index(pid)
-                            .with_error_code(-1),
-                    },
+                    }
                     None => FetchPartitionData::default()
                         .with_partition_index(pid)
                         .with_error_code(3),
@@ -456,20 +482,70 @@ async fn dispatch_request(
                         .with_partitions(vec![part_resp]),
                 ]
             } else {
-                let topic_futs = req.topics.into_iter().map(|topic| async move {
+                // Resolve handles first so multi-partition Fetch can long-poll across all
+                // requested partitions and wake as soon as ANY partition receives new data.
+                let mut resolved = Vec::with_capacity(req.topics.len());
+                let mut any_ready = false;
+                let mut waiters = Vec::new();
+                for topic in req.topics {
                     let topic_name = topic.topic.to_string();
-                    let part_futs = topic.partitions.into_iter().map(|part| {
-                        let tname = topic_name.as_str();
+                    let mut parts = Vec::with_capacity(topic.partitions.len());
+                    for part in topic.partitions {
+                        let pid = part.partition;
+                        let p_max = if part.partition_max_bytes > 0 {
+                            (part.partition_max_bytes as usize).min(max_bytes)
+                        } else {
+                            max_bytes
+                        };
+                        let handle = storage.get_or_create_partition(&topic_name, pid).await;
+                        if let Some(ref h) = handle {
+                            let hwm = h.high_watermark();
+                            if part.fetch_offset != hwm {
+                                any_ready = true;
+                            } else if want_long_poll {
+                                waiters.push((h.subscribe_hwm(), part.fetch_offset));
+                            }
+                        } else {
+                            any_ready = true;
+                        }
+                        parts.push((pid, part.fetch_offset, p_max, handle));
+                    }
+                    resolved.push((topic_name, parts));
+                }
+
+                if want_long_poll && !any_ready && !waiters.is_empty() {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+                    let wait_futs = waiters.into_iter().map(|(mut rx, target_off)| {
+                        Box::pin(async move {
+                            while *rx.borrow_and_update() <= target_off {
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    });
+                    let _ =
+                        tokio::time::timeout_at(deadline, futures::future::select_all(wait_futs))
+                            .await;
+                }
+
+                let topic_futs = resolved.into_iter().map(|(topic_name, parts)| async move {
+                    let part_futs = parts.into_iter().map(|(pid, fetch_offset, p_max, handle)| {
                         async move {
-                            let pid = part.partition;
-                            let p_max = if part.partition_max_bytes > 0 {
-                                (part.partition_max_bytes as usize).min(max_bytes)
-                            } else {
-                                max_bytes
-                            };
-                            match storage.get_or_create_partition(tname, pid).await {
+                            match handle {
                                 Some(handle) => {
-                                    match handle.fetch(part.fetch_offset, p_max).await {
+                                    let hwm = handle.high_watermark();
+                                    if fetch_offset > hwm {
+                                        return (
+                                            0,
+                                            FetchPartitionData::default()
+                                                .with_partition_index(pid)
+                                                .with_error_code(1) // OFFSET_OUT_OF_RANGE
+                                                .with_high_watermark(hwm),
+                                        );
+                                    }
+                                    match handle.fetch(fetch_offset, p_max).await {
                                         Ok(res) => {
                                             let len = res.records.len();
                                             (
@@ -1289,7 +1365,6 @@ mod tests {
         use std::time::Duration;
 
         use borges_lakehouse::LakehouseCompactor;
-        use borges_proto::decode_record_batches;
         use borges_storage::{FileMetaStore, MetaStore};
         use object_store::ObjectStore;
         use object_store::local::LocalFileSystem;
@@ -1379,12 +1454,274 @@ mod tests {
         let p = &fetch_resp.responses[0].partitions[0];
         assert_eq!(p.error_code, 0);
         assert_eq!(p.high_watermark, 10);
-        let decoded = decode_record_batches(p.records.as_ref().unwrap())?;
+        let decoded = borges_proto::decode_record_batches(p.records.as_ref().unwrap())?;
         assert_eq!(decoded.len(), 10);
         assert_eq!(decoded[0].value.as_deref(), Some(b"cold-00".as_slice()));
         assert_eq!(decoded[9].value.as_deref(), Some(b"cold-09".as_slice()));
 
         task_b.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_long_poll_wakes_immediately_on_produce_and_rejects_out_of_range() -> Result<()> {
+        let wal = WalBackend::open(std::env::temp_dir().join("borges-lp.wal"), WalMode::Null)?;
+        let storage = StorageManager::new(wal);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        );
+        let server = tokio::spawn(async move { broker.serve(listener).await });
+
+        let mut consumer = TcpStream::connect(addr).await?;
+        let mut producer = TcpStream::connect(addr).await?;
+
+        // 1. Out-of-range offset (> HWM=0) must immediately return OFFSET_OUT_OF_RANGE (1).
+        let oor_req = FetchRequest::default()
+            .with_max_wait_ms(500)
+            .with_min_bytes(1)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("lp-topic")))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(42)
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ]);
+        let t_oor = std::time::Instant::now();
+        let oor_resp: FetchResponse =
+            round_trip(&mut consumer, ApiKey::Fetch, 12, 1, &oor_req).await?;
+        assert_eq!(oor_resp.responses[0].partitions[0].error_code, 1);
+        assert!(t_oor.elapsed() < std::time::Duration::from_millis(100));
+
+        // 2. Idle Fetch with max_wait_ms=60 must wait (not busy-spin at 0ms).
+        let idle_req = FetchRequest::default()
+            .with_max_wait_ms(60)
+            .with_min_bytes(1)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("lp-topic")))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(0)
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ]);
+        let t_idle = std::time::Instant::now();
+        let idle_resp: FetchResponse =
+            round_trip(&mut consumer, ApiKey::Fetch, 12, 2, &idle_req).await?;
+        assert_eq!(idle_resp.responses[0].partitions[0].error_code, 0);
+        assert!(t_idle.elapsed() >= std::time::Duration::from_millis(45));
+
+        // 3. Long-poll Fetch (max_wait_ms=2000) must wake immediately when Produce arrives.
+        let lp_req = FetchRequest::default()
+            .with_max_wait_ms(2000)
+            .with_min_bytes(1)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("lp-topic")))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(0)
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ]);
+        let prod_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let batch = build_single_record_batch(0, b"k", b"wake-up!");
+            let prod_req = ProduceRequest::default()
+                .with_acks(1)
+                .with_timeout_ms(1000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("lp-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let _: ProduceResponse =
+                round_trip(&mut producer, ApiKey::Produce, 9, 3, &prod_req).await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let t_wake = std::time::Instant::now();
+        let wake_resp: FetchResponse =
+            round_trip(&mut consumer, ApiKey::Fetch, 12, 4, &lp_req).await?;
+        let wake_elapsed = t_wake.elapsed();
+        prod_task.await??;
+        let p = &wake_resp.responses[0].partitions[0];
+        assert_eq!(p.error_code, 0);
+        assert_eq!(p.high_watermark, 1);
+        let decoded = borges_proto::decode_record_batches(p.records.as_ref().unwrap())?;
+        assert_eq!(decoded[0].value.as_deref(), Some(b"wake-up!".as_slice()));
+        assert!(
+            wake_elapsed < std::time::Duration::from_millis(500),
+            "long-poll took too long to wake: {wake_elapsed:?}"
+        );
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_crash_recovery_replays_unflushed_records_without_duplicates() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("borges-wal-recovery-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wal_path = root.join("broker.wal");
+
+        // 1. Start Broker #1 with durable on-disk WAL, produce 10 batches across 2 partitions,
+        //    then abruptly abort it (simulating SIGKILL crash with zero S3 flush).
+        {
+            let wal = WalBackend::open_with_options(
+                &wal_path,
+                WalMode::Pwritev,
+                borges_wal::SyncPolicy::EveryBatch,
+                2,
+            )?;
+            let storage = StorageManager::new(wal);
+            storage.create_topic("orders".into(), 2).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let broker = BorgesBroker::new(
+                BrokerConfig {
+                    listen_addr: addr,
+                    advertised_host: "127.0.0.1".into(),
+                    advertised_port: addr.port() as i32,
+                },
+                storage,
+            );
+            let task = tokio::spawn(async move { broker.serve(listener).await });
+            let mut client = TcpStream::connect(addr).await?;
+
+            for i in 0..5i64 {
+                for pid in 0..2i32 {
+                    let payload = format!("order-p{pid}-{i:02}");
+                    let batch = build_single_record_batch(0, b"k", payload.as_bytes());
+                    let prod = ProduceRequest::default()
+                        .with_acks(1)
+                        .with_timeout_ms(1000)
+                        .with_topic_data(vec![
+                            TopicProduceData::default()
+                                .with_name(TopicName(StrBytes::from_static_str("orders")))
+                                .with_partition_data(vec![
+                                    PartitionProduceData::default()
+                                        .with_index(pid)
+                                        .with_records(Some(batch)),
+                                ]),
+                        ]);
+                    let resp: ProduceResponse = round_trip(
+                        &mut client,
+                        ApiKey::Produce,
+                        9,
+                        (i * 2 + pid as i64) as i32,
+                        &prod,
+                    )
+                    .await?;
+                    assert_eq!(resp.responses[0].partition_responses[0].error_code, 0);
+                    assert_eq!(resp.responses[0].partition_responses[0].base_offset, i);
+                }
+            }
+            task.abort();
+        }
+
+        // 2. Restart Broker #2 on the same WAL path: recover frames BEFORE opening fresh WAL.
+        let recovered = borges_wal::recover_all_shard_frames(&wal_path, 2)?;
+        assert!(
+            !recovered.is_empty(),
+            "expected persisted WAL frames on disk"
+        );
+        let wal2 = WalBackend::open_with_options(
+            &wal_path,
+            WalMode::Pwritev,
+            borges_wal::SyncPolicy::EveryBatch,
+            2,
+        )?;
+        let storage2 = StorageManager::new(wal2);
+        let replayed = storage2.replay_recovered_frames(recovered).await?;
+        assert!(
+            replayed >= 10,
+            "expected >= 10 recovered batches, got {replayed}"
+        );
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await?;
+        let addr2 = listener2.local_addr()?;
+        let broker2 = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr2,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr2.port() as i32,
+            },
+            storage2,
+        );
+        let task2 = tokio::spawn(async move { broker2.serve(listener2).await });
+        let mut client2 = TcpStream::connect(addr2).await?;
+
+        // Verify all 10 records across both partitions are intact with exact offsets 0..5.
+        for pid in 0..2i32 {
+            let fetch_req = FetchRequest::default()
+                .with_max_wait_ms(100)
+                .with_min_bytes(1)
+                .with_max_bytes(1024 * 1024)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_static_str("orders")))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(pid)
+                                .with_fetch_offset(0)
+                                .with_partition_max_bytes(1024 * 1024),
+                        ]),
+                ]);
+            let resp: FetchResponse =
+                round_trip(&mut client2, ApiKey::Fetch, 12, pid + 1, &fetch_req).await?;
+            let p = &resp.responses[0].partitions[0];
+            assert_eq!(p.error_code, 0);
+            assert_eq!(p.high_watermark, 5);
+            let decoded = borges_proto::decode_record_batches(p.records.as_ref().unwrap())?;
+            assert_eq!(decoded.len(), 5);
+            for (idx, rec) in decoded.iter().enumerate() {
+                assert_eq!(rec.offset, idx as i64);
+                assert_eq!(
+                    rec.value.as_deref(),
+                    Some(format!("order-p{pid}-{idx:02}").as_bytes())
+                );
+            }
+        }
+
+        // Verify new Produces continue cleanly at offset 5 with zero offset collision.
+        let batch = build_single_record_batch(0, b"k", b"post-crash-05");
+        let prod = ProduceRequest::default()
+            .with_acks(1)
+            .with_timeout_ms(1000)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("orders")))
+                    .with_partition_data(vec![
+                        PartitionProduceData::default()
+                            .with_index(0)
+                            .with_records(Some(batch)),
+                    ]),
+            ]);
+        let resp: ProduceResponse = round_trip(&mut client2, ApiKey::Produce, 9, 99, &prod).await?;
+        assert_eq!(resp.responses[0].partition_responses[0].base_offset, 5);
+
+        task2.abort();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
