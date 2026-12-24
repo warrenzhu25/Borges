@@ -116,7 +116,7 @@ taskset -c "$BROKER_CPUS" "$BIN" serve \
   --wal-shards 4 \
   --s3-endpoint http://127.0.0.1:18333 \
   --s3-bucket borges \
-  --meta-path "$WORK_DIR/meta.json" \
+  --meta-path "$WORK_DIR/meta.redb" \
   >"$WORK_DIR/b1.log" 2>&1 &
 BPID=$!
 wait_port_ready 19092 "$BPID" "$WORK_DIR/b1.log"
@@ -155,7 +155,7 @@ taskset -c "$BROKER_CPUS" "$BIN" serve \
   --wal-shards 4 \
   --s3-endpoint http://127.0.0.1:18333 \
   --s3-bucket borges \
-  --meta-path "$WORK_DIR/meta.json" \
+  --meta-path "$WORK_DIR/meta.redb" \
   >"$WORK_DIR/b2.log" 2>&1 &
 BPID=$!
 wait_port_ready 19092 "$BPID" "$WORK_DIR/b2.log"

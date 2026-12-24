@@ -33,7 +33,11 @@ pub fn patch_record_batch_offsets(
     if raw.is_empty() {
         return Ok((raw, 0));
     }
-    let mut buf = BytesMut::from(raw.as_ref());
+    // Zero-copy fast path when the caller holds the sole reference to `raw`.
+    let mut buf = match raw.try_into_mut() {
+        Ok(m) => m,
+        Err(b) => BytesMut::from(b.as_ref()),
+    };
     let mut pos = 0usize;
     let mut next_offset = first_offset;
 
@@ -102,9 +106,20 @@ pub fn encode_response<R: Encodable + HeaderVersion>(
     api_version: i16,
     response: &R,
 ) -> Result<Bytes, ProtoError> {
+    encode_response_with_capacity(correlation_id, api_version, response, 128)
+}
+
+/// Encodes a Kafka response with a caller-supplied initial buffer capacity hint
+/// (eliminating repeated doubling reallocations for large `FetchResponse` payloads).
+pub fn encode_response_with_capacity<R: Encodable + HeaderVersion>(
+    correlation_id: i32,
+    api_version: i16,
+    response: &R,
+    capacity_hint: usize,
+) -> Result<Bytes, ProtoError> {
     let header_version = R::header_version(api_version);
     let header = ResponseHeader::default().with_correlation_id(correlation_id);
-    let mut out = BytesMut::with_capacity(128);
+    let mut out = BytesMut::with_capacity(capacity_hint.max(64));
     // Reserve 4 bytes for the frame length prefix.
     out.put_i32(0);
     header

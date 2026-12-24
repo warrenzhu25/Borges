@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
-use borges_proto::{decode_request_header, encode_response, try_split_frame};
+use borges_proto::{
+    decode_request_header, encode_response, encode_response_with_capacity, try_split_frame,
+};
 use borges_storage::StorageManager;
 use bytes::{Bytes, BytesMut};
 use coordinator::GroupCoordinator;
@@ -341,37 +343,72 @@ async fn dispatch_request(
         }
         ApiKey::Produce => {
             let req = ProduceRequest::decode(body, api_version)?;
+            let single_partition =
+                req.topic_data.len() == 1 && req.topic_data[0].partition_data.len() == 1;
             let mut topic_resps = Vec::with_capacity(req.topic_data.len());
-            for topic in req.topic_data {
+            if single_partition {
+                let topic = req.topic_data.into_iter().next().unwrap();
                 let topic_name = topic.name.to_string();
-                let mut part_resps = Vec::with_capacity(topic.partition_data.len());
-                for part in topic.partition_data {
-                    let pid = part.index;
-                    let raw = part.records.unwrap_or_default();
-                    let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
-                        Some(handle) => match handle.produce(raw).await {
-                            Ok(res) => PartitionProduceResponse::default()
-                                .with_index(pid)
-                                .with_error_code(0)
-                                .with_base_offset(res.base_offset),
-                            Err(e) => {
-                                error!(topic = %topic_name, partition = pid, error = %e, "produce failed");
-                                PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(-1)
-                            }
-                        },
-                        None => PartitionProduceResponse::default()
+                let part = topic.partition_data.into_iter().next().unwrap();
+                let pid = part.index;
+                let raw = part.records.unwrap_or_default();
+                let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
+                    Some(handle) => match handle.produce(raw).await {
+                        Ok(res) => PartitionProduceResponse::default()
                             .with_index(pid)
-                            .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
-                    };
-                    part_resps.push(part_resp);
-                }
+                            .with_error_code(0)
+                            .with_base_offset(res.base_offset),
+                        Err(e) => {
+                            error!(topic = %topic_name, partition = pid, error = %e, "produce failed");
+                            PartitionProduceResponse::default()
+                                .with_index(pid)
+                                .with_error_code(-1)
+                        }
+                    },
+                    None => PartitionProduceResponse::default()
+                        .with_index(pid)
+                        .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
+                };
                 topic_resps.push(
                     TopicProduceResponse::default()
                         .with_name(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partition_responses(part_resps),
+                        .with_partition_responses(vec![part_resp]),
                 );
+            } else {
+                // Multi-partition fan-out: execute all partition produces concurrently
+                // across WAL shards instead of serializing 1 partition at a time.
+                let topic_futs = req.topic_data.into_iter().map(|topic| async move {
+                    let topic_name = topic.name.to_string();
+                    let part_futs = topic.partition_data.into_iter().map(|part| {
+                        let tname = topic_name.as_str();
+                        async move {
+                            let pid = part.index;
+                            let raw = part.records.unwrap_or_default();
+                            match storage.get_or_create_partition(tname, pid).await {
+                                Some(handle) => match handle.produce(raw).await {
+                                    Ok(res) => PartitionProduceResponse::default()
+                                        .with_index(pid)
+                                        .with_error_code(0)
+                                        .with_base_offset(res.base_offset),
+                                    Err(e) => {
+                                        error!(topic = %tname, partition = pid, error = %e, "produce failed");
+                                        PartitionProduceResponse::default()
+                                            .with_index(pid)
+                                            .with_error_code(-1)
+                                    }
+                                },
+                                None => PartitionProduceResponse::default()
+                                    .with_index(pid)
+                                    .with_error_code(3),
+                            }
+                        }
+                    });
+                    let part_resps = futures::future::join_all(part_futs).await;
+                    TopicProduceResponse::default()
+                        .with_name(TopicName(StrBytes::from_string(topic_name)))
+                        .with_partition_responses(part_resps)
+                });
+                topic_resps = futures::future::join_all(topic_futs).await;
             }
             let resp = ProduceResponse::default().with_responses(topic_resps);
             Ok(encode_response(correlation_id, api_version, &resp)?)
@@ -383,42 +420,113 @@ async fn dispatch_request(
             } else {
                 1024 * 1024
             };
-            let mut topic_resps = Vec::with_capacity(req.topics.len());
-            for topic in req.topics {
+            let single_partition = req.topics.len() == 1 && req.topics[0].partitions.len() == 1;
+            let mut total_records_bytes = 0usize;
+            let topic_resps = if single_partition {
+                let topic = req.topics.into_iter().next().unwrap();
                 let topic_name = topic.topic.to_string();
-                let mut part_resps = Vec::with_capacity(topic.partitions.len());
-                for part in topic.partitions {
-                    let pid = part.partition;
-                    let p_max = if part.partition_max_bytes > 0 {
-                        (part.partition_max_bytes as usize).min(max_bytes)
-                    } else {
-                        max_bytes
-                    };
-                    let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
-                        Some(handle) => match handle.fetch(part.fetch_offset, p_max).await {
-                            Ok(res) => FetchPartitionData::default()
+                let part = topic.partitions.into_iter().next().unwrap();
+                let pid = part.partition;
+                let p_max = if part.partition_max_bytes > 0 {
+                    (part.partition_max_bytes as usize).min(max_bytes)
+                } else {
+                    max_bytes
+                };
+                let part_resp = match storage.get_or_create_partition(&topic_name, pid).await {
+                    Some(handle) => match handle.fetch(part.fetch_offset, p_max).await {
+                        Ok(res) => {
+                            total_records_bytes += res.records.len();
+                            FetchPartitionData::default()
                                 .with_partition_index(pid)
                                 .with_error_code(0)
                                 .with_high_watermark(res.high_watermark)
-                                .with_records(Some(res.records)),
-                            Err(_) => FetchPartitionData::default()
-                                .with_partition_index(pid)
-                                .with_error_code(-1),
-                        },
-                        None => FetchPartitionData::default()
+                                .with_records(Some(res.records))
+                        }
+                        Err(_) => FetchPartitionData::default()
                             .with_partition_index(pid)
-                            .with_error_code(3),
-                    };
-                    part_resps.push(part_resp);
-                }
-                topic_resps.push(
+                            .with_error_code(-1),
+                    },
+                    None => FetchPartitionData::default()
+                        .with_partition_index(pid)
+                        .with_error_code(3),
+                };
+                vec![
                     FetchableTopicResponse::default()
                         .with_topic(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partitions(part_resps),
-                );
-            }
+                        .with_partitions(vec![part_resp]),
+                ]
+            } else {
+                let topic_futs = req.topics.into_iter().map(|topic| async move {
+                    let topic_name = topic.topic.to_string();
+                    let part_futs = topic.partitions.into_iter().map(|part| {
+                        let tname = topic_name.as_str();
+                        async move {
+                            let pid = part.partition;
+                            let p_max = if part.partition_max_bytes > 0 {
+                                (part.partition_max_bytes as usize).min(max_bytes)
+                            } else {
+                                max_bytes
+                            };
+                            match storage.get_or_create_partition(tname, pid).await {
+                                Some(handle) => {
+                                    match handle.fetch(part.fetch_offset, p_max).await {
+                                        Ok(res) => {
+                                            let len = res.records.len();
+                                            (
+                                                len,
+                                                FetchPartitionData::default()
+                                                    .with_partition_index(pid)
+                                                    .with_error_code(0)
+                                                    .with_high_watermark(res.high_watermark)
+                                                    .with_records(Some(res.records)),
+                                            )
+                                        }
+                                        Err(_) => (
+                                            0,
+                                            FetchPartitionData::default()
+                                                .with_partition_index(pid)
+                                                .with_error_code(-1),
+                                        ),
+                                    }
+                                }
+                                None => (
+                                    0,
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(3),
+                                ),
+                            }
+                        }
+                    });
+                    let results = futures::future::join_all(part_futs).await;
+                    let mut topic_bytes = 0usize;
+                    let mut part_resps = Vec::with_capacity(results.len());
+                    for (len, p) in results {
+                        topic_bytes += len;
+                        part_resps.push(p);
+                    }
+                    (
+                        topic_bytes,
+                        FetchableTopicResponse::default()
+                            .with_topic(TopicName(StrBytes::from_string(topic_name)))
+                            .with_partitions(part_resps),
+                    )
+                });
+                let results = futures::future::join_all(topic_futs).await;
+                let mut resps = Vec::with_capacity(results.len());
+                for (b, t) in results {
+                    total_records_bytes += b;
+                    resps.push(t);
+                }
+                resps
+            };
             let resp = FetchResponse::default().with_responses(topic_resps);
-            Ok(encode_response(correlation_id, api_version, &resp)?)
+            Ok(encode_response_with_capacity(
+                correlation_id,
+                api_version,
+                &resp,
+                total_records_bytes + 256,
+            )?)
         }
         ApiKey::ListOffsets => {
             let req = ListOffsetsRequest::decode(body, api_version)?;

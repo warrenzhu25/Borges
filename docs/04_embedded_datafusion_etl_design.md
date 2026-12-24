@@ -9,6 +9,10 @@
 ## 目录
 
 1. [产品定位、语义承诺与显式边界](#1-产品定位语义承诺与显式边界)
+   - [1.1 能力边界（做什么 / 不做什么）](#11-能力边界做什么--不做什么)
+   - [1.2 四大核心 Challenge：竞品解法 vs Borges 取舍](#12-四大核心-challenge竞品解法-vs-borges-取舍)
+   - [1.3 为什么不直接照搬 Arroyo 的 Exactly-Once？](#13-为什么不直接照搬-arroyo-的-exactly-once)
+   - [1.4 坦诚回答：单进程内“所有内存都记账”到底可不可行？](#14-坦诚回答单进程内所有内存都记账到底可不可行)
 2. [整体架构与 Crate 划分](#2-整体架构与-crate-划分)
 3. [核心难题一：Tokio 运行时隔离、锁域隔离与内存硬上限](#3-核心难题一tokio-运行时隔离锁域隔离与内存硬上限)
 4. [核心难题二：内部零回环消费者、Kafka 事务隔离与缓存保护](#4-核心难题二内部零回环消费者kafka-事务隔离与缓存保护)
@@ -22,6 +26,8 @@
 
 ## 1. 产品定位、语义承诺与显式边界
 
+### 1.1 能力边界（做什么 / 不做什么）
+
 在流式数据栈中，约 **80% 的生产管道** 本质上是“流式入湖 ETL”：从 Kafka Topic 读 JSON/二进制事件 → 过滤脏数据/脱敏 → 展开嵌套字段 → 按 1–5 分钟做滚动预聚合 → 落盘为分区化 Iceberg 表。
 
 Borges 的 **Option A（嵌入式轻量 DataFusion ETL）** 严格划定能力与语义边界：
@@ -34,6 +40,42 @@ Borges 的 **Option A（嵌入式轻量 DataFusion ETL）** 严格划定能力�
 | **隔离等级承诺** | `--role=all` 单进程模式为 **尽力而为（Best-Effort）隔离**；生产级强隔离（独立地址空间/OOM/CPU 硬隔离）通过 **`--role=pipeline-worker` 独立进程** 保证 | 不宣称单进程内可免疫第三方库 `panic = abort` 或全局分配器 OOM |
 
 > **铁律**：`borges-pipeline` 与 `borges-lakehouse`（原始 Topic 5 列无损归档压缩）**彻底解耦**。任何用户 SQL 异常、Catalog 抖动或管道熔断，绝不得阻塞原始数据的 `Produce`、`Fetch` 或 `StreamsetFlusher`。
+
+### 1.2 四大核心 Challenge：竞品解法 vs Borges 取舍
+
+在流式存储中嵌入计算引擎，本质上要同时面对 **CPU 调度隔离、内存防 OOM、端到端 Exactly-Once 防脑裂、毒丸与 SQL 安全** 四个难题。以下是主流流引擎与 Borges 的架构取舍对比：
+
+| 核心 Challenge | Apache Flink | ksqlDB (Kafka Streams) | Arroyo | RisingWave | **Borges (Option A)** |
+|---|---|---|---|---|---|
+| **1. CPU 调度与隔离** | 独立集群进程 + TaskSlot；同 JVM 受 GC 互相影响 | 独立集群进程；同 JVM 多 Query 共享线程池与堆，易互相拖死 | 独立 Worker 进程，纯 Tokio + Arrow，无 Broker 混布问题 | 独立 Compute Node，自研多线程协作调度 | `--role=all` 三层 Runtime 分离 + Broker 读代理彻底隔离锁域；`--role=pipeline-worker` 一键拆独立进程实现硬隔离 |
+| **2. 内存记账与防 OOM** | 本地 RocksDB 溢写 + Managed Memory（强依赖本地 SSD） | 本地 RocksDB + Kafka Changelog Topic（依赖本地盘） | 热态驻内存 + 异步 Zstd Parquet 写 S3（大窗口吃内存，依赖 TTL） | S3 原生 LSM（Hummock）+ 内存/盘/S3 三级分层缓存 | 两级分层 `MemoryPool` 显式记账五大内存大头 + 增量 `Partial` 聚合 + 非 `tmpfs` 本地盘溢写 + 单管道熔断 |
+| **3. 端到端 Exactly-Once** | Chandy-Lamport 对齐 Barrier + 外部 Checkpoint + 2PC Sink | Kafka 事务（EOS v2，仅限 Kafka→Kafka；入湖需额外 Kafka Connect） | Chandy-Lamport Barrier + 对象存储条件写协议（`EpochRecord`）+ Subtask 0 确定性 `tx_id` 2PC | Barrier Checkpoint + Hummock 全局版本快照 + 幂等/2PC Sink | **零外部状态库**：接管 Fencing Snapshot + Iceberg Table Properties 原子存 Offset/Epoch + 随机 UUID 文件 |
+| **4. 毒丸（DLQ）与 SQL 安全** | 代码级 `try/catch` / SideOutput；SQL 全开放，无界聚合可打爆盘 | `DeserializationExceptionHandler`；无界聚合照跑 | `BadData::Drop/Fail`；支持完整流 SQL（含双流 Join） | 完整流 SQL 与物化视图 | Default-Deny `LogicalPlan` 白名单 + `TRY_CAST`/错行二分进 DLQ（At-Least-Once + 去重键）+ 坏行比例熔断器 |
+
+### 1.3 为什么不直接照搬 Arroyo 的 Exactly-Once？
+
+Borges 的技术栈（Rust + Tokio + DataFusion + Arrow + Parquet + 对象存储）与 **Arroyo** 最接近，我们明确**借鉴了 Arroyo 最精华的一半**（确定性 `tx_id` 幂等提交、租约代际 Fencing、无 RocksDB），但**刻意没有照搬它的另一半**（全图 Chandy-Lamport 对齐 Barrier + 对象存储 `CheckpointManifest`/`EpochRecord`/`CommittedMarker` 状态协议 + 远程 Parquet 状态表）：
+
+- **Arroyo 为什么必须做 Chandy-Lamport + 外部状态表 + 2PC？**
+  Arroyo 要支持任意深度的多算子有状态 DAG 和跨机器网络 Shuffle（如双流 Join、多级窗口、多目标 Sink）。一旦数据经过 Shuffle 并在中间算子攒了状态，就无法只靠“记住源头 Kafka Offset”恢复，必须通过全局 Barrier 把所有算子的状态拍成 S3 Parquet 快照，再用 2PC 协调“状态快照”与“外部 Sink 提交”的原子性。
+- **Borges 为什么可以省掉这套重协议？**
+  Borges 主动收敛为“单阶段无状态 ETL / 单流有界滚动窗口 → 单一 Iceberg 目标表”。Iceberg Catalog 提交本身就是基于 CAS 的原子事务——把**数据文件挂载**与 **Kafka Offset / `safe_replay_offsets` 推进**合并进**同一笔 Iceberg 原子提交**，就从根上消灭了“状态存 A 处、数据写 B 处”的跨系统 2PC 复杂度。
+- **必须坦诚面对的 3 个代价（边界）**：
+  1. **仅保证单一目标表原子性**：一条管道若需同时精准一次写入两张独立的表，单表 Table Properties 无法覆盖，需升级为 Multi-Table Transaction 或 2PC；
+  2. **大窗口崩溃恢复需重放源流**：因不写远程窗口状态表，重启需从 `safe_replay_offsets` 重放源 Topic 重建未关窗口（1–5 分钟窗口秒级恢复；1 小时高吞吐窗口恢复速度不如 Arroyo 直接加载状态 Parquet）；
+  3. **依赖目标表具备原子 CAS 能力**：若下游为无 Catalog 的裸 S3 文件，仍需退回 Borges 原生 `TableSnapshot` 或 Arroyo 式对象存储条件写协议。
+
+### 1.4 坦诚回答：单进程内“所有内存都记账”到底可不可行？
+
+**结论：单进程内做到“100% 绝对精确、零盲区记账”在工程上不可行；但做到“90%+ 大头显式记账 + 预留安全余量 + 独立进程兜底”完全可行，也是 ClickHouse / DataFusion / RisingWave 的标准做法。**
+
+- **为什么 100% 记账不可行？**
+  1. 标准库 `Vec`/`HashMap`、第三方库（`serde_json`、`reqwest`/TLS、`zstd-sys` C 堆、`opendal` 内部缓冲）以及分配器碎片（15–30%）都不会向 DataFusion `MemoryPool` 报备；
+  2. 如果通过拦截全局 `#[global_allocator]` 在超限时返回 null，Rust 标准库绝大多数路径遇到分配失败会直接 **`abort` 杀死整个进程**（而非返回 `Err`），反而把同进程的 Kafka Broker 一起拖死。
+- **工程上真正可行的三道防线**：
+  1. **显式记账五大线性增长大头（覆盖 90%+ 内存）**：DataFusion 算子（原生）、窗口 `Partial` 聚合态、微批解码 `RecordBatch` 缓冲、Parquet `DataFileWriter` 行组缓冲、Fetch 预读缓冲——全部在分配前申请分层 `MemoryReservation`，超额直接返回 `ResourcesExhausted` 优雅熔断单条管道；
+  2. **预留 Headroom**：将嵌入式 ETL 总上限压在 `min(cgroup 内存 20%, 512 MiB)`，给未记账的碎片与 C 库留出充裕安全垫；
+  3. **OS 级硬边界兜底**：对内存敏感或重型生产管道，直接切到 `--role=pipeline-worker` 独立进程 + cgroup `memory.max`，由操作系统提供 100% 物理隔离。
 
 ---
 

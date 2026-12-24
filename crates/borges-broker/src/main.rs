@@ -7,7 +7,7 @@ use anyhow::Result;
 use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_proto::build_single_record_batch;
-use borges_storage::{FileMetaStore, MetaStore, StorageManager};
+use borges_storage::{FileMetaStore, MetaStore, RedbMetaStore, StorageManager};
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -273,7 +273,18 @@ async fn async_main() -> Result<()> {
                 };
             let storage = match shared_store {
                 Some((store, meta_file)) => {
-                    let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(meta_file)?);
+                    let use_redb =
+                        meta_file
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("redb") || ext.eq_ignore_ascii_case("db")
+                            });
+                    let meta: Arc<dyn MetaStore> = if use_redb {
+                        Arc::new(RedbMetaStore::open(meta_file)?)
+                    } else {
+                        Arc::new(FileMetaStore::open(meta_file)?)
+                    };
                     let compactor = Arc::new(LakehouseCompactor::new(
                         Arc::clone(&store),
                         Arc::clone(&meta),
