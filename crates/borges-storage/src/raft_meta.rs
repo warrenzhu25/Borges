@@ -78,25 +78,25 @@ openraft::declare_raft_types!(
 );
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct MetaStateData {
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
-    next_streamset_id: u64,
-    topics: HashMap<String, i32>,
-    partitions: HashMap<String, PartitionMeta>,
-    consumer_offsets: HashMap<String, i64>,
+pub(crate) struct MetaStateData {
+    pub(crate) last_applied: Option<LogId<NodeId>>,
+    pub(crate) last_membership: StoredMembership<NodeId, BasicNode>,
+    pub(crate) next_streamset_id: u64,
+    pub(crate) topics: HashMap<String, i32>,
+    pub(crate) partitions: HashMap<String, PartitionMeta>,
+    pub(crate) consumer_offsets: HashMap<String, i64>,
 }
 
 impl MetaStateData {
-    fn part_key(topic: &str, partition: i32) -> String {
+    pub(crate) fn part_key(topic: &str, partition: i32) -> String {
         format!("{topic}:{partition}")
     }
 
-    fn offset_key(group_id: &str, topic: &str, partition: i32) -> String {
+    pub(crate) fn offset_key(group_id: &str, topic: &str, partition: i32) -> String {
         format!("{group_id}:{topic}:{partition}")
     }
 
-    fn apply(&mut self, cmd: MetaCommand) -> MetaResponse {
+    pub(crate) fn apply(&mut self, cmd: MetaCommand) -> MetaResponse {
         match cmd {
             MetaCommand::CreateTopic {
                 topic,

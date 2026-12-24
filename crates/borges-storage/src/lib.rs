@@ -8,6 +8,7 @@
 pub mod chaos;
 pub mod meta;
 pub mod raft_meta;
+pub mod raft_persistent;
 pub mod streamset;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

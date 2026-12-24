@@ -1,0 +1,1065 @@
+#![allow(clippy::result_large_err)]
+
+//! Persistent `openraft v0.9` storage (`raft-log.redb` + `raft-sm.redb`) and
+//! bounded length-prefixed JSON-over-TCP `RaftNetwork` with shared-secret auth.
+//!
+//! Splitting log storage and state-machine storage into two independent `redb`
+//! files ensures snapshot installation never contends with `vote` /
+//! `append_entries` write locks, and every `redb` write transaction runs on
+//! `tokio::task::spawn_blocking` with `Durability::Immediate`.
+
+use std::fmt::Debug;
+use std::io::{Cursor, Write};
+use std::ops::{Bound, RangeBounds};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use openraft::storage::{
+    LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+};
+use openraft::{
+    BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, Raft, Snapshot,
+    SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
+};
+use redb::{Database, Durability, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::debug;
+
+use crate::meta::PartitionMeta;
+use crate::raft_meta::{MetaResponse, MetaStateData, NodeId, TypeConfig};
+
+/// Hard cap on any single internal Raft RPC frame (16 MiB) to prevent OOM on bogus prefixes.
+pub const MAX_RAFT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const LOG_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_log_meta");
+const LOG_ENTRIES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_entries");
+const SM_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_sm");
+
+const KEY_VOTE: &str = "vote";
+const KEY_LAST_PURGED: &str = "last_purged";
+const KEY_SM_STATE: &str = "sm_state";
+const KEY_SNAP_META: &str = "snap_meta";
+
+fn io_err(
+    subject: ErrorSubject<NodeId>,
+    verb: ErrorVerb,
+    msg: impl ToString,
+) -> StorageError<NodeId> {
+    StorageError::IO {
+        source: StorageIOError::new(subject, verb, openraft::AnyError::error(msg.to_string())),
+    }
+}
+
+/// Persistent `openraft` v0.9 `RaftLogStorage` backed by `raft-log.redb`
+/// with `Durability::Immediate` (fsync before acknowledging votes or log appends).
+#[derive(Clone)]
+pub struct RedbRaftLogStore {
+    db: Arc<Database>,
+}
+
+impl RedbRaftLogStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Database::create(p)
+            .with_context(|| format!("opening raft log redb at {}", p.display()))?;
+        let mut txn = db.begin_write()?;
+        txn.set_durability(Durability::Immediate);
+        {
+            let _ = txn.open_table(LOG_META_TABLE)?;
+            let _ = txn.open_table(LOG_ENTRIES_TABLE)?;
+        }
+        txn.commit()?;
+        Ok(Self { db: Arc::new(db) })
+    }
+
+    /// Returns `true` if neither vote nor log entries exist (fresh uninitialized node).
+    pub fn is_fresh(&self) -> Result<bool> {
+        let rtxn = self.db.begin_read()?;
+        let meta = rtxn.open_table(LOG_META_TABLE)?;
+        if meta.get(KEY_VOTE)?.is_some() || meta.get(KEY_LAST_PURGED)?.is_some() {
+            return Ok(false);
+        }
+        let logs = rtxn.open_table(LOG_ENTRIES_TABLE)?;
+        Ok(logs.iter()?.next().is_none())
+    }
+}
+
+impl RaftLogReader<TypeConfig> for RedbRaftLogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        let start = match range.start_bound() {
+            Bound::Included(&s) => Bound::Included(s),
+            Bound::Excluded(&s) => Bound::Excluded(s),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&e) => Bound::Included(e),
+            Bound::Excluded(&e) => Bound::Excluded(e),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        tokio::task::spawn_blocking(move || {
+            let rtxn = db
+                .begin_read()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            let tbl = rtxn
+                .open_table(LOG_ENTRIES_TABLE)
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            let mut out = Vec::new();
+            let iter = tbl
+                .range((start, end))
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            for item in iter {
+                let (_, v) = item.map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+                let entry: Entry<TypeConfig> = serde_json::from_slice(v.value())
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+                out.push(entry);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+    }
+}
+
+impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
+    type LogReader = Self;
+
+    async fn get_log_state(
+        &mut self,
+    ) -> std::result::Result<LogState<TypeConfig>, StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let rtxn = db
+                .begin_read()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            let meta = rtxn
+                .open_table(LOG_META_TABLE)
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            let last_purged_log_id: Option<LogId<NodeId>> = match meta
+                .get(KEY_LAST_PURGED)
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+            {
+                Some(v) => Some(
+                    serde_json::from_slice(v.value())
+                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?,
+                ),
+                None => None,
+            };
+            let logs = rtxn
+                .open_table(LOG_ENTRIES_TABLE)
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+            let last_entry_id = match logs
+                .last()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+            {
+                Some((_, v)) => {
+                    let entry: Entry<TypeConfig> = serde_json::from_slice(v.value())
+                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+                    Some(entry.log_id)
+                }
+                None => None,
+            };
+            Ok(LogState {
+                last_purged_log_id,
+                last_log_id: last_entry_id.or(last_purged_log_id),
+            })
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(
+        &mut self,
+        vote: &Vote<NodeId>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        let bytes = serde_json::to_vec(vote)
+            .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+        tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn
+                    .open_table(LOG_META_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+                tbl.insert(KEY_VOTE, bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?
+    }
+
+    async fn read_vote(
+        &mut self,
+    ) -> std::result::Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let rtxn = db
+                .begin_read()
+                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
+            let tbl = rtxn
+                .open_table(LOG_META_TABLE)
+                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
+            match tbl
+                .get(KEY_VOTE)
+                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?
+            {
+                Some(v) => {
+                    let vote: Vote<NodeId> = serde_json::from_slice(v.value())
+                        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
+                    Ok(Some(vote))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: LogFlushed<TypeConfig>,
+    ) -> std::result::Result<(), StorageError<NodeId>>
+    where
+        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let encoded: Vec<(u64, Vec<u8>)> = entries
+            .into_iter()
+            .map(|e| {
+                let idx = e.log_id.index;
+                let bytes = serde_json::to_vec(&e)
+                    .map_err(|err| io_err(ErrorSubject::Logs, ErrorVerb::Write, err))?;
+                Ok((idx, bytes))
+            })
+            .collect::<std::result::Result<Vec<_>, StorageError<NodeId>>>()?;
+        let db = Arc::clone(&self.db);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn
+                    .open_table(LOG_ENTRIES_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                for (idx, bytes) in &encoded {
+                    tbl.insert(*idx, bytes.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                }
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            Ok::<(), StorageError<NodeId>>(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        match res {
+            Ok(()) => {
+                // Fire callback strictly AFTER Durable redb fsync commit completes.
+                callback.log_io_completed(Ok(()));
+                Ok(())
+            }
+            Err(e) => {
+                let io_e = std::io::Error::other(e.to_string());
+                callback.log_io_completed(Err(io_e));
+                Err(e)
+            }
+        }
+    }
+
+    async fn truncate(
+        &mut self,
+        log_id: LogId<NodeId>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        let from_idx = log_id.index;
+        tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn
+                    .open_table(LOG_ENTRIES_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let keys: Vec<u64> = tbl
+                    .range(from_idx..)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for k in keys {
+                    tbl.remove(k)
+                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                }
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
+    }
+
+    async fn purge(
+        &mut self,
+        log_id: LogId<NodeId>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        let bytes = serde_json::to_vec(&log_id)
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        let upto = log_id.index;
+        tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                // Persist `last_purged_log_id` and delete purged entries in ONE atomic txn.
+                let mut meta = txn
+                    .open_table(LOG_META_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                meta.insert(KEY_LAST_PURGED, bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+
+                let mut tbl = txn
+                    .open_table(LOG_ENTRIES_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let keys: Vec<u64> = tbl
+                    .range(..=upto)
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for k in keys {
+                    tbl.remove(k)
+                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                }
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
+    }
+}
+
+/// Persistent `openraft` v0.9 `RaftStateMachine` backed by `raft-sm.redb`
+/// + atomic `fsync + rename` snapshot file.
+#[derive(Clone)]
+pub struct RedbRaftStateMachine {
+    db: Arc<Database>,
+    snapshot_path: PathBuf,
+    state: Arc<RwLock<MetaStateData>>,
+    snapshot_idx: Arc<RwLock<u64>>,
+}
+
+impl RedbRaftStateMachine {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let db_path = dir.join("raft-sm.redb");
+        let snapshot_path = dir.join("raft-snapshot.json");
+        let db = Database::create(&db_path)
+            .with_context(|| format!("opening raft state machine redb at {}", db_path.display()))?;
+        let mut txn = db.begin_write()?;
+        txn.set_durability(Durability::Immediate);
+        {
+            let _ = txn.open_table(SM_TABLE)?;
+        }
+        txn.commit()?;
+
+        // Load persisted state on startup (atomic state + last_applied + last_membership).
+        let state = {
+            let rtxn = db.begin_read()?;
+            let tbl = rtxn.open_table(SM_TABLE)?;
+            match tbl.get(KEY_SM_STATE)? {
+                Some(v) => serde_json::from_slice::<MetaStateData>(v.value())?,
+                None => MetaStateData::default(),
+            }
+        };
+
+        Ok(Self {
+            db: Arc::new(db),
+            snapshot_path,
+            state: Arc::new(RwLock::new(state)),
+            snapshot_idx: Arc::new(RwLock::new(0)),
+        })
+    }
+
+    pub fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        let g = self.state.read().unwrap();
+        g.partitions
+            .get(&MetaStateData::part_key(topic, partition))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn list_topics(&self) -> Vec<(String, i32)> {
+        let g = self.state.read().unwrap();
+        g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    pub fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Option<i64> {
+        let g = self.state.read().unwrap();
+        g.consumer_offsets
+            .get(&MetaStateData::offset_key(group_id, topic, partition))
+            .copied()
+    }
+
+    async fn persist_state_and_optional_snapshot(
+        db: Arc<Database>,
+        state_bytes: Vec<u8>,
+        snap_meta_bytes: Option<Vec<u8>>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn
+                    .open_table(SM_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                tbl.insert(KEY_SM_STATE, state_bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                if let Some(ref sm) = snap_meta_bytes {
+                    tbl.insert(KEY_SNAP_META, sm.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                }
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?
+    }
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for RedbRaftStateMachine {
+    async fn build_snapshot(
+        &mut self,
+    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
+        let data = self.state.read().unwrap().clone();
+        let bytes = serde_json::to_vec(&data)
+            .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+        let snap_id = {
+            let mut idx = self.snapshot_idx.write().unwrap();
+            *idx += 1;
+            format!("snap-{}-{}", data.last_applied.map_or(0, |l| l.index), *idx)
+        };
+        let meta = SnapshotMeta {
+            last_log_id: data.last_applied,
+            last_membership: data.last_membership.clone(),
+            snapshot_id: snap_id,
+        };
+
+        // Write snapshot blob atomically via fsync + rename, then persist SnapshotMeta in redb.
+        let snap_path = self.snapshot_path.clone();
+        let blob = bytes.clone();
+        let meta_bytes = serde_json::to_vec(&meta)
+            .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let tmp = snap_path.with_extension("json.tmp");
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            f.write_all(&blob)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            f.sync_all()
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            std::fs::rename(&tmp, &snap_path)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn
+                    .open_table(SM_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                tbl.insert(KEY_SNAP_META, meta_bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            Ok::<(), StorageError<NodeId>>(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))??;
+
+        Ok(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(bytes)),
+        })
+    }
+}
+
+impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(
+        &mut self,
+    ) -> std::result::Result<
+        (Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>),
+        StorageError<NodeId>,
+    > {
+        let g = self.state.read().unwrap();
+        Ok((g.last_applied, g.last_membership.clone()))
+    }
+
+    async fn apply<I>(
+        &mut self,
+        entries: I,
+    ) -> std::result::Result<Vec<MetaResponse>, StorageError<NodeId>>
+    where
+        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let (resps, state_bytes) = {
+            let mut g = self.state.write().unwrap();
+            let mut resps = Vec::new();
+            for entry in entries {
+                g.last_applied = Some(entry.log_id);
+                match entry.payload {
+                    EntryPayload::Blank => resps.push(MetaResponse::Unit),
+                    EntryPayload::Normal(cmd) => resps.push(g.apply(cmd)),
+                    EntryPayload::Membership(mem) => {
+                        g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                        resps.push(MetaResponse::Unit);
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec(&*g)
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            (resps, bytes)
+        };
+        Self::persist_state_and_optional_snapshot(Arc::clone(&self.db), state_bytes, None).await?;
+        Ok(resps)
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
+        Ok(Box::new(Cursor::new(Vec::new())))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<NodeId, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        let raw_blob = snapshot.into_inner();
+        let mut data: MetaStateData = serde_json::from_slice(&raw_blob)
+            .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+        data.last_applied = meta.last_log_id;
+        data.last_membership = meta.last_membership.clone();
+        let state_bytes = serde_json::to_vec(&data)
+            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+        let snap_meta_bytes = serde_json::to_vec(meta)
+            .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+
+        let snap_path = self.snapshot_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let tmp = snap_path.with_extension("json.tmp");
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            f.write_all(&raw_blob)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            f.sync_all()
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            std::fs::rename(&tmp, &snap_path)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+            Ok::<(), StorageError<NodeId>>(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))??;
+
+        Self::persist_state_and_optional_snapshot(
+            Arc::clone(&self.db),
+            state_bytes,
+            Some(snap_meta_bytes),
+        )
+        .await?;
+        *self.state.write().unwrap() = data;
+        Ok(())
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+        let db = Arc::clone(&self.db);
+        let snap_path = self.snapshot_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let rtxn = db
+                .begin_read()
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+            let tbl = rtxn
+                .open_table(SM_TABLE)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+            let Some(meta_val) = tbl
+                .get(KEY_SNAP_META)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+            else {
+                return Ok(None);
+            };
+            let meta: SnapshotMeta<NodeId, BasicNode> = serde_json::from_slice(meta_val.value())
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+            if !snap_path.exists() {
+                return Ok(None);
+            }
+            let blob = std::fs::read(&snap_path)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+            Ok(Some(Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(blob)),
+            }))
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+    }
+}
+
+/// Authenticated JSON-over-TCP wire envelope for internal Raft RPCs.
+#[derive(Debug, Serialize, Deserialize)]
+enum RaftRpcReq {
+    AppendEntries {
+        token: String,
+        req: AppendEntriesRequest<TypeConfig>,
+    },
+    Vote {
+        token: String,
+        req: VoteRequest<NodeId>,
+    },
+    InstallSnapshot {
+        token: String,
+        req: InstallSnapshotRequest<TypeConfig>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum RaftRpcResp {
+    AppendEntries(std::result::Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
+    Vote(std::result::Result<VoteResponse<NodeId>, RaftError<NodeId>>),
+    InstallSnapshot(
+        std::result::Result<
+            InstallSnapshotResponse<NodeId>,
+            RaftError<NodeId, InstallSnapshotError>,
+        >,
+    ),
+    Unauthorized,
+}
+
+async fn write_framed_json<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<()> {
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_RAFT_FRAME_BYTES {
+        anyhow::bail!("raft RPC frame {} exceeds 16 MiB cap", payload.len());
+    }
+    let len = payload.len() as u32;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    Ok(())
+}
+
+async fn read_framed_json<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_RAFT_FRAME_BYTES {
+        anyhow::bail!("invalid raft RPC frame length {len}");
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Serves incoming `openraft` TCP RPCs for a local `Raft<TypeConfig>` instance.
+pub async fn serve_raft_rpc(
+    listener: TcpListener,
+    raft: Raft<TypeConfig>,
+    auth_token: String,
+) -> Result<()> {
+    loop {
+        let (mut stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let raft = raft.clone();
+        let expected_token = auth_token.clone();
+        tokio::spawn(async move {
+            let res: Result<()> = async {
+                let req: RaftRpcReq =
+                    tokio::time::timeout(Duration::from_secs(15), read_framed_json(&mut stream))
+                        .await??;
+                let resp = match req {
+                    RaftRpcReq::AppendEntries { token, req } => {
+                        if token != expected_token {
+                            RaftRpcResp::Unauthorized
+                        } else {
+                            RaftRpcResp::AppendEntries(raft.append_entries(req).await)
+                        }
+                    }
+                    RaftRpcReq::Vote { token, req } => {
+                        if token != expected_token {
+                            RaftRpcResp::Unauthorized
+                        } else {
+                            RaftRpcResp::Vote(raft.vote(req).await)
+                        }
+                    }
+                    RaftRpcReq::InstallSnapshot { token, req } => {
+                        if token != expected_token {
+                            RaftRpcResp::Unauthorized
+                        } else {
+                            RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
+                        }
+                    }
+                };
+                write_framed_json(&mut stream, &resp).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = res {
+                debug!(%peer, error = %e, "raft RPC connection error");
+            }
+        });
+    }
+}
+
+/// `openraft` TCP network factory using bounded JSON frames + shared-secret auth.
+#[derive(Clone)]
+pub struct TcpRaftNetworkFactory {
+    auth_token: String,
+}
+
+impl TcpRaftNetworkFactory {
+    pub fn new(auth_token: impl Into<String>) -> Self {
+        Self {
+            auth_token: auth_token.into(),
+        }
+    }
+}
+
+pub struct TcpRaftNetwork {
+    addr: String,
+    auth_token: String,
+}
+
+impl TcpRaftNetwork {
+    async fn call(&self, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
+        tokio::time::timeout(timeout, async {
+            let mut stream = TcpStream::connect(&self.addr).await?;
+            let _ = stream.set_nodelay(true);
+            write_framed_json(&mut stream, req).await?;
+            read_framed_json(&mut stream).await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("raft RPC timeout to {}", self.addr))?
+    }
+}
+
+impl RaftNetworkFactory<TypeConfig> for TcpRaftNetworkFactory {
+    type Network = TcpRaftNetwork;
+
+    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
+        TcpRaftNetwork {
+            addr: node.addr.clone(),
+            auth_token: self.auth_token.clone(),
+        }
+    }
+}
+
+impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        AppendEntriesResponse<NodeId>,
+        RPCError<NodeId, BasicNode, RaftError<NodeId>>,
+    > {
+        let req = RaftRpcReq::AppendEntries {
+            token: self.auth_token.clone(),
+            req: rpc,
+        };
+        match self.call(&req, Duration::from_secs(2)).await {
+            Ok(RaftRpcResp::AppendEntries(Ok(r))) => Ok(r),
+            Ok(RaftRpcResp::AppendEntries(Err(e))) => Err(RPCError::RemoteError(
+                openraft::error::RemoteError::new(0, e),
+            )),
+            Ok(_) => Err(RPCError::Network(NetworkError::new(
+                &std::io::Error::other("unauthorized or unexpected raft response"),
+            ))),
+            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(e.to_string()),
+            ))),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<
+        InstallSnapshotResponse<NodeId>,
+        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
+    > {
+        let req = RaftRpcReq::InstallSnapshot {
+            token: self.auth_token.clone(),
+            req: rpc,
+        };
+        match self.call(&req, Duration::from_secs(15)).await {
+            Ok(RaftRpcResp::InstallSnapshot(Ok(r))) => Ok(r),
+            Ok(RaftRpcResp::InstallSnapshot(Err(e))) => Err(RPCError::RemoteError(
+                openraft::error::RemoteError::new(0, e),
+            )),
+            Ok(_) => Err(RPCError::Network(NetworkError::new(
+                &std::io::Error::other("unauthorized or unexpected snapshot response"),
+            ))),
+            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(e.to_string()),
+            ))),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<NodeId>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>>
+    {
+        let req = RaftRpcReq::Vote {
+            token: self.auth_token.clone(),
+            req: rpc,
+        };
+        match self.call(&req, Duration::from_secs(2)).await {
+            Ok(RaftRpcResp::Vote(Ok(r))) => Ok(r),
+            Ok(RaftRpcResp::Vote(Err(e))) => Err(RPCError::RemoteError(
+                openraft::error::RemoteError::new(0, e),
+            )),
+            Ok(_) => Err(RPCError::Network(NetworkError::new(
+                &std::io::Error::other("unauthorized or unexpected vote response"),
+            ))),
+            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(e.to_string()),
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::SegmentEntry;
+    use crate::raft_meta::{MetaCommand, RaftSegmentCommit};
+    use openraft::Config;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn three_node_tcp_persistent_raft_survives_node_restart_from_redb() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("borges-tcp-raft-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let token = "test-cluster-secret";
+
+        // Bind 3 real TCP listeners on localhost.
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..3 {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            addrs.push(l.local_addr()?.to_string());
+            listeners.push(l);
+        }
+
+        let mut nodes_map = BTreeMap::new();
+        for (i, addr) in addrs.iter().enumerate() {
+            nodes_map.insert((i + 1) as NodeId, BasicNode { addr: addr.clone() });
+        }
+
+        let cfg = Arc::new(
+            Config {
+                heartbeat_interval: 80,
+                election_timeout_min: 250,
+                election_timeout_max: 500,
+                ..Default::default()
+            }
+            .validate()?,
+        );
+
+        let mut rafts = Vec::new();
+        let mut sms = Vec::new();
+        let mut rpc_tasks = Vec::new();
+
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let id = (i + 1) as NodeId;
+            let dir = root.join(format!("node-{id}"));
+            let log_store = RedbRaftLogStore::open(dir.join("raft-log.redb"))?;
+            assert!(log_store.is_fresh()?);
+            let sm = RedbRaftStateMachine::open(&dir)?;
+            let net = TcpRaftNetworkFactory::new(token);
+            let raft = Raft::new(id, Arc::clone(&cfg), net, log_store, sm.clone()).await?;
+            let rpc = tokio::spawn(serve_raft_rpc(listener, raft.clone(), token.to_string()));
+            rafts.push(raft);
+            sms.push(sm);
+            rpc_tasks.push(rpc);
+        }
+
+        // One-time bootstrap on Node 1 with full 3-node membership.
+        rafts[0].initialize(nodes_map.clone()).await?;
+
+        // Wait for a Raft leader to be elected over real TCP.
+        let mut leader_idx = None;
+        for _ in 0..50 {
+            for (idx, r) in rafts.iter().enumerate() {
+                if r.metrics().borrow().current_leader == Some((idx + 1) as NodeId) {
+                    leader_idx = Some(idx);
+                    break;
+                }
+            }
+            if leader_idx.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lidx = leader_idx.expect("3-node TCP Raft failed to elect a leader");
+
+        // Commit topic + lease + streamset + consumer offset through real TCP Raft.
+        rafts[lidx]
+            .client_write(MetaCommand::CreateTopic {
+                topic: "events".into(),
+                num_partitions: 4,
+            })
+            .await?;
+        let lease_resp = rafts[lidx]
+            .client_write(MetaCommand::AcquirePartitionLease {
+                topic: "events".into(),
+                partition: 0,
+            })
+            .await?;
+        let epoch = match lease_resp.data {
+            MetaResponse::PartitionMeta(m) => m.lease_epoch,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        rafts[lidx]
+            .client_write(MetaCommand::CommitStreamset {
+                commits: vec![RaftSegmentCommit {
+                    topic: "events".into(),
+                    partition: 0,
+                    expected_epoch: epoch,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 100,
+                        object_key: "streamsets/b1/uuid-1.bst".into(),
+                        byte_offset: 0,
+                        byte_len: 4096,
+                    },
+                }],
+            })
+            .await?;
+
+        // Pick a follower to kill & restart from persistent redb on disk.
+        let victim_idx = (lidx + 1) % 3;
+        let victim_id = (victim_idx + 1) as NodeId;
+        let victim_addr = addrs[victim_idx].clone();
+        rpc_tasks[victim_idx].abort();
+        let _ = rafts[victim_idx].shutdown().await;
+        drop(rafts.remove(victim_idx));
+        drop(sms.remove(victim_idx));
+
+        // Commit another entry while victim is down (2/3 quorum still works!).
+        let live_leader = if lidx < victim_idx { lidx } else { lidx - 1 };
+        rafts[live_leader]
+            .client_write(MetaCommand::CommitConsumerOffset {
+                group_id: "analytics".into(),
+                topic: "events".into(),
+                partition: 0,
+                offset: 100,
+            })
+            .await?;
+
+        // Restart victim from the EXACT same redb directory (NO initialize()!).
+        let victim_dir = root.join(format!("node-{victim_id}"));
+        let log_store = RedbRaftLogStore::open(victim_dir.join("raft-log.redb"))?;
+        assert!(
+            !log_store.is_fresh()?,
+            "persisted redb vote/log must survive restart"
+        );
+        let sm_restarted = RedbRaftStateMachine::open(&victim_dir)?;
+        let listener_restarted = TcpListener::bind(&victim_addr).await?;
+        let raft_restarted = Raft::new(
+            victim_id,
+            Arc::clone(&cfg),
+            TcpRaftNetworkFactory::new(token),
+            log_store,
+            sm_restarted.clone(),
+        )
+        .await?;
+        let rpc_restarted = tokio::spawn(serve_raft_rpc(
+            listener_restarted,
+            raft_restarted.clone(),
+            token.to_string(),
+        ));
+
+        // Wait for restarted node to catch up the missed consumer offset over TCP.
+        let mut caught_up = false;
+        for _ in 0..50 {
+            if sm_restarted.fetch_consumer_offset("analytics", "events", 0) == Some(100)
+                && sm_restarted.get_partition_meta("events", 0).next_offset == 100
+            {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            caught_up,
+            "restarted persistent Raft node failed to catch up"
+        );
+
+        rpc_restarted.abort();
+        for t in rpc_tasks {
+            t.abort();
+        }
+        for r in rafts {
+            let _ = r.shutdown().await;
+        }
+        let _ = raft_restarted.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+}
