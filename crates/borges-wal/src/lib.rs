@@ -743,7 +743,9 @@ fn io_uring_worker_loop(
         reqs: Vec<(WriteReq, u64)>,
         received_at: Instant,
         io_start: Instant,
+        seq: u64,
         in_flight: bool,
+        completed: bool,
         pending_cqes: usize,
         err: Option<String>,
     }
@@ -752,6 +754,7 @@ fn io_uring_worker_loop(
         ring: &mut io_uring::IoUring,
         slots: &mut [IoSlot],
         in_flight_count: &mut usize,
+        next_ack_seq: &mut u64,
     ) {
         for cqe in ring.completion() {
             let slot_idx = cqe.user_data() as usize;
@@ -767,27 +770,38 @@ fn io_uring_worker_loop(
             }
             slot.pending_cqes = slot.pending_cqes.saturating_sub(1);
             if slot.pending_cqes == 0 && slot.in_flight {
-                slot.in_flight = false;
-                *in_flight_count -= 1;
-                let io_ns = slot.io_start.elapsed().as_nanos() as u64;
-                let batch_size = slot.reqs.len();
-                let received_at = slot.received_at;
-                let err = slot.err.take();
-                for (req, entry_offset) in slot.reqs.drain(..) {
-                    let handoff_ns = received_at
-                        .saturating_duration_since(req.submitted_at)
-                        .as_nanos() as u64;
-                    let res = match &err {
-                        None => Ok(WalAppendResult {
-                            wal_offset: entry_offset,
-                            handoff_ns,
-                            io_ns,
-                            group_batch_size: batch_size,
-                        }),
-                        Some(msg) => Err(anyhow::anyhow!("{msg}")),
-                    };
-                    let _ = req.ack.send(res);
-                }
+                slot.completed = true;
+            }
+        }
+        // Strictly acknowledge completed slots in submission order (`next_ack_seq`)
+        // so a later write is NEVER acknowledged before an earlier write is durable.
+        while let Some(idx) = slots
+            .iter()
+            .position(|s| s.in_flight && s.completed && s.seq == *next_ack_seq)
+        {
+            let slot = &mut slots[idx];
+            slot.in_flight = false;
+            slot.completed = false;
+            *in_flight_count -= 1;
+            *next_ack_seq += 1;
+            let io_ns = slot.io_start.elapsed().as_nanos() as u64;
+            let batch_size = slot.reqs.len();
+            let received_at = slot.received_at;
+            let err = slot.err.take();
+            for (req, entry_offset) in slot.reqs.drain(..) {
+                let handoff_ns = received_at
+                    .saturating_duration_since(req.submitted_at)
+                    .as_nanos() as u64;
+                let res = match &err {
+                    None => Ok(WalAppendResult {
+                        wal_offset: entry_offset,
+                        handoff_ns,
+                        io_ns,
+                        group_batch_size: batch_size,
+                    }),
+                    Some(msg) => Err(anyhow::anyhow!("{msg}")),
+                };
+                let _ = req.ack.send(res);
             }
         }
     }
@@ -796,6 +810,8 @@ fn io_uring_worker_loop(
     let mut fd = types::Fd(file.as_raw_fd());
     let mut segment_base_offset: u64 = 0;
     let mut generation: u32 = 1;
+    let mut next_submit_seq: u64 = 0;
+    let mut next_ack_seq: u64 = 0;
     let want_sync =
         sync_policy == SyncPolicy::EveryBatch || (sync_policy == SyncPolicy::DirectSync && !direct);
     // For linked Write+Fsync (`EveryBatch`), keep QD=1 so fsync ordering is trivial;
@@ -808,7 +824,9 @@ fn io_uring_worker_loop(
             reqs: Vec::with_capacity(MAX_GROUP_COMMIT_REQS),
             received_at: Instant::now(),
             io_start: Instant::now(),
+            seq: 0,
             in_flight: false,
+            completed: false,
             pending_cqes: 0,
             err: None,
         })
@@ -869,7 +887,12 @@ fn io_uring_worker_loop(
                     if ring.submit_and_wait(1).is_err() {
                         break;
                     }
-                    reap_ready_cqes(&mut ring, &mut slots, &mut in_flight_count);
+                    reap_ready_cqes(
+                        &mut ring,
+                        &mut slots,
+                        &mut in_flight_count,
+                        &mut next_ack_seq,
+                    );
                 }
                 if let Ok(next_file) = pool.next_segment() {
                     let old_file = std::mem::replace(&mut file, next_file);
@@ -938,7 +961,10 @@ fn io_uring_worker_loop(
                     let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
                 }
             } else {
+                slot.seq = next_submit_seq;
+                next_submit_seq += 1;
                 slot.in_flight = true;
+                slot.completed = false;
                 slot.pending_cqes = expected_cqes;
                 in_flight_count += 1;
                 if let Err(e) = ring.submit() {
@@ -954,12 +980,13 @@ fn io_uring_worker_loop(
             continue;
         }
 
-        // 2. Wait for at least 1 CQE completion and reap all ready completions.
+        // 2. Wait for at least 1 CQE completion and reap all ready completions in strict FIFO order.
         if let Err(e) = ring.submit_and_wait(1) {
             let msg = format!("io_uring submit_and_wait failed: {e}");
             for slot in &mut slots {
                 if slot.in_flight {
                     slot.in_flight = false;
+                    slot.completed = false;
                     slot.pending_cqes = 0;
                     for (req, _) in slot.reqs.drain(..) {
                         let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
@@ -967,10 +994,16 @@ fn io_uring_worker_loop(
                 }
             }
             in_flight_count = 0;
+            next_ack_seq = next_submit_seq;
             continue;
         }
 
-        reap_ready_cqes(&mut ring, &mut slots, &mut in_flight_count);
+        reap_ready_cqes(
+            &mut ring,
+            &mut slots,
+            &mut in_flight_count,
+            &mut next_ack_seq,
+        );
     }
 }
 

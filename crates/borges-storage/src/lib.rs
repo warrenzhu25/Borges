@@ -14,6 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -102,6 +103,7 @@ impl PartitionHandle {
         flusher: Option<StreamsetFlusher>,
         cold_reader: Option<Arc<dyn ColdReader>>,
         max_tail_cache_bytes: usize,
+        warm_cache_global_bytes: Arc<AtomicUsize>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(partition_actor_loop(
@@ -114,6 +116,7 @@ impl PartitionHandle {
             flusher,
             cold_reader,
             max_tail_cache_bytes,
+            warm_cache_global_bytes,
             rx,
         ));
         Self { tx }
@@ -154,21 +157,29 @@ impl PartitionHandle {
     }
 }
 
+/// Process-wide cap on warm-segment read-through cache across all partitions (256 MiB)
+/// so 10,000+ partitions cold-reading concurrently never OOM the broker.
+const MAX_GLOBAL_WARM_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Bounded per-partition warm-segment read-through cache, physically isolated from
-/// hot `TailCache` so historical cold reads never evict tailing consumers and repeated
-/// cold fetches after stateless failover coalesce into a single S3 `GET Range`.
+/// hot `TailCache` and bounded by both a per-partition limit and a process-wide
+/// `global_bytes` budget so historical cold reads never OOM the broker.
 struct WarmSegmentCache {
     entries: VecDeque<((String, u64, u64), Bytes)>,
     total_bytes: usize,
     max_bytes: usize,
+    global_bytes: Arc<AtomicUsize>,
+    global_max_bytes: usize,
 }
 
 impl WarmSegmentCache {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize, global_bytes: Arc<AtomicUsize>, global_max_bytes: usize) -> Self {
         Self {
             entries: VecDeque::new(),
             total_bytes: 0,
             max_bytes,
+            global_bytes,
+            global_max_bytes,
         }
     }
 
@@ -180,18 +191,35 @@ impl WarmSegmentCache {
     }
 
     fn insert(&mut self, key: (String, u64, u64), value: Bytes) {
-        if value.len() > self.max_bytes {
+        let len = value.len();
+        if len > self.max_bytes {
             return;
         }
-        while self.total_bytes + value.len() > self.max_bytes {
+        while self.total_bytes + len > self.max_bytes {
             if let Some((_, evicted)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                self.global_bytes
+                    .fetch_sub(evicted.len(), Ordering::Relaxed);
             } else {
                 break;
             }
         }
-        self.total_bytes += value.len();
+        let prev_global = self.global_bytes.fetch_add(len, Ordering::Relaxed);
+        if prev_global + len > self.global_max_bytes {
+            self.global_bytes.fetch_sub(len, Ordering::Relaxed);
+            return;
+        }
+        self.total_bytes += len;
         self.entries.push_back((key, value));
+    }
+}
+
+impl Drop for WarmSegmentCache {
+    fn drop(&mut self) {
+        if self.total_bytes > 0 {
+            self.global_bytes
+                .fetch_sub(self.total_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -206,6 +234,7 @@ async fn partition_actor_loop(
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
+    warm_cache_global_bytes: Arc<AtomicUsize>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
@@ -213,7 +242,11 @@ async fn partition_actor_loop(
     let mut next_offset: i64 = initial_meta.next_offset;
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_cache_bytes: usize = 0;
-    let mut warm_cache = WarmSegmentCache::new(8 * 1024 * 1024);
+    let mut warm_cache = WarmSegmentCache::new(
+        8 * 1024 * 1024,
+        warm_cache_global_bytes,
+        MAX_GLOBAL_WARM_CACHE_BYTES,
+    );
     let mut deferred_cmds: VecDeque<PartitionCmd> = VecDeque::new();
 
     loop {
@@ -467,6 +500,7 @@ pub struct StorageManager {
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
+    warm_cache_global_bytes: Arc<AtomicUsize>,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
@@ -482,6 +516,7 @@ impl StorageManager {
             flusher: None,
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
+            warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -509,6 +544,7 @@ impl StorageManager {
             flusher: Some(flusher),
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
+            warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -639,6 +675,7 @@ impl StorageManager {
             self.flusher.clone(),
             self.cold_reader.clone(),
             self.max_tail_cache_bytes,
+            Arc::clone(&self.warm_cache_global_bytes),
         );
         parts[pid] = Some(handle.clone());
         Some(handle)

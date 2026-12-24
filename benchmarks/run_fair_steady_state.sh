@@ -37,6 +37,7 @@ REDPANDA_DIR="${REDPANDA_DIR:-/tmp/bench-native/redpanda}"
 WARMUP_SECS="${WARMUP_SECS:-15}"
 DURATION_SECS="${DURATION_SECS:-60}"
 OPEN_LOOP_RATE="${OPEN_LOOP_RATE:-5000}"
+WAL_SHARDS="${WAL_SHARDS:-4}"
 BIN="./target/release/borges-broker"
 
 BROKER_CORES="$(taskset -c "$BROKER_CPUS" nproc)"
@@ -134,9 +135,9 @@ run_borges_case() {
   assert_port_free 19092
 
   echo ""
-  echo "=== BORGES [$case_name] (WAL-only RF=1, taskset $BROKER_CPUS, DirectSync + Rolling Pool + CRC32C) ==="
+  echo "=== BORGES [$case_name] (WAL-only RF=1, taskset $BROKER_CPUS, shards=$WAL_SHARDS, DirectSync + Ring Pool + CRC32C) ==="
   RUST_LOG=warn TOKIO_WORKER_THREADS="$BROKER_CORES" taskset -c "$BROKER_CPUS" "$BIN" serve \
-    --listen 127.0.0.1:19092 --wal-path "$dir/broker.wal" --wal-shards 1 --sync-policy direct-sync \
+    --listen 127.0.0.1:19092 --wal-path "$dir/broker.wal" --wal-shards "$WAL_SHARDS" --sync-policy direct-sync \
     > "$log" 2>&1 &
   BPID=$!
   wait_port_ready 19092 "$BPID" "$log"
@@ -156,6 +157,9 @@ run_borges_case() {
       --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
       --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
   fi
+  echo "--- Fetch All Written Data ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode fetch \
+    --topic "$topic" --partitions "$parts" --clients 16
   print_proc_metrics "Borges[$case_name] end" "$BPID" "$dir"
   stop_proc "$BPID"; BPID=""
   rm -rf "$dir"
@@ -210,6 +214,9 @@ EOF
       --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
       --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
   fi
+  echo "--- Fetch All Written Data ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode fetch \
+    --topic "$topic" --partitions "$parts" --clients 16
   print_proc_metrics "Redpanda[$case_name] end" "$RPID" "$dir"
   stop_proc "$RPID"; RPID=""
   rm -rf "$dir"

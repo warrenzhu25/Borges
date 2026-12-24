@@ -15,16 +15,19 @@ Cloud-native, Kafka-compatible streaming storage & Lakehouse engine in Rust (Apa
 - [03 — 一条消息从网络到磁盘：Borges 如何一步步压低尾延迟](docs/03_performance_optimizations.md)
 - [Architecture & Threading Model Design Notes](docs/architecture_design.md)
 
-## Bare-Metal Pinned-4-Core Comparison (Borges vs Redpanda v26.3.2)
+## Bare-Metal Pinned-4-Core Multi-Scenario Scorecard (Borges vs Redpanda v26.3.2)
 
-Both engines pinned to identical 4 logical CPUs (`taskset -c 0-3`), client isolated on `8-23`, single-node `RF=1`, `ext4` local disk, Borges `WAL-only` (`DirectSync` `O_DIRECT|O_DSYNC` + Rolling 64 MiB Pool + hardware CRC32C) vs Redpanda v26.3.2 (`--smp 4 --memory 4G --overprovisioned` default durable). See [docs/02_benchmark_story_and_redteam.md](docs/02_benchmark_story_and_redteam.md) for full methodology, caveats, and upcoming OpenMessaging Benchmark (OMB) migration.
+Isolated per-scenario cold restarts, identical 4 logical CPUs (`taskset -c 0-3`), client isolated on `8-23`, single-node `RF=1`, `ext4` local disk, 5s warmup + 15s closed-loop steady-state + 15s open-loop (`5,000 batches/s`) + full Fetch ([benchmarks/run_fair_steady_state.sh](benchmarks/run_fair_steady_state.sh)):
 
-| Metric | **Borges** (`DirectSync` + Rolling 64 MiB Pool + CRC32C) | **Redpanda v26.3.2** (`--smp 4` default durable) |
+| Scenario / Metric | **Borges** (`DirectSync` 4 shards + Ring Reuse + Coalesce + CRC32C) | **Redpanda v26.3.2** (`--smp 4` default durable) |
 | :--- | :--- | :--- |
-| Idle RSS | **9.9 MiB** | 370.8 MiB |
-| **16p → 1,000p RSS Delta (ΔRSS, +984 partitions)** | **+14.0 MiB** (~14.6 KiB/part) | +847.8 MiB (~882 KiB/part) |
-| **1,000p Fan-Out Durable** (64k × 512 B, 1.4–3.2s) | **45,179 batches/s (25.1 MiB/s)** · P50 **1.73 ms** · P99 **21.2 ms** | 20,334 batches/s (11.3 MiB/s) · P50 3.78 ms · P99 44.5 ms |
-| **16p Durable** (80k × 4 KiB = 312.5 MiB, 5.7–11.4s) | 7,044 batches/s (28.0 MiB/s) · P50 11.8 ms *(ring reuse next)* | **14,042 batches/s (55.8 MiB/s)** · P50 **6.0 ms** |
+| **`16p-4k` Closed-Loop 15s Produce** | **25,725 batches/s (102.2 MiB/s)** · P50 **3.10 ms** · P99 **44.6 ms** | 14,833 batches/s (58.9 MiB/s) · P50 5.37 ms · P99 65.4 ms |
+| **`16p-4k` Open-Loop `5,000/s` Produce** | **P50 2.95 ms** · P99 430 ms *(rotation tail — next target)* | P50 6.58 ms · **P99 118 ms** · **P99.9 163 ms** |
+| **`16p-4k` Full Fetch** | **3,940.8 MiB/s** · P99 **7.19 ms** | 2,638.0 MiB/s · P99 19.4 ms |
+| **`1,000p-512b` Closed-Loop 15s Produce** | **45,779 batches/s (25.5 MiB/s)** · P50 **1.66 ms** · P99 **23.5 ms** | 19,442 batches/s (10.8 MiB/s) · P50 4.22 ms · P99 40.5 ms |
+| **`1,000p-512b` Open-Loop `5,000/s` Produce** | **P50 2.67 ms · P99 39.0 ms · P99.9 56.7 ms** | P50 3.01 ms · P99 81.7 ms · P99.9 107.3 ms |
+| **`1,000p-512b` Full Fetch** | **3,421.0 MiB/s (6.15M batches/s)** | 1,986.0 MiB/s (3.57M batches/s) |
+| **`1,000p-512b` Peak RAM (`VmHWM`) & Disk WAF** | **724 MiB** (996k cached) · **WAF 1.62×** | 1,507 MiB (468k cached) · WAF 8.19× |
 
 ## Early Performance Validation Results (16 Concurrent Kafka TCP Clients, 4 KiB Batches, `--release`)
 
