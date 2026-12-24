@@ -2,7 +2,9 @@
 
 pub mod coordinator;
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
@@ -46,7 +48,7 @@ pub struct BrokerConfig {
 }
 
 pub struct BorgesBroker {
-    config: BrokerConfig,
+    config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
 }
@@ -54,7 +56,7 @@ pub struct BorgesBroker {
 impl BorgesBroker {
     pub fn new(config: BrokerConfig, storage: StorageManager) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             storage,
             coordinator: GroupCoordinator::new(),
         }
@@ -70,7 +72,7 @@ impl BorgesBroker {
             let (socket, peer) = listener.accept().await?;
             let _ = socket.set_nodelay(true);
             let storage = self.storage.clone();
-            let config = self.config.clone();
+            let config = Arc::clone(&self.config);
             let coordinator = self.coordinator.clone();
             tokio::spawn(async move {
                 if let Err(e) = handle_connection(socket, config, storage, coordinator).await {
@@ -86,7 +88,7 @@ impl BorgesBroker {
 /// written back in strict FIFO request order (matching Kafka wire semantics).
 async fn handle_connection(
     socket: TcpStream,
-    config: BrokerConfig,
+    config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
 ) -> Result<()> {
@@ -96,13 +98,45 @@ async fn handle_connection(
         tokio::sync::mpsc::channel::<tokio::sync::oneshot::Receiver<Result<Bytes>>>(MAX_IN_FLIGHT);
 
     let writer_task = tokio::spawn(async move {
-        while let Some(rx) = resp_rx.recv().await {
-            let resp_bytes = match rx.await {
+        let mut coalesced = BytesMut::with_capacity(64 * 1024);
+        let mut pending_rxs = VecDeque::with_capacity(MAX_IN_FLIGHT);
+        loop {
+            let rx = if let Some(r) = pending_rxs.pop_front() {
+                r
+            } else {
+                match resp_rx.recv().await {
+                    Some(r) => r,
+                    None => break,
+                }
+            };
+            let first = match rx.await {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Ok(()),
             };
-            writer.write_all(&resp_bytes).await?;
+            // Coalesce any additional already-completed responses into a single
+            // TCP write syscall while preserving strict FIFO wire order.
+            while let Ok(next_rx) = resp_rx.try_recv() {
+                pending_rxs.push_back(next_rx);
+            }
+            if pending_rxs.is_empty() {
+                writer.write_all(&first).await?;
+                continue;
+            }
+            coalesced.clear();
+            coalesced.extend_from_slice(&first);
+            while let Some(mut next_rx) = pending_rxs.pop_front() {
+                match next_rx.try_recv() {
+                    Ok(Ok(bytes)) => coalesced.extend_from_slice(&bytes),
+                    Ok(Err(e)) => return Err(e),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        pending_rxs.push_front(next_rx);
+                        break;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Ok(()),
+                }
+            }
+            writer.write_all(&coalesced).await?;
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -118,7 +152,7 @@ async fn handle_connection(
             if resp_tx.send(rx).await.is_err() {
                 break;
             }
-            let cfg = config.clone();
+            let cfg = Arc::clone(&config);
             let st = storage.clone();
             let coord = coordinator.clone();
             tokio::spawn(async move {

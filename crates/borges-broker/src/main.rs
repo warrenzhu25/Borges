@@ -13,10 +13,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
 use kafka_protocol::messages::{
     ApiKey, CreateTopicsRequest, CreateTopicsResponse, FetchRequest, FetchResponse,
-    MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse, RequestHeader,
-    ResponseHeader, TopicName,
+    ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse, ProduceRequest,
+    ProduceResponse, RequestHeader, ResponseHeader, TopicName,
     create_topics_request::CreatableTopic,
     fetch_request::{FetchPartition, FetchTopic},
+    list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
     metadata_request::MetadataRequestTopic,
     produce_request::{PartitionProduceData, TopicProduceData},
 };
@@ -1149,8 +1150,59 @@ async fn run_universal_kafka_fetch_bench(
             let mut len_buf = [0u8; 4];
             let mut resp_buf = Vec::new();
 
+            // Query earliest available offsets (ListOffsets timestamp = -2) so Fetch works
+            // cleanly when brokers enforce bounded WAL/TailCache or log retention.
+            let mut earliest_offsets = std::collections::HashMap::with_capacity(my_parts.len());
+            if !my_parts.is_empty() {
+                let lo_req = ListOffsetsRequest::default()
+                    .with_replica_id(kafka_protocol::messages::BrokerId(-1))
+                    .with_topics(vec![
+                        ListOffsetsTopic::default()
+                            .with_name(TopicName(StrBytes::from_string(topic_owned.clone())))
+                            .with_partitions(
+                                my_parts
+                                    .iter()
+                                    .map(|&pid| {
+                                        ListOffsetsPartition::default()
+                                            .with_partition_index(pid)
+                                            .with_timestamp(-2)
+                                    })
+                                    .collect(),
+                            ),
+                    ]);
+                let lo_hdr = RequestHeader::default()
+                    .with_request_api_key(ApiKey::ListOffsets as i16)
+                    .with_request_api_version(5)
+                    .with_correlation_id(0)
+                    .with_client_id(Some(StrBytes::from_static_str("borges-fetch-bench")));
+                let mut lo_frame = BytesMut::new();
+                lo_frame.put_i32(0);
+                lo_hdr.encode(&mut lo_frame, ApiKey::ListOffsets.request_header_version(5))?;
+                lo_req.encode(&mut lo_frame, 5)?;
+                let flen = (lo_frame.len() - 4) as i32;
+                lo_frame[0..4].copy_from_slice(&flen.to_be_bytes());
+                stream.write_all(&lo_frame).await?;
+                stream.read_exact(&mut len_buf).await?;
+                let rlen = i32::from_be_bytes(len_buf) as usize;
+                resp_buf.resize(rlen, 0);
+                stream.read_exact(&mut resp_buf).await?;
+                let mut rbytes = Bytes::copy_from_slice(&resp_buf);
+                let _ = ResponseHeader::decode(
+                    &mut rbytes,
+                    ApiKey::ListOffsets.response_header_version(5),
+                )?;
+                let lo_resp = ListOffsetsResponse::decode(&mut rbytes, 5)?;
+                for t in lo_resp.topics {
+                    for p in t.partitions {
+                        if p.error_code == 0 && p.offset >= 0 {
+                            earliest_offsets.insert(p.partition_index, p.offset);
+                        }
+                    }
+                }
+            }
+
             for pid in my_parts {
-                let mut offset = 0i64;
+                let mut offset = earliest_offsets.get(&pid).copied().unwrap_or(0);
                 loop {
                     let req = FetchRequest::default()
                         .with_replica_id(kafka_protocol::messages::BrokerId(-1))

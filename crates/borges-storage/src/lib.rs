@@ -44,9 +44,17 @@ pub trait ColdReader: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>>;
 }
 
-/// Default per-partition in-memory `TailCache` budget (4 MiB).
-/// Once exceeded, oldest batches are evicted when shared object storage is enabled.
+/// Default per-partition in-memory `TailCache` budget (4 MiB) when shared
+/// object storage is enabled.
 pub const DEFAULT_TAIL_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Per-partition `TailCache` cap when running in WAL-only mode without object
+/// storage tiering (32 MiB per partition, further bounded by `MAX_GLOBAL_TAIL_CACHE_BYTES`).
+const WAL_ONLY_TAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Process-wide cap on hot `TailCache` across all partitions (512 MiB) so
+/// sustained WAL-only workloads or 10,000+ partitions never grow RSS unboundedly.
+const MAX_GLOBAL_TAIL_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StoredBatch {
@@ -103,6 +111,7 @@ impl PartitionHandle {
         flusher: Option<StreamsetFlusher>,
         cold_reader: Option<Arc<dyn ColdReader>>,
         max_tail_cache_bytes: usize,
+        tail_cache_global_bytes: Arc<AtomicUsize>,
         warm_cache_global_bytes: Arc<AtomicUsize>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
@@ -116,6 +125,7 @@ impl PartitionHandle {
             flusher,
             cold_reader,
             max_tail_cache_bytes,
+            tail_cache_global_bytes,
             warm_cache_global_bytes,
             rx,
         ));
@@ -223,6 +233,45 @@ impl Drop for WarmSegmentCache {
     }
 }
 
+/// Tracks a partition's contribution to the process-wide `TailCache` byte
+/// counter and releases it on actor exit.
+struct GlobalBytesGuard {
+    global: Arc<AtomicUsize>,
+    local: usize,
+}
+
+impl GlobalBytesGuard {
+    fn new(global: Arc<AtomicUsize>) -> Self {
+        Self { global, local: 0 }
+    }
+
+    #[inline]
+    fn add(&mut self, n: usize) {
+        self.local += n;
+        self.global.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sub(&mut self, n: usize) {
+        let dec = n.min(self.local);
+        self.local -= dec;
+        self.global.fetch_sub(dec, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn global_load(&self) -> usize {
+        self.global.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for GlobalBytesGuard {
+    fn drop(&mut self) {
+        if self.local > 0 {
+            self.global.fetch_sub(self.local, Ordering::Relaxed);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn partition_actor_loop(
     topic: String,
@@ -234,6 +283,7 @@ async fn partition_actor_loop(
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
+    tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
@@ -241,13 +291,23 @@ async fn partition_actor_loop(
     let lease_epoch = initial_meta.lease_epoch;
     let mut next_offset: i64 = initial_meta.next_offset;
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
-    let mut tail_cache_bytes: usize = 0;
+    let mut tail_bytes = GlobalBytesGuard::new(tail_cache_global_bytes);
+    let effective_tail_cap = if flusher.is_some() {
+        max_tail_cache_bytes
+    } else {
+        max_tail_cache_bytes.max(WAL_ONLY_TAIL_CACHE_BYTES)
+    };
     let mut warm_cache = WarmSegmentCache::new(
         8 * 1024 * 1024,
         warm_cache_global_bytes,
         MAX_GLOBAL_WARM_CACHE_BYTES,
     );
     let mut deferred_cmds: VecDeque<PartitionCmd> = VecDeque::new();
+    // Reusable scratch vectors across Produce iterations to avoid per-batch heap allocs.
+    let mut batch_cmds: Vec<(Bytes, oneshot::Sender<Result<ProduceResult>>)> =
+        Vec::with_capacity(32);
+    let mut prepared: Vec<(i64, i64, Bytes, oneshot::Sender<Result<ProduceResult>>)> =
+        Vec::with_capacity(32);
 
     loop {
         let cmd = if let Some(c) = deferred_cmds.pop_front() {
@@ -263,7 +323,7 @@ async fn partition_actor_loop(
                 // Coalesce pipelined in-flight Produce requests queued for this partition
                 // into a single WAL append while preserving strict per-partition FIFO order.
                 const MAX_PART_COALESCE: usize = 32;
-                let mut batch_cmds = Vec::with_capacity(8);
+                batch_cmds.clear();
                 batch_cmds.push((raw_records, reply));
                 while batch_cmds.len() < MAX_PART_COALESCE {
                     match rx.try_recv() {
@@ -278,10 +338,10 @@ async fn partition_actor_loop(
                     }
                 }
 
-                let mut prepared = Vec::with_capacity(batch_cmds.len());
+                prepared.clear();
                 let mut cur_offset = next_offset;
                 let mut total_bytes = 0usize;
-                for (raw, reply) in batch_cmds {
+                for (raw, reply) in batch_cmds.drain(..) {
                     match patch_record_batch_offsets(raw, cur_offset) {
                         Ok((patched, count)) => {
                             let base_offset = cur_offset;
@@ -314,8 +374,8 @@ async fn partition_actor_loop(
                 {
                     Ok(wal_res) => {
                         next_offset = cur_offset;
-                        for (base_offset, end_offset, patched, reply) in prepared {
-                            tail_cache_bytes += patched.len();
+                        for (base_offset, end_offset, patched, reply) in prepared.drain(..) {
+                            tail_bytes.add(patched.len());
                             tail_cache.push_back(StoredBatch {
                                 base_offset,
                                 next_offset: end_offset,
@@ -332,15 +392,16 @@ async fn partition_actor_loop(
                                         payload: patched,
                                     })
                                     .await;
-                                // Evict oldest batches beyond memory budget when shared
-                                // object storage is enabled (evicted reads fall back to ObjectStore).
-                                while tail_cache_bytes > max_tail_cache_bytes
-                                    && tail_cache.len() > 1
-                                {
-                                    if let Some(evicted) = tail_cache.pop_front() {
-                                        tail_cache_bytes =
-                                            tail_cache_bytes.saturating_sub(evicted.payload.len());
-                                    }
+                            }
+                            // Enforce both per-partition and process-wide TailCache budgets
+                            // in S3-tiered AND WAL-only modes to keep RSS bounded and prevent
+                            // VecDeque reallocation / allocator tail-latency spikes.
+                            while (tail_bytes.local > effective_tail_cap
+                                || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
+                                && tail_cache.len() > 1
+                            {
+                                if let Some(evicted) = tail_cache.pop_front() {
+                                    tail_bytes.sub(evicted.payload.len());
                                 }
                             }
                             let _ = reply.send(Ok(ProduceResult {
@@ -353,7 +414,7 @@ async fn partition_actor_loop(
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (_, _, _, reply) in prepared {
+                        for (_, _, _, reply) in prepared.drain(..) {
                             let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
                         }
                     }
@@ -474,11 +535,29 @@ async fn fetch_records(
     // 3. Hot tier: append any remaining newer batches from the in-memory tail cache.
     if !tail_cache.is_empty() && cursor >= tail_start {
         let start_idx = tail_cache.partition_point(|b| b.next_offset <= cursor);
+        let mut add_bytes = 0usize;
+        let mut count = 0usize;
         for batch in tail_cache.iter().skip(start_idx) {
-            if !out.is_empty() && out.len() + batch.payload.len() > max_bytes {
+            if (out.len() + add_bytes > 0)
+                && out.len() + add_bytes + batch.payload.len() > max_bytes
+            {
                 break;
             }
-            out.extend_from_slice(&batch.payload);
+            add_bytes += batch.payload.len();
+            count += 1;
+        }
+        // Zero-copy fast path when a single hot batch satisfies the entire fetch.
+        if out.is_empty() && count == 1 {
+            return Ok(FetchResult {
+                high_watermark,
+                records: tail_cache[start_idx].payload.clone(),
+            });
+        }
+        if add_bytes > 0 {
+            out.reserve(add_bytes);
+            for batch in tail_cache.iter().skip(start_idx).take(count) {
+                out.extend_from_slice(&batch.payload);
+            }
         }
     }
 
@@ -500,6 +579,7 @@ pub struct StorageManager {
     flusher: Option<StreamsetFlusher>,
     cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
+    tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
@@ -516,6 +596,7 @@ impl StorageManager {
             flusher: None,
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
+            tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -544,6 +625,7 @@ impl StorageManager {
             flusher: Some(flusher),
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
+            tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -675,6 +757,7 @@ impl StorageManager {
             self.flusher.clone(),
             self.cold_reader.clone(),
             self.max_tail_cache_bytes,
+            Arc::clone(&self.tail_cache_global_bytes),
             Arc::clone(&self.warm_cache_global_bytes),
         );
         parts[pid] = Some(handle.clone());
