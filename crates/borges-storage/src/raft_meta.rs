@@ -379,6 +379,19 @@ pub struct MetaStateMachine {
     snapshot_idx: Arc<RwLock<u64>>,
 }
 
+#[cfg(test)]
+impl MetaStateMachine {
+    pub(crate) fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        self.state
+            .read()
+            .unwrap()
+            .partitions
+            .get(&MetaStateData::part_key(topic, partition))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 impl RaftSnapshotBuilder<TypeConfig> for MetaStateMachine {
     async fn build_snapshot(
         &mut self,

@@ -6,6 +6,8 @@
 //! reads directly from `ObjectStore` using `MetaStore` segment pointers.
 
 pub mod chaos;
+#[cfg(test)]
+mod dst;
 pub mod meta;
 pub mod raft_meta;
 pub mod raft_persistent;

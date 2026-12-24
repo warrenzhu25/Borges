@@ -36,6 +36,7 @@ pub struct ChaosObjectStore {
     cfg: ChaosConfig,
     rng_state: AtomicU64,
     partitioned: AtomicBool,
+    hung_delay_ms: AtomicU64,
     pub total_puts: AtomicU64,
     pub injected_put_failures: AtomicU64,
     pub total_get_ranges: AtomicU64,
@@ -54,6 +55,7 @@ impl ChaosObjectStore {
             cfg,
             rng_state: AtomicU64::new(seed),
             partitioned: AtomicBool::new(false),
+            hung_delay_ms: AtomicU64::new(0),
             total_puts: AtomicU64::new(0),
             injected_put_failures: AtomicU64::new(0),
             total_get_ranges: AtomicU64::new(0),
@@ -63,6 +65,10 @@ impl ChaosObjectStore {
 
     pub fn set_partitioned(&self, partitioned: bool) {
         self.partitioned.store(partitioned, Ordering::SeqCst);
+    }
+
+    pub fn set_hung_delay_ms(&self, ms: u64) {
+        self.hung_delay_ms.store(ms, Ordering::SeqCst);
     }
 
     fn next_rand(&self) -> u64 {
@@ -83,6 +89,10 @@ impl ChaosObjectStore {
     }
 
     async fn maybe_delay(&self) {
+        let hung = self.hung_delay_ms.load(Ordering::SeqCst);
+        if hung > 0 {
+            tokio::time::sleep(Duration::from_millis(hung)).await;
+        }
         if self.cfg.max_delay_ms > 0 {
             let ms = self.next_rand() % (self.cfg.max_delay_ms + 1);
             if ms > 0 {
