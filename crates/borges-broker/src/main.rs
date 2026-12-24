@@ -791,7 +791,8 @@ async fn run_universal_kafka_bench(
                         .map_err(|_| anyhow::anyhow!("reader exited"))?;
                     writer.write_all(&frame).await?;
                 }
-                Ok::<(), anyhow::Error>(())
+                // Return `writer` so TCP half-close (FIN) is NOT sent before responses are read.
+                Ok::<tokio::net::tcp::OwnedWriteHalf, anyhow::Error>(writer)
             });
 
             let mut lats_us = Vec::with_capacity(batches_per_client);
@@ -815,7 +816,7 @@ async fn run_universal_kafka_bench(
                 }
                 lats_us.push(t0.elapsed().as_micros() as u64);
             }
-            writer_task.await??;
+            let _writer = writer_task.await??;
             Ok::<Vec<u64>, anyhow::Error>(lats_us)
         }));
     }

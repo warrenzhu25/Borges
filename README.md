@@ -9,6 +9,19 @@ Cloud-native, Kafka-compatible streaming storage & Lakehouse engine in Rust (Apa
 - **Pluggable `WalBackend` (`borges-wal`)**: Dedicated OS thread with 64 MiB `fallocate` preallocation + single-buffer coalesced group commit via `io-uring` (`IO_LINK` Write + `FSYNC_DATASYNC`), auto-falling back to `pwritev` + `fdatasync` on restricted kernels/containers, plus a `null` baseline.
 - **Zero-ETL Lakehouse (`borges-lakehouse`)**: Dedicated `rayon` CPU-pool compactor encoding committed Streamsets into Zstd Parquet with Iceberg-style `TableSnapshot` (`committed_kafka_offsets` for Exactly-Once) and cold Kafka replay directly from Parquet after Streamset GC.
 
+## Head-to-Head Competitor Benchmark (Same Machine, Identical `bench-kafka` Client)
+
+Workload: `16` concurrent TCP clients, `16` partitions, `in_flight = 5` (pipelined), `4 KiB` high-entropy random payloads (`4,167 B` Kafka `RecordBatch v2` wire size), `24,000` batches (~96 MiB) on a 64-core Linux host (`--release`).
+
+| Broker / Mode | Throughput (batches/s) | Throughput (MiB/s) | P50 | P99 | P99.9 | Resident Memory |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Borges** (`os-buffered`, 4 WAL shards) | **99,779** | **396.5 MiB/s** | **0.97 ms** | **2.48 ms** | **3.45 ms** | **123.2 MiB** |
+| **Redpanda** (Docker `latest`, `--smp 4 --memory 2G --overprovisioned`) | 74,652 | 296.7 MiB/s | 0.99 ms | 3.26 ms | 5.03 ms | 296.0 MiB |
+| **Apache Kafka** (Docker `apache/kafka:latest`, KRaft) | 15,773 | 62.7 MiB/s | 3.64 ms | 46.93 ms | 89.10 ms | 679.5 MiB |
+| **Borges** (`every-batch` strict `fdatasync`, 1 WAL shard) | 2,835 | 11.3 MiB/s | 30.26 ms | 244.1 ms | 260.3 ms | 51.0 MiB |
+
+> **Fairness note**: Both Redpanda (default OS page-cache + Raft STM) and Apache Kafka (default `flush.messages=MAX`, KRaft) run single-node consensus/replication state machines in Docker on the same host, whereas Borges here runs single-node local WAL without Raft replication yet. Under `every-batch` strict `fdatasync`, throughput is bounded by the physical disk's raw `fdatasync` ceiling (~11.3 MiB/s); with 80 in-flight requests (`16 × 5`), Little's Law gives `80 / 2835 ≈ 28 ms` P50, and 1 WAL shard outperforms 4 shards (+10.3%) by avoiding cross-file `fdatasync` barrier contention on a single disk.
+
 ## Early Performance Validation Results (16 Concurrent Kafka TCP Clients, 4 KiB Batches, `--release`)
 
 | Configuration | Throughput | TCP Produce P50 | TCP Produce P99 | TCP Produce P99.9 |

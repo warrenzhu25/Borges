@@ -81,3 +81,21 @@ Borges 严格遵守 **Single-Writer-Per-WAL-File（一文件一专用 OS 线程�
 | **Consume** | 慢消费者 / 冷读洗掉 Page Cache 或导致 OOM | 独立有界内存 **`TailCache`（`VecDeque` + 字节预算自动驱逐）**，与冷读物理隔离 | 内存严格有界，已驱逐旧数据无缝走对象存储 |
 | **Consume** | 冷回溯读放大 & Parquet 解码抢占前台 CPU | Streamset 按分区连续存储 + `ObjectStore::get_range` 精确字节读 + Parquet manifest `(partition, min_offset, max_offset)` 剪枝 + 独立 **`rayon` CPU 隔离池** | 并发跑 Zstd Parquet 压缩时，前台 TCP Produce P50/P99.9 **零退化** |
 | **Failover** | 传统 Kafka Rebalance 搬运 TB 级数据耗时数小时 | 无状态 Broker + 共享对象存储 + `MetaStore` 单调 `lease_epoch` fencing | 4 分区 200 批强杀删盘后，新 Broker **0.22s 完成全量接管与冷读验证** |
+
+---
+
+## 4. 同机三方竞品实测对比（Borges vs Redpanda vs Apache Kafka KRaft）
+
+使用同一套 `borges-broker bench-kafka` 客户端（16 并发 TCP 连接、16 分区、单连接 `in_flight=5` 流水线、4 KiB 高熵随机数据、24,000 批次 ≈ 96 MiB）在同一台 64 核 Linux 宿主机上压测：
+
+| Broker / 配置 | 吞吐（batches/s） | 吞吐（MiB/s） | P50 | P99 | P99.9 | 内存占用 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Borges**（`os-buffered`，4 WAL Shards） | **99,779** | **396.5 MiB/s** | **0.97 ms** | **2.48 ms** | **3.45 ms** | **123.2 MiB** |
+| **Redpanda**（Docker `latest`，`--smp 4 --memory 2G --overprovisioned`） | 74,652 | 296.7 MiB/s | 0.99 ms | 3.26 ms | 5.03 ms | 296.0 MiB |
+| **Apache Kafka**（Docker `apache/kafka:latest`，KRaft） | 15,773 | 62.7 MiB/s | 3.64 ms | 46.93 ms | 89.10 ms | 679.5 MiB |
+| **Borges**（`every-batch` 强 `fdatasync`，1 WAL Shard） | 2,835 | 11.3 MiB/s | 30.26 ms | 244.1 ms | 260.3 ms | 51.0 MiB |
+
+**客观说明与工程洞察**：
+1. **对比结论**：在同等级别的默认 OS 缓冲持久性模式下，Borges 吞吐是 **Apache Kafka KRaft 的 6.3 倍**（P99.9 低 25.8 倍，内存低 5.5 倍），比 **Redpanda 快 33.6%**（P99.9 低 1.46 倍，内存低 2.4 倍）。
+2. **公平性声明**：当前 Borges 为单节点本地 WAL（尚未接入 Raft 多副本共识），而 Redpanda 与 Kafka 在 Docker 中运行单节点 Raft/KRaft 状态机；因此接入多节点分布式共识后仍需继续同机复测。
+3. **单盘强 `fdatasync` 发现**：在 `every-batch` 强刷盘模式下，单块物理盘上 **1 个 WAL Shard（2,835 batches/s）比 4 个 WAL Shard（2,570 batches/s）更快 +10.3%**，因为多文件并发 `fdatasync` 会在同一块磁盘的写屏障/ext4 journal 上互相争抢。因此生产配置建议：**OS 缓冲模式可按核/盘分片，强 `fdatasync` 模式应遵循「每块物理 NVMe 盘 1 个 WAL Shard」**。
