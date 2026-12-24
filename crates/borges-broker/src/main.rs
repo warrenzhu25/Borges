@@ -141,6 +141,9 @@ enum Command {
         /// Shared-secret token authenticating internal Raft RPC traffic.
         #[arg(long, default_value = "borges-raft-dev-token")]
         raft_token: String,
+        /// Enable Mode A (Shared-S3 Sync Group-Commit, RPO=0): wait for S3 PUT + MetaStore commit before ACKing Produce.
+        #[arg(long, default_value_t = false)]
+        sync_s3_acks: bool,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -269,6 +272,7 @@ async fn async_main() -> Result<()> {
             raft_dir,
             raft_bootstrap,
             raft_token,
+            sync_s3_acks,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
@@ -415,13 +419,19 @@ async fn async_main() -> Result<()> {
                         Arc::clone(&meta),
                         2,
                     )?);
+                    let flush_interval = if sync_s3_acks {
+                        Duration::from_millis(25)
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     StorageManager::with_shared_storage(
                         wal,
                         store,
                         meta,
                         8 * 1024 * 1024,
-                        Duration::from_millis(250),
+                        flush_interval,
                     )
+                    .with_sync_s3_durability(sync_s3_acks)
                     .with_cold_reader(compactor)
                 }
                 None => StorageManager::new(wal),
@@ -822,6 +832,8 @@ async fn run_adversarial_suite() -> Result<()> {
                     base_offset: i,
                     next_offset: i + 1,
                     payload: chunk.clone(),
+                    flushed_watermark: None,
+                    ack: None,
                 })
                 .await?;
         }

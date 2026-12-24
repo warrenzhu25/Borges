@@ -1855,4 +1855,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn mode_a_sync_s3_group_commit_zero_dirty_reads_and_rpo_zero() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("borges-mode-a-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let obj_dir = root.join("obj");
+        std::fs::create_dir_all(&obj_dir)?;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(&obj_dir)?,
+        );
+        let meta: Arc<dyn borges_storage::MetaStore> =
+            Arc::new(borges_storage::RedbMetaStore::open(root.join("meta.redb"))?);
+
+        // Broker #1 runs Mode A (`with_sync_s3_durability(true)`) with Null local WAL:
+        // every ACKed Produce MUST already be durable in ObjectStore + MetaStore (RPO=0).
+        let wal1 = WalBackend::open(root.join("b1.wal"), WalMode::Null)?;
+        let storage1 = StorageManager::with_shared_storage(
+            wal1,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            std::time::Duration::from_millis(20),
+        )
+        .with_sync_s3_durability(true);
+
+        let h1 = storage1
+            .get_or_create_partition("rpo0", 0)
+            .await
+            .expect("partition 0");
+        for i in 0..8i64 {
+            let batch = build_single_record_batch(0, b"k", format!("sync-{i:02}").as_bytes());
+            let res = h1.produce(batch).await?;
+            assert_eq!(res.base_offset, i);
+            // Immediately after ACK, MetaStore must already reflect the committed offset!
+            assert!(
+                meta.get_partition_meta("rpo0", 0)?.next_offset > i,
+                "Mode A ACK returned before MetaStore commit!"
+            );
+        }
+        // Drop Broker #1 abruptly WITHOUT calling flush_streamsets().
+        drop(h1);
+        drop(storage1);
+
+        // Stateless Broker #2 takes over with empty local WAL and reads all 8 records from S3.
+        let wal2 = WalBackend::open(root.join("b2.wal"), WalMode::Null)?;
+        let storage2 = StorageManager::with_shared_storage(
+            wal2,
+            store,
+            meta,
+            1024 * 1024,
+            std::time::Duration::from_millis(20),
+        );
+        let h2 = storage2
+            .get_or_create_partition("rpo0", 0)
+            .await
+            .expect("partition 0 takeover");
+        let fetched = h2.fetch(0, 1024 * 1024).await?;
+        let decoded = borges_proto::decode_record_batches(&fetched.records)?;
+        assert_eq!(decoded.len(), 8);
+        for (i, rec) in decoded.iter().enumerate() {
+            assert_eq!(rec.offset, i as i64);
+            assert_eq!(
+                rec.value.as_deref(),
+                Some(format!("sync-{i:02}").as_bytes())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

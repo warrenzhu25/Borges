@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::meta::{MetaStore, SegmentCommit, SegmentEntry};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PendingBatch {
     pub topic: String,
     pub partition: i32,
@@ -25,6 +26,11 @@ pub struct PendingBatch {
     pub base_offset: i64,
     pub next_offset: i64,
     pub payload: Bytes,
+    /// Optional per-partition atomic flushed watermark updated strictly AFTER both
+    /// S3 PUT and `MetaStore::commit_streamset` succeed (prevents `TailCache` read holes).
+    pub flushed_watermark: Option<Arc<AtomicI64>>,
+    /// Optional Mode-A sync durability ack fired strictly AFTER S3 PUT + MetaStore commit.
+    pub ack: Option<oneshot::Sender<Result<()>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +246,8 @@ async fn flush_batches(
     let object_key = format!("streamsets/seg-{seg_id:016x}-{nonce:032x}.bst");
     let mut buf = BytesMut::with_capacity(total_expected_bytes);
     let mut commits = Vec::with_capacity(grouped.len());
+    let mut acks: Vec<oneshot::Sender<Result<()>>> = Vec::new();
+    let mut watermarks: Vec<(Arc<AtomicI64>, i64)> = Vec::new();
 
     for ((topic, partition), mut part_batches) in grouped {
         part_batches.sort_by_key(|b| b.base_offset);
@@ -247,8 +255,14 @@ async fn flush_batches(
         let base_offset = part_batches.first().unwrap().base_offset;
         let next_offset = part_batches.last().unwrap().next_offset;
         let byte_offset = buf.len() as u64;
-        for b in &part_batches {
+        for b in part_batches {
             buf.extend_from_slice(&b.payload);
+            if let Some(wm) = b.flushed_watermark {
+                watermarks.push((wm, next_offset));
+            }
+            if let Some(tx) = b.ack {
+                acks.push(tx);
+            }
         }
         let byte_len = buf.len() as u64 - byte_offset;
         commits.push(SegmentCommit {
@@ -292,13 +306,35 @@ async fn flush_batches(
                 );
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let msg = format!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {e}");
+                for tx in acks {
+                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                }
+                return Err(e.into());
+            }
         }
     }
     let meta_commit = Arc::clone(meta);
-    tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits))
+    let commit_res = tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits))
         .await
-        .map_err(|e| anyhow::anyhow!("commit_streamset blocking task panicked: {e}"))??;
+        .map_err(|e| anyhow::anyhow!("commit_streamset blocking task panicked: {e}"))?;
+    if let Err(e) = commit_res {
+        let msg = e.to_string();
+        for tx in acks {
+            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+        }
+        return Err(e.into());
+    }
+
+    // Advance per-partition flushed watermarks and wake Mode-A sync waiters strictly
+    // AFTER both S3 persistence and MetaStore commit have succeeded.
+    for (wm, next_off) in watermarks {
+        wm.fetch_max(next_off, Ordering::Release);
+    }
+    for tx in acks {
+        let _ = tx.send(Ok(()));
+    }
 
     debug!(
         object_key = %object_key,

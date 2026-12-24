@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -194,6 +194,7 @@ impl PartitionHandle {
         max_tail_cache_bytes: usize,
         tail_cache_global_bytes: Arc<AtomicUsize>,
         warm_cache_global_bytes: Arc<AtomicUsize>,
+        sync_s3_durability: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
@@ -209,6 +210,7 @@ impl PartitionHandle {
             max_tail_cache_bytes,
             tail_cache_global_bytes,
             warm_cache_global_bytes,
+            sync_s3_durability,
             hwm_tx,
             rx,
         ));
@@ -395,12 +397,14 @@ async fn partition_actor_loop(
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
+    sync_s3_durability: bool,
     hwm_tx: watch::Sender<i64>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
     let lease_epoch = initial_meta.lease_epoch;
     let mut next_offset: i64 = initial_meta.next_offset;
+    let flushed_s3_offset = Arc::new(AtomicI64::new(initial_meta.next_offset));
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_bytes = GlobalBytesGuard::new(tail_cache_global_bytes);
     let effective_tail_cap = if flusher.is_some() {
@@ -484,34 +488,25 @@ async fn partition_actor_loop(
                     .await
                 {
                     Ok(wal_res) => {
-                        next_offset = cur_offset;
-                        for (base_offset, end_offset, patched, reply) in prepared.drain(..) {
-                            tail_bytes.add(patched.len());
-                            tail_cache.push_back(StoredBatch {
-                                base_offset,
-                                next_offset: end_offset,
-                                payload: patched.clone(),
-                            });
-                            // Enforce both per-partition and process-wide TailCache budgets
-                            // in S3-tiered AND WAL-only modes to keep RSS bounded and prevent
-                            // VecDeque reallocation / allocator tail-latency spikes.
-                            while (tail_bytes.local > effective_tail_cap
-                                || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
-                                && tail_cache.len() > 1
+                        let use_mode_a = sync_s3_durability && flusher.is_some();
+                        if use_mode_a {
+                            // Mode A (Shared-S3 Sync Group-Commit, RPO=0): enqueue all coalesced
+                            // batches into StreamsetFlusher and wait for S3 PUT + Raft/MetaStore
+                            // commit BEFORE exposing them to TailCache/HWM or ACKing clients.
+                            let flusher = flusher.as_ref().unwrap();
+                            let mut staged = Vec::with_capacity(prepared.len());
+                            let mut ack_rx = None;
+                            let last_idx = prepared.len() - 1;
+                            for (idx, (base_offset, end_offset, patched, reply)) in
+                                prepared.drain(..).enumerate()
                             {
-                                if let Some(evicted) = tail_cache.pop_front() {
-                                    tail_bytes.sub(evicted.payload.len());
-                                }
-                            }
-                            // Ack client immediately once WAL-durable + in TailCache so
-                            // background S3 Streamset uploads never stall Produce P99.
-                            let _ = reply.send(Ok(ProduceResult {
-                                base_offset,
-                                next_offset: end_offset,
-                                lease_epoch,
-                                wal: wal_res,
-                            }));
-                            if let Some(flusher) = &flusher {
+                                let ack = if idx == last_idx {
+                                    let (tx, rx) = oneshot::channel();
+                                    ack_rx = Some(rx);
+                                    Some(tx)
+                                } else {
+                                    None
+                                };
                                 let _ = flusher
                                     .enqueue(PendingBatch {
                                         topic: topic.clone(),
@@ -519,14 +514,112 @@ async fn partition_actor_loop(
                                         lease_epoch,
                                         base_offset,
                                         next_offset: end_offset,
-                                        payload: patched,
+                                        payload: patched.clone(),
+                                        flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
+                                        ack,
                                     })
                                     .await;
+                                staged.push((base_offset, end_offset, patched, reply));
                             }
+                            let commit_ok = match ack_rx {
+                                Some(rx) => rx
+                                    .await
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("flusher closed"))),
+                                None => Ok(()),
+                            };
+                            match commit_ok {
+                                Ok(()) => {
+                                    next_offset = cur_offset;
+                                    let flushed_wm = flushed_s3_offset.load(Ordering::Acquire);
+                                    for (base_offset, end_offset, patched, reply) in staged {
+                                        tail_bytes.add(patched.len());
+                                        tail_cache.push_back(StoredBatch {
+                                            base_offset,
+                                            next_offset: end_offset,
+                                            payload: patched,
+                                        });
+                                        while (tail_bytes.local > effective_tail_cap
+                                            || tail_bytes.global_load()
+                                                > MAX_GLOBAL_TAIL_CACHE_BYTES)
+                                            && tail_cache.len() > 1
+                                            && tail_cache
+                                                .front()
+                                                .is_some_and(|b| b.next_offset <= flushed_wm)
+                                        {
+                                            if let Some(evicted) = tail_cache.pop_front() {
+                                                tail_bytes.sub(evicted.payload.len());
+                                            }
+                                        }
+                                        let _ = reply.send(Ok(ProduceResult {
+                                            base_offset,
+                                            next_offset: end_offset,
+                                            lease_epoch,
+                                            wal: wal_res,
+                                        }));
+                                    }
+                                    let _ = hwm_tx.send(next_offset);
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for (_, _, _, reply) in staged {
+                                        let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                                    }
+                                }
+                            }
+                        } else {
+                            // Mode B (Local-WAL Fast): ACK immediately after DirectSync WAL,
+                            // enqueue asynchronously to S3, and protect TailCache from evicting
+                            // unflushed batches (`next_offset > flushed_s3_offset`) to prevent
+                            // read-after-write holes between TailCache and S3.
+                            next_offset = cur_offset;
+                            let flushed_wm = flushed_s3_offset.load(Ordering::Acquire);
+                            for (base_offset, end_offset, patched, reply) in prepared.drain(..) {
+                                tail_bytes.add(patched.len());
+                                tail_cache.push_back(StoredBatch {
+                                    base_offset,
+                                    next_offset: end_offset,
+                                    payload: patched.clone(),
+                                });
+                                while (tail_bytes.local > effective_tail_cap
+                                    || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
+                                    && tail_cache.len() > 1
+                                {
+                                    // When S3 tiering is enabled, never evict a batch not yet
+                                    // committed to S3 + MetaStore (avoids read-after-write gap).
+                                    if flusher.is_some()
+                                        && tail_cache
+                                            .front()
+                                            .is_some_and(|b| b.next_offset > flushed_wm)
+                                    {
+                                        break;
+                                    }
+                                    if let Some(evicted) = tail_cache.pop_front() {
+                                        tail_bytes.sub(evicted.payload.len());
+                                    }
+                                }
+                                let _ = reply.send(Ok(ProduceResult {
+                                    base_offset,
+                                    next_offset: end_offset,
+                                    lease_epoch,
+                                    wal: wal_res,
+                                }));
+                                if let Some(flusher) = &flusher {
+                                    let _ = flusher
+                                        .enqueue(PendingBatch {
+                                            topic: topic.clone(),
+                                            partition,
+                                            lease_epoch,
+                                            base_offset,
+                                            next_offset: end_offset,
+                                            payload: patched,
+                                            flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
+                                            ack: None,
+                                        })
+                                        .await;
+                                }
+                            }
+                            let _ = hwm_tx.send(next_offset);
                         }
-                        // Publish new high-watermark after TailCache is updated to wake any
-                        // long-polling Fetch consumers with zero lost wakeups.
-                        let _ = hwm_tx.send(next_offset);
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -561,6 +654,8 @@ async fn partition_actor_loop(
                                 base_offset,
                                 next_offset: end_offset,
                                 payload,
+                                flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
+                                ack: None,
                             })
                             .await;
                     }
@@ -736,6 +831,7 @@ pub struct StorageManager {
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
+    sync_s3_durability: bool,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
@@ -753,6 +849,7 @@ impl StorageManager {
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            sync_s3_durability: false,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -782,9 +879,17 @@ impl StorageManager {
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            sync_s3_durability: false,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Enables Mode A (Shared-S3 Sync Group-Commit, RPO=0): `Produce` waits for
+    /// S3 PUT + `MetaStore` commit before exposing records to `Fetch` or ACKing clients.
+    pub fn with_sync_s3_durability(mut self, enabled: bool) -> Self {
+        self.sync_s3_durability = enabled;
+        self
     }
 
     /// Configures the per-partition in-memory `TailCache` byte budget.
@@ -914,6 +1019,7 @@ impl StorageManager {
             self.max_tail_cache_bytes,
             Arc::clone(&self.tail_cache_global_bytes),
             Arc::clone(&self.warm_cache_global_bytes),
+            self.sync_s3_durability,
         );
         parts[pid] = Some(handle.clone());
         Some(handle)
