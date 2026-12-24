@@ -1,0 +1,22 @@
+name: Borges (Kafka Wire Protocol)
+driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
+
+# Producer & Consumer settings shared identically with driver-redpanda.yaml
+replicationFactor: 1
+reset: true
+
+topicConfig: |
+  min.insync.replicas=1
+
+commonConfig: |
+  bootstrap.servers=127.0.0.1:19092
+
+producerConfig: |
+  acks=all
+  linger.ms=1
+  batch.size=65536
+  enable.idempotence=true
+
+consumerConfig: |
+  auto.offset.reset=earliest
+  enable.auto.commit=false

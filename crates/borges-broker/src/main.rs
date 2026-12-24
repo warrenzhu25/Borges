@@ -12,10 +12,12 @@ use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
 use kafka_protocol::messages::{
-    ApiKey, CreateTopicsRequest, CreateTopicsResponse, FetchRequest, FetchResponse, ProduceRequest,
-    ProduceResponse, RequestHeader, ResponseHeader, TopicName,
+    ApiKey, CreateTopicsRequest, CreateTopicsResponse, FetchRequest, FetchResponse,
+    MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse, RequestHeader,
+    ResponseHeader, TopicName,
     create_topics_request::CreatableTopic,
     fetch_request::{FetchPartition, FetchTopic},
+    metadata_request::MetadataRequestTopic,
     produce_request::{PartitionProduceData, TopicProduceData},
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
@@ -164,9 +166,16 @@ enum Command {
         /// Spread each client's produce batches round-robin across all partitions (for 1,000-partition fan-out tests).
         #[arg(long, default_value_t = false)]
         round_robin_partitions: bool,
-        /// Optional sleep (ms) after CreateTopics for leader election (useful for Kafka KRaft).
+        /// Optional sleep (ms) after CreateTopics for leader election (deprecated: Metadata polling is now automatic).
         #[arg(long, default_value_t = 0)]
         create_wait_ms: u64,
+        /// Fixed wall-clock duration in seconds (overrides `--batches-per-client` when > 0).
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+        /// Open-loop target total arrival rate in batches/sec (0 = closed-loop saturation).
+        /// Latency is measured from scheduled send time to ACK, eliminating coordinated omission.
+        #[arg(long, default_value_t = 0)]
+        rate_per_sec: u64,
         /// Max bytes per Fetch partition request.
         #[arg(long, default_value_t = 1_048_576)]
         fetch_max_bytes: i32,
@@ -335,6 +344,8 @@ async fn async_main() -> Result<()> {
             payload_bytes,
             round_robin_partitions,
             create_wait_ms,
+            duration_secs,
+            rate_per_sec,
             fetch_max_bytes,
         } => match mode {
             BenchKafkaMode::Produce => {
@@ -348,6 +359,8 @@ async fn async_main() -> Result<()> {
                     payload_bytes,
                     round_robin_partitions,
                     create_wait_ms,
+                    duration_secs,
+                    rate_per_sec,
                 )
                 .await?;
             }
@@ -806,7 +819,9 @@ impl object_store::ObjectStore for SlowPutStore {
 }
 
 /// Universal pipelined Kafka Produce benchmark that runs identically against
-/// Borges, Apache Kafka (KRaft), Redpanda, or Tansu.
+/// Borges, Redpanda, or any Kafka-compatible broker. Supports both closed-loop
+/// saturation (`rate_per_sec == 0`) and open-loop constant arrival rate (`rate_per_sec > 0`),
+/// as well as fixed-duration steady-state runs (`duration_secs > 0`).
 #[allow(clippy::too_many_arguments)]
 async fn run_universal_kafka_bench(
     addr: &str,
@@ -818,8 +833,11 @@ async fn run_universal_kafka_bench(
     payload_bytes: usize,
     round_robin_partitions: bool,
     create_wait_ms: u64,
+    duration_secs: u64,
+    rate_per_sec: u64,
 ) -> Result<()> {
-    // 1. Ensure topic exists via CreateTopics v5 (ignore TOPIC_ALREADY_EXISTS=36).
+    // 1. Ensure topic exists via CreateTopics v5 (ignore TOPIC_ALREADY_EXISTS=36),
+    //    then poll Metadata v9 until every partition reports a valid leader.
     {
         let mut admin = TcpStream::connect(addr).await?;
         let _ = admin.set_nodelay(true);
@@ -856,12 +874,69 @@ async fn run_universal_kafka_bench(
         if code != 0 && code != 36 {
             anyhow::bail!("CreateTopics failed with Kafka error_code={code}");
         }
+
+        // Poll Metadata v9 until all partitions have an elected leader (max 30s).
+        let ready_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mreq = MetadataRequest::default()
+                .with_topics(Some(vec![MetadataRequestTopic::default().with_name(Some(
+                    TopicName(StrBytes::from_string(topic.to_string())),
+                ))]));
+            let mhdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Metadata as i16)
+                .with_request_api_version(9)
+                .with_correlation_id(2)
+                .with_client_id(Some(StrBytes::from_static_str("borges-bench")));
+            let mut mbuf = BytesMut::new();
+            mbuf.put_i32(0);
+            mhdr.encode(&mut mbuf, ApiKey::Metadata.request_header_version(9))?;
+            mreq.encode(&mut mbuf, 9)?;
+            let mlen = (mbuf.len() - 4) as i32;
+            mbuf[0..4].copy_from_slice(&mlen.to_be_bytes());
+            admin.write_all(&mbuf).await?;
+
+            admin.read_exact(&mut len_buf).await?;
+            let mrlen = i32::from_be_bytes(len_buf) as usize;
+            let mut mrbuf = vec![0u8; mrlen];
+            admin.read_exact(&mut mrbuf).await?;
+            let mut mbytes = Bytes::from(mrbuf);
+            let _ = ResponseHeader::decode(&mut mbytes, MetadataResponse::header_version(9))?;
+            let mresp = MetadataResponse::decode(&mut mbytes, 9)?;
+            let all_ready = mresp.topics.first().is_some_and(|t| {
+                t.error_code == 0
+                    && t.partitions.len() >= partitions as usize
+                    && t.partitions
+                        .iter()
+                        .all(|p| p.error_code == 0 && p.leader_id.0 >= 0)
+            });
+            if all_ready {
+                break;
+            }
+            if Instant::now() >= ready_deadline {
+                anyhow::bail!(
+                    "Timed out waiting for all {partitions} partition leaders on {topic}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         if create_wait_ms > 0 {
             tokio::time::sleep(Duration::from_millis(create_wait_ms)).await;
         }
     }
 
     let start = Instant::now();
+    let deadline = if duration_secs > 0 {
+        Some(start + Duration::from_secs(duration_secs))
+    } else {
+        None
+    };
+    let open_loop_interval = if rate_per_sec > 0 {
+        Some(Duration::from_secs_f64(
+            clients as f64 / rate_per_sec as f64,
+        ))
+    } else {
+        None
+    };
     let mut handles = Vec::with_capacity(clients);
     let mut sample_batch_len = 0usize;
 
@@ -913,9 +988,32 @@ async fn run_universal_kafka_bench(
                 None
             };
 
-            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::channel::<Instant>(in_flight);
+            let chan_cap = if open_loop_interval.is_some() {
+                in_flight.max(4096)
+            } else {
+                in_flight
+            };
+            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::channel::<Instant>(chan_cap);
             let writer_task = tokio::spawn(async move {
-                for seq in 0..batches_per_client {
+                let mut seq = 0usize;
+                loop {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            break;
+                        }
+                    } else if seq >= batches_per_client {
+                        break;
+                    }
+                    let t0 = if let Some(iv) = open_loop_interval {
+                        let scheduled = start + iv.mul_f64(seq as f64);
+                        let now = Instant::now();
+                        if scheduled > now {
+                            tokio::time::sleep(scheduled - now).await;
+                        }
+                        scheduled
+                    } else {
+                        Instant::now()
+                    };
                     let frame = match &single_frame {
                         Some(f) => f.clone(),
                         None => {
@@ -923,25 +1021,25 @@ async fn run_universal_kafka_bench(
                             encode_produce(pid, batch.clone())?
                         }
                     };
-                    let t0 = Instant::now();
-                    ts_tx
-                        .send(t0)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("reader exited"))?;
+                    if ts_tx.send(t0).await.is_err() {
+                        anyhow::bail!("reader exited");
+                    }
                     writer.write_all(&frame).await?;
+                    seq += 1;
                 }
+                drop(ts_tx);
                 // Return `writer` so TCP half-close (FIN) is NOT sent before responses are read.
                 Ok::<tokio::net::tcp::OwnedWriteHalf, anyhow::Error>(writer)
             });
 
-            let mut lats_us = Vec::with_capacity(batches_per_client);
+            let mut lats_us = Vec::with_capacity(if deadline.is_some() {
+                8192
+            } else {
+                batches_per_client
+            });
             let mut len_buf = [0u8; 4];
             let mut resp_buf = Vec::new();
-            for _ in 0..batches_per_client {
-                let t0 = ts_rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("writer exited early"))?;
+            while let Some(t0) = ts_rx.recv().await {
                 reader.read_exact(&mut len_buf).await?;
                 let rlen = i32::from_be_bytes(len_buf) as usize;
                 resp_buf.resize(rlen, 0);
@@ -960,20 +1058,31 @@ async fn run_universal_kafka_bench(
         }));
     }
 
-    let mut all_lats = Vec::with_capacity(clients * batches_per_client);
+    let mut all_lats = Vec::new();
     for h in handles {
         all_lats.extend(h.await??);
     }
     let elapsed = start.elapsed();
     all_lats.sort_unstable();
-    let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+    let pct = |v: &[u64], p: f64| {
+        if v.is_empty() {
+            0
+        } else {
+            v[((v.len() - 1) as f64 * p) as usize]
+        }
+    };
     let total_ops = all_lats.len();
     let ops_s = total_ops as f64 / elapsed.as_secs_f64();
     let mb_s = (total_ops * sample_batch_len) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64();
 
-    println!("=== Universal Kafka Produce Bench ({addr}) ===");
+    let mode_label = if rate_per_sec > 0 {
+        format!("open-loop target={rate_per_sec}/s")
+    } else {
+        format!("closed-loop in_flight={in_flight}")
+    };
+    println!("=== Universal Kafka Produce Bench ({addr}, {mode_label}) ===");
     println!(
-        "clients={clients}, partitions={partitions}, rr={round_robin_partitions}, in_flight={in_flight}, ops={total_ops}, batch={sample_batch_len}B, elapsed={:.2}s",
+        "clients={clients}, partitions={partitions}, rr={round_robin_partitions}, ops={total_ops}, batch={sample_batch_len}B, elapsed={:.2}s",
         elapsed.as_secs_f64()
     );
     println!("throughput: {ops_s:.0} batches/s ({mb_s:.1} MiB/s)");

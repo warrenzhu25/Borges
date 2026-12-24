@@ -1,67 +1,176 @@
 #!/usr/bin/env bash
-# Unified, reproducible, Red-Team-audited bare-metal steady-state benchmark harness
-# comparing Borges vs Redpanda on identical pinned CPU cores and strict O_DIRECT durability.
+# Bare-metal steady-state benchmark harness comparing Borges (WAL-only, RF=1)
+# vs Redpanda (single-node, RF=1) on identical pinned CPU cores, fixed duration,
+# closed-loop saturation + open-loop constant arrival rate, and process isolation.
+#
+# For formal published comparisons, prefer OpenMessaging Benchmark (OMB) configs
+# under `benchmarks/omb/`.
 #
 # Usage:
-#   ./benchmarks/run_fair_steady_state.sh
+#   ./benchmarks/run_fair_steady_state.sh [--skip-build] [--borges-only]
 #
 # Environment overrides:
+#   DATA_DIR="/tmp"            # Dedicated NVMe XFS mount recommended (tmpfs/overlay rejected)
 #   BROKER_CPUS="0-3"          # Exact CPU cores pinned for each broker
 #   CLIENT_CPUS="8-23"         # Isolated CPU cores for bench-kafka client
 #   REDPANDA_DIR="/tmp/bench-native/redpanda"
-#   WARMUP_16P_PER_CLIENT=125  # 2,000 warmup batches
-#   STEADY_16P_PER_CLIENT=5000 # 80,000 steady-state batches (~320 MiB)
-#   STEADY_1000P_PER_CLIENT=4000 # 64,000 steady-state batches across 1,000 partitions
+#   WARMUP_SECS=15
+#   DURATION_SECS=60
+#   OPEN_LOOP_RATE=5000        # Target batches/s for open-loop latency test (0 = skip)
 
 set -euo pipefail
 
+SKIP_BUILD=0
+BORGES_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build) SKIP_BUILD=1 ;;
+    --borges-only) BORGES_ONLY=1 ;;
+    *) echo "Unknown arg: $arg" >&2; exit 2 ;;
+  esac
+done
+
+DATA_DIR="${DATA_DIR:-/tmp}"
 BROKER_CPUS="${BROKER_CPUS:-0-3}"
 CLIENT_CPUS="${CLIENT_CPUS:-8-23}"
 REDPANDA_DIR="${REDPANDA_DIR:-/tmp/bench-native/redpanda}"
-WARMUP_16P_PER_CLIENT="${WARMUP_16P_PER_CLIENT:-125}"
-STEADY_16P_PER_CLIENT="${STEADY_16P_PER_CLIENT:-5000}"
-STEADY_1000P_PER_CLIENT="${STEADY_1000P_PER_CLIENT:-4000}"
+WARMUP_SECS="${WARMUP_SECS:-15}"
+DURATION_SECS="${DURATION_SECS:-60}"
+OPEN_LOOP_RATE="${OPEN_LOOP_RATE:-5000}"
 BIN="./target/release/borges-broker"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "Building release binary..."
-  cargo build --release
+BROKER_CORES="$(taskset -c "$BROKER_CPUS" nproc)"
+FS_TYPE="$(findmnt -no FSTYPE -T "$DATA_DIR" 2>/dev/null || df -T "$DATA_DIR" | awk 'NR==2{print $2}')"
+if [[ "$FS_TYPE" == "tmpfs" || "$FS_TYPE" == "overlay" ]]; then
+  echo "ERROR: DATA_DIR=$DATA_DIR is on $FS_TYPE (must be a real block filesystem, XFS recommended)" >&2
+  exit 1
 fi
 
-echo "=== Host & Filesystem Baseline ==="
-uname -sr
-df -T /tmp | tail -n 1
-echo "Broker CPUs: $BROKER_CPUS | Client CPUs: $CLIENT_CPUS"
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "Building release binary (locked)..."
+  cargo build --release --locked
+fi
 
-echo ""
-echo "================ 1. BORGES (Bare-Metal, taskset $BROKER_CPUS, DirectSync O_DIRECT|O_DSYNC + Rolling 64 MiB Pool + CRC32C) ================"
-rm -rf /tmp/fair-borges && mkdir -p /tmp/fair-borges
-TOKIO_WORKER_THREADS=4 taskset -c "$BROKER_CPUS" "$BIN" serve \
-  --listen 127.0.0.1:19092 --wal-path /tmp/fair-borges/broker.wal --wal-shards 1 --sync-policy direct-sync \
-  > /tmp/fair-borges.log 2>&1 &
-BPID=$!
-trap 'kill $BPID ${RPID:-} 2>/dev/null || true; rm -rf /tmp/fair-borges /tmp/fair-redpanda' EXIT
-for _ in $(seq 1 100); do ss -lnt | grep -q ':19092 ' && break; sleep 0.2; done
-echo "Borges idle RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$BPID/status)"
+if [[ "$BORGES_ONLY" -eq 0 ]]; then
+  if [[ ! -x "$REDPANDA_DIR/libexec/redpanda" || ! -x "$REDPANDA_DIR/lib/ld.so" ]]; then
+    echo "ERROR: Redpanda binaries not found under $REDPANDA_DIR (pass --borges-only to skip)" >&2
+    exit 1
+  fi
+fi
 
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce --topic w16 --partitions 16 --clients 16 --in-flight 5 --batches-per-client "$WARMUP_16P_PER_CLIENT" --payload-bytes 4096 >/dev/null
-echo "--- Steady-State 16p Durable ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce --topic w16 --partitions 16 --clients 16 --in-flight 5 --batches-per-client "$STEADY_16P_PER_CLIENT" --payload-bytes 4096
-echo "Borges after-16p RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$BPID/status)"
+BPID=""
+RPID=""
+WORK_DIR="$(mktemp -d "$DATA_DIR/borges-bench-XXXXXX")"
 
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce --topic w1000 --partitions 1000 --clients 16 --in-flight 5 --batches-per-client 250 --payload-bytes 512 --round-robin-partitions >/dev/null
-echo "--- Steady-State 1000p Fan-Out Durable ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce --topic w1000 --partitions 1000 --clients 16 --in-flight 5 --batches-per-client "$STEADY_1000P_PER_CLIENT" --payload-bytes 512 --round-robin-partitions
-echo "Borges after-1000p RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$BPID/status)"
-kill "$BPID" 2>/dev/null || true; wait "$BPID" 2>/dev/null || true; rm -rf /tmp/fair-borges
+stop_proc() {
+  local pid="$1"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 
-if [[ -x "$REDPANDA_DIR/libexec/redpanda" ]]; then
+cleanup() {
+  stop_proc "$BPID"; BPID=""
+  stop_proc "$RPID"; RPID=""
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT INT TERM
+
+wait_port_ready() {
+  local port="$1" pid="$2" log="$3"
+  for _ in $(seq 1 150); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "ERROR: process $pid exited prematurely! Log tail:" >&2
+      tail -n 30 "$log" >&2 || true
+      exit 1
+    fi
+    if [[ -n "$(ss -lntH "sport = :$port")" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: timed out waiting for port :$port (pid=$pid). Log tail:" >&2
+  tail -n 30 "$log" >&2 || true
+  exit 1
+}
+
+assert_port_free() {
+  local port="$1"
+  if [[ -n "$(ss -lntH "sport = :$port")" ]]; then
+    echo "ERROR: port :$port is already in use" >&2
+    exit 1
+  fi
+}
+
+print_proc_metrics() {
+  local label="$1" pid="$2" dir="$3"
+  local rss hwm wbytes du_sz
+  rss="$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
+  hwm="$(awk '/VmHWM/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)"
+  wbytes="$(awk '/write_bytes/{print $2}' "/proc/$pid/io" 2>/dev/null || echo 0)"
+  du_sz="$(du -sh "$dir" 2>/dev/null | awk '{print $1}' || echo 0)"
+  echo "$label: VmRSS=${rss}KiB VmHWM=${hwm}KiB disk_write_bytes=${wbytes} data_dir=${du_sz}"
+}
+
+echo "=== Environment Fingerprint ==="
+echo "Git SHA: $(git rev-parse --short HEAD) (dirty=$(git status --porcelain | wc -l))"
+echo "Rustc:   $(rustc --version)"
+echo "Kernel:  $(uname -sr)"
+echo "FS:      DATA_DIR=$DATA_DIR fstype=$FS_TYPE"
+echo "CPUs:    broker=$BROKER_CPUS ($BROKER_CORES logical CPUs) | client=$CLIENT_CPUS"
+echo "Timing:  warmup=${WARMUP_SECS}s | steady=${DURATION_SECS}s | open_loop_rate=${OPEN_LOOP_RATE}/s"
+
+run_borges_case() {
+  local case_name="$1" topic="$2" parts="$3" payload="$4" rr_flag="$5"
+  local dir="$WORK_DIR/borges-$case_name"
+  local log="$WORK_DIR/borges-$case_name.log"
+  mkdir -p "$dir"
+  assert_port_free 19092
+
   echo ""
-  echo "================ 2. REDPANDA (Bare-Metal, taskset $BROKER_CPUS, --smp 4, O_DIRECT Durable) ================"
-  rm -rf /tmp/fair-redpanda && mkdir -p /tmp/fair-redpanda/data
-  cat > /tmp/fair-redpanda/redpanda.yaml <<'EOF'
+  echo "=== BORGES [$case_name] (WAL-only RF=1, taskset $BROKER_CPUS, DirectSync + Rolling Pool + CRC32C) ==="
+  RUST_LOG=warn TOKIO_WORKER_THREADS="$BROKER_CORES" taskset -c "$BROKER_CPUS" "$BIN" serve \
+    --listen 127.0.0.1:19092 --wal-path "$dir/broker.wal" --wal-shards 1 --sync-policy direct-sync \
+    > "$log" 2>&1 &
+  BPID=$!
+  wait_port_ready 19092 "$BPID" "$log"
+  print_proc_metrics "Borges[$case_name] idle" "$BPID" "$dir"
+
+  echo "--- Warmup (${WARMUP_SECS}s) ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+    --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+    --duration-secs "$WARMUP_SECS" --payload-bytes "$payload" $rr_flag
+  echo "--- Closed-Loop Steady-State (${DURATION_SECS}s) ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+    --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+    --duration-secs "$DURATION_SECS" --payload-bytes "$payload" $rr_flag
+  if [[ "$OPEN_LOOP_RATE" -gt 0 ]]; then
+    echo "--- Open-Loop Constant Rate (${OPEN_LOOP_RATE}/s, ${DURATION_SECS}s) ---"
+    taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+      --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+      --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
+  fi
+  print_proc_metrics "Borges[$case_name] end" "$BPID" "$dir"
+  stop_proc "$BPID"; BPID=""
+  rm -rf "$dir"
+}
+
+run_redpanda_case() {
+  local case_name="$1" topic="$2" parts="$3" payload="$4" rr_flag="$5"
+  local dir="$WORK_DIR/redpanda-$case_name"
+  local log="$WORK_DIR/redpanda-$case_name.log"
+  mkdir -p "$dir/data"
+  assert_port_free 19093
+
+  cat > "$dir/redpanda.yaml" <<EOF
 redpanda:
-  data_directory: /tmp/fair-redpanda/data
+  data_directory: $dir/data
   node_id: 0
   seed_servers: []
   rpc_server:
@@ -75,24 +184,41 @@ redpanda:
       port: 19644
   developer_mode: true
 EOF
+
+  echo ""
+  echo "=== REDPANDA [$case_name] (RF=1, taskset $BROKER_CPUS, --smp $BROKER_CORES, default durable) ==="
   taskset -c "$BROKER_CPUS" "$REDPANDA_DIR/lib/ld.so" --library-path "$REDPANDA_DIR/lib" \
     "$REDPANDA_DIR/libexec/redpanda" \
-    --redpanda-cfg /tmp/fair-redpanda/redpanda.yaml \
-    --smp 4 --memory 4G --overprovisioned --reserve-memory 0M \
-    --default-log-level=error > /tmp/fair-redpanda.log 2>&1 &
+    --redpanda-cfg "$dir/redpanda.yaml" \
+    --smp "$BROKER_CORES" --memory 4G --overprovisioned --reserve-memory 0M \
+    --default-log-level=warn > "$log" 2>&1 &
   RPID=$!
-  for _ in $(seq 1 100); do ss -lnt | grep -q ':19093 ' && break; sleep 0.2; done
-  sleep 1
-  echo "Redpanda idle RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$RPID/status)"
+  wait_port_ready 19093 "$RPID" "$log"
+  print_proc_metrics "Redpanda[$case_name] idle" "$RPID" "$dir"
 
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce --topic w16 --partitions 16 --clients 16 --in-flight 5 --batches-per-client "$WARMUP_16P_PER_CLIENT" --payload-bytes 4096 --create-wait-ms 500 >/dev/null
-  echo "--- Steady-State 16p Durable ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce --topic w16 --partitions 16 --clients 16 --in-flight 5 --batches-per-client "$STEADY_16P_PER_CLIENT" --payload-bytes 4096
-  echo "Redpanda after-16p RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$RPID/status)"
+  echo "--- Warmup (${WARMUP_SECS}s) ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+    --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+    --duration-secs "$WARMUP_SECS" --payload-bytes "$payload" $rr_flag
+  echo "--- Closed-Loop Steady-State (${DURATION_SECS}s) ---"
+  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+    --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+    --duration-secs "$DURATION_SECS" --payload-bytes "$payload" $rr_flag
+  if [[ "$OPEN_LOOP_RATE" -gt 0 ]]; then
+    echo "--- Open-Loop Constant Rate (${OPEN_LOOP_RATE}/s, ${DURATION_SECS}s) ---"
+    taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+      --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
+      --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
+  fi
+  print_proc_metrics "Redpanda[$case_name] end" "$RPID" "$dir"
+  stop_proc "$RPID"; RPID=""
+  rm -rf "$dir"
+}
 
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce --topic w1000 --partitions 1000 --clients 16 --in-flight 5 --batches-per-client 250 --payload-bytes 512 --round-robin-partitions --create-wait-ms 3000 >/dev/null
-  echo "--- Steady-State 1000p Fan-Out Durable ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce --topic w1000 --partitions 1000 --clients 16 --in-flight 5 --batches-per-client "$STEADY_1000P_PER_CLIENT" --payload-bytes 512 --round-robin-partitions
-  echo "Redpanda after-1000p RSS_KiB=$(awk '/VmRSS/{print $2}' /proc/$RPID/status)"
-  kill "$RPID" 2>/dev/null || true; wait "$RPID" 2>/dev/null || true; rm -rf /tmp/fair-redpanda
+run_borges_case "16p-4k" "w16" 16 4096 ""
+run_borges_case "1000p-512b" "w1000" 1000 512 "--round-robin-partitions"
+
+if [[ "$BORGES_ONLY" -eq 0 ]]; then
+  run_redpanda_case "16p-4k" "w16" 16 4096 ""
+  run_redpanda_case "1000p-512b" "w1000" 1000 512 "--round-robin-partitions"
 fi

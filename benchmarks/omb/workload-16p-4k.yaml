@@ -1,0 +1,12 @@
+name: 16-partition 4 KiB open-loop steady-state (Borges vs Redpanda)
+topics: 1
+partitionsPerTopic: 16
+messageSize: 4096
+payloadFile: null
+subscriptionsPerTopic: 1
+consumerPerSubscription: 4
+producersPerTopic: 4
+producerRate: 10000
+consumerBacklogSizeGB: 0
+warmupDurationMinutes: 1
+testDurationMinutes: 3
