@@ -214,22 +214,78 @@ async fn partition_actor_loop(
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_cache_bytes: usize = 0;
     let mut warm_cache = WarmSegmentCache::new(8 * 1024 * 1024);
+    let mut deferred_cmds: VecDeque<PartitionCmd> = VecDeque::new();
 
-    while let Some(cmd) = rx.recv().await {
+    loop {
+        let cmd = if let Some(c) = deferred_cmds.pop_front() {
+            c
+        } else {
+            match rx.recv().await {
+                Some(c) => c,
+                None => break,
+            }
+        };
         match cmd {
             PartitionCmd::Produce { raw_records, reply } => {
-                let res = match patch_record_batch_offsets(raw_records, next_offset) {
-                    Ok((patched, count)) => match wal
-                        .append_sharded(Some(partition as usize), patched.clone())
-                        .await
-                    {
-                        Ok(wal_res) => {
-                            let base_offset = next_offset;
-                            next_offset += count;
+                // Coalesce pipelined in-flight Produce requests queued for this partition
+                // into a single WAL append while preserving strict per-partition FIFO order.
+                const MAX_PART_COALESCE: usize = 32;
+                let mut batch_cmds = Vec::with_capacity(8);
+                batch_cmds.push((raw_records, reply));
+                while batch_cmds.len() < MAX_PART_COALESCE {
+                    match rx.try_recv() {
+                        Ok(PartitionCmd::Produce { raw_records, reply }) => {
+                            batch_cmds.push((raw_records, reply));
+                        }
+                        Ok(other) => {
+                            deferred_cmds.push_back(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let mut prepared = Vec::with_capacity(batch_cmds.len());
+                let mut cur_offset = next_offset;
+                let mut total_bytes = 0usize;
+                for (raw, reply) in batch_cmds {
+                    match patch_record_batch_offsets(raw, cur_offset) {
+                        Ok((patched, count)) => {
+                            let base_offset = cur_offset;
+                            cur_offset += count;
+                            total_bytes += patched.len();
+                            prepared.push((base_offset, cur_offset, patched, reply));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e.into()));
+                        }
+                    }
+                }
+                if prepared.is_empty() {
+                    continue;
+                }
+
+                let wal_payload = if prepared.len() == 1 {
+                    prepared[0].2.clone()
+                } else {
+                    let mut combined = BytesMut::with_capacity(total_bytes);
+                    for (_, _, patched, _) in &prepared {
+                        combined.extend_from_slice(patched);
+                    }
+                    combined.freeze()
+                };
+
+                match wal
+                    .append_sharded(Some(partition as usize), wal_payload)
+                    .await
+                {
+                    Ok(wal_res) => {
+                        next_offset = cur_offset;
+                        for (base_offset, end_offset, patched, reply) in prepared {
                             tail_cache_bytes += patched.len();
                             tail_cache.push_back(StoredBatch {
                                 base_offset,
-                                next_offset,
+                                next_offset: end_offset,
                                 payload: patched.clone(),
                             });
                             if let Some(flusher) = &flusher {
@@ -239,7 +295,7 @@ async fn partition_actor_loop(
                                         partition,
                                         lease_epoch,
                                         base_offset,
-                                        next_offset,
+                                        next_offset: end_offset,
                                         payload: patched,
                                     })
                                     .await;
@@ -254,18 +310,21 @@ async fn partition_actor_loop(
                                     }
                                 }
                             }
-                            Ok(ProduceResult {
+                            let _ = reply.send(Ok(ProduceResult {
                                 base_offset,
-                                next_offset,
+                                next_offset: end_offset,
                                 lease_epoch,
                                 wal: wal_res,
-                            })
+                            }));
                         }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e.into()),
-                };
-                let _ = reply.send(res);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for (_, _, _, reply) in prepared {
+                            let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                        }
+                    }
+                }
             }
             PartitionCmd::Fetch {
                 fetch_offset,
