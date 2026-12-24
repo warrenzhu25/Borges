@@ -55,12 +55,23 @@ pub struct WalBackend {
     inner: WalInner,
 }
 
+/// Threshold separating the low-latency small-batch WAL lane from the jumbo WAL lane.
+const JUMBO_LANE_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Maximum number of requests coalesced into a single WAL group-commit flush.
+const MAX_GROUP_COMMIT_REQS: usize = 512;
+/// Maximum byte payload coalesced into a single WAL group-commit flush.
+const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 enum WalInner {
     Null(Arc<AtomicU64>),
+    /// Dual-lane threaded WAL: small latency-sensitive batches (`<= 64 KiB`) and
+    /// jumbo batches (`> 64 KiB`) use isolated OS threads & WAL files to eliminate
+    /// head-of-line blocking under mixed-size noisy-neighbor workloads.
     Threaded {
         name: &'static str,
-        tx: Sender<WriteReq>,
+        small_tx: Sender<WriteReq>,
+        jumbo_tx: Sender<WriteReq>,
     },
 }
 
@@ -115,13 +126,17 @@ impl WalBackend {
                     group_batch_size: 1,
                 })
             }
-            WalInner::Threaded { tx, .. } => {
+            WalInner::Threaded {
+                small_tx, jumbo_tx, ..
+            } => {
                 let (ack_tx, ack_rx) = oneshot::channel();
+                let is_jumbo = data.len() > JUMBO_LANE_THRESHOLD_BYTES;
                 let req = WriteReq {
                     data,
                     submitted_at: Instant::now(),
                     ack: ack_tx,
                 };
+                let tx = if is_jumbo { jumbo_tx } else { small_tx };
                 tx.send(req)
                     .map_err(|_| anyhow::anyhow!("WAL worker thread stopped"))?;
                 ack_rx
@@ -160,37 +175,57 @@ impl WalBackend {
         Ok((file, 0))
     }
 
+    fn jumbo_path(path: &Path) -> PathBuf {
+        let mut p = path.as_os_str().to_os_string();
+        p.push(".jumbo");
+        PathBuf::from(p)
+    }
+
     fn spawn_pwritev(path: PathBuf) -> Result<Self> {
-        let (file, initial_offset) = Self::open_wal_file(&path)?;
-        let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+        let (small_file, small_off) = Self::open_wal_file(&path)?;
+        let (jumbo_file, jumbo_off) = Self::open_wal_file(&Self::jumbo_path(&path))?;
+        let (small_tx, small_rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+        let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
-            .name("borges-wal-pwritev".into())
-            .spawn(move || pwritev_worker_loop(file, initial_offset, rx))?;
-        info!(path = %path.display(), "WAL backend: pwritev + fdatasync");
+            .name("borges-wal-pwritev-small".into())
+            .spawn(move || pwritev_worker_loop(small_file, small_off, small_rx))?;
+        std::thread::Builder::new()
+            .name("borges-wal-pwritev-jumbo".into())
+            .spawn(move || pwritev_worker_loop(jumbo_file, jumbo_off, jumbo_rx))?;
+        info!(path = %path.display(), "WAL backend: dual-lane pwritev + fdatasync");
         Ok(Self {
             inner: WalInner::Threaded {
                 name: "pwritev",
-                tx,
+                small_tx,
+                jumbo_tx,
             },
         })
     }
 
     #[cfg(target_os = "linux")]
     fn spawn_io_uring(path: PathBuf) -> Result<Self> {
-        // Probe io_uring availability synchronously before spawning the worker
+        // Probe io_uring availability synchronously before spawning workers
         // so `WalMode::Auto` can gracefully fall back to `pwritev`.
-        let ring = io_uring::IoUring::new(256)
+        let small_ring = io_uring::IoUring::new(256)
             .context("io_uring_setup failed (kernel/seccomp restriction)")?;
-        let (file, initial_offset) = Self::open_wal_file(&path)?;
-        let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+        let jumbo_ring =
+            io_uring::IoUring::new(64).context("io_uring_setup failed for jumbo WAL lane")?;
+        let (small_file, small_off) = Self::open_wal_file(&path)?;
+        let (jumbo_file, jumbo_off) = Self::open_wal_file(&Self::jumbo_path(&path))?;
+        let (small_tx, small_rx) = crossbeam_channel::bounded::<WriteReq>(4096);
+        let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
-            .name("borges-wal-iouring".into())
-            .spawn(move || io_uring_worker_loop(ring, file, initial_offset, rx))?;
-        info!(path = %path.display(), "WAL backend: io_uring + fdatasync");
+            .name("borges-wal-iouring-small".into())
+            .spawn(move || io_uring_worker_loop(small_ring, small_file, small_off, small_rx))?;
+        std::thread::Builder::new()
+            .name("borges-wal-iouring-jumbo".into())
+            .spawn(move || io_uring_worker_loop(jumbo_ring, jumbo_file, jumbo_off, jumbo_rx))?;
+        info!(path = %path.display(), "WAL backend: dual-lane io_uring + fdatasync");
         Ok(Self {
             inner: WalInner::Threaded {
                 name: "io_uring",
-                tx,
+                small_tx,
+                jumbo_tx,
             },
         })
     }
@@ -207,15 +242,19 @@ fn pwritev_worker_loop(mut file: File, mut offset: u64, rx: Receiver<WriteReq>) 
     if let Err(e) = file.seek(SeekFrom::Start(offset)) {
         warn!("WAL seek failed: {e}");
     }
-    let mut batch: Vec<WriteReq> = Vec::with_capacity(64);
+    let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
         let received_at = Instant::now();
         batch.clear();
+        let mut drained_bytes = first.data.len();
         batch.push(first);
-        while batch.len() < 64 {
+        while batch.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES {
             match rx.try_recv() {
-                Ok(req) => batch.push(req),
+                Ok(req) => {
+                    drained_bytes += req.data.len();
+                    batch.push(req);
+                }
                 Err(_) => break,
             }
         }
@@ -266,16 +305,20 @@ fn io_uring_worker_loop(
     use io_uring::{opcode, squeue, types};
 
     let fd = types::Fd(file.as_raw_fd());
-    let mut batch: Vec<WriteReq> = Vec::with_capacity(64);
+    let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
     while let Ok(first) = rx.recv() {
         let received_at = Instant::now();
         batch.clear();
+        let mut drained_bytes = first.data.len();
         batch.push(first);
-        while batch.len() < 64 {
+        while batch.len() < MAX_GROUP_COMMIT_REQS && drained_bytes < MAX_GROUP_COMMIT_BYTES {
             match rx.try_recv() {
-                Ok(req) => batch.push(req),
+                Ok(req) => {
+                    drained_bytes += req.data.len();
+                    batch.push(req);
+                }
                 Err(_) => break,
             }
         }

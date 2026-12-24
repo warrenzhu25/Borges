@@ -22,7 +22,9 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use tokio::sync::{RwLock, mpsc, oneshot};
 
-pub use meta::{FileMetaStore, MetaError, MetaStore, PartitionMeta, SegmentCommit, SegmentEntry};
+pub use meta::{
+    FileMetaStore, MetaError, MetaStore, PartitionMeta, RedbMetaStore, SegmentCommit, SegmentEntry,
+};
 pub use streamset::{FlushStats, PendingBatch, StreamsetFlusher};
 
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`

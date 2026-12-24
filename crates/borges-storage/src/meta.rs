@@ -270,3 +270,238 @@ impl MetaStore for FileMetaStore {
         Ok(state.consumer_offsets.get(&key).copied())
     }
 }
+
+// ---------------------------------------------------------------------------
+// RedbMetaStore: O(log N) embedded ACID B-Tree MetaStore (eliminates JSON O(N) rewrite cliff)
+// ---------------------------------------------------------------------------
+
+use redb::{Database, ReadableTable, TableDefinition};
+
+const META_COUNTERS: TableDefinition<&str, u64> = TableDefinition::new("meta_counters");
+const TOPICS_TABLE: TableDefinition<&str, i32> = TableDefinition::new("topics");
+/// Key: `"{topic}:{partition}"`, Value: `(lease_epoch, next_offset)`
+const PARTITIONS_TABLE: TableDefinition<&str, (u64, i64)> = TableDefinition::new("partitions");
+/// Key: `(topic, partition, base_offset)`, Value: JSON-encoded `SegmentEntry`
+const SEGMENTS_TABLE: TableDefinition<(&str, i32, i64), &[u8]> = TableDefinition::new("segments");
+/// Key: `"{group_id}:{topic}:{partition}"`, Value: `committed_offset`
+const CONSUMER_OFFSETS_TABLE: TableDefinition<&str, i64> = TableDefinition::new("consumer_offsets");
+
+/// Embedded ACID B-Tree `MetaStore` backed by `redb`.
+/// Every `commit_streamset` performs O(log N) incremental B-Tree updates instead of
+/// rewriting the entire metadata file.
+pub struct RedbMetaStore {
+    db: Database,
+}
+
+impl RedbMetaStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Database::create(path)
+            .with_context(|| format!("opening redb MetaStore at {}", path.display()))?;
+        // Ensure tables exist up front so read transactions never fail with TableDoesNotExist.
+        let write_txn = db.begin_write()?;
+        {
+            let _ = write_txn.open_table(META_COUNTERS)?;
+            let _ = write_txn.open_table(TOPICS_TABLE)?;
+            let _ = write_txn.open_table(PARTITIONS_TABLE)?;
+            let _ = write_txn.open_table(SEGMENTS_TABLE)?;
+            let _ = write_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
+        }
+        write_txn.commit()?;
+        Ok(Self { db })
+    }
+}
+
+impl MetaStore for RedbMetaStore {
+    fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
+        let count = num_partitions.max(1);
+        let write_txn = self.db.begin_write()?;
+        let created = {
+            let mut table = write_txn.open_table(TOPICS_TABLE)?;
+            let existing = table.get(topic)?.map(|v| v.value());
+            match existing {
+                Some(prev) => {
+                    if count > prev {
+                        table.insert(topic, count)?;
+                    }
+                    false
+                }
+                None => {
+                    table.insert(topic, count)?;
+                    true
+                }
+            }
+        };
+        write_txn.commit()?;
+        Ok(created)
+    }
+
+    fn list_topics(&self) -> Result<Vec<(String, i32)>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TOPICS_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            out.push((k.value().to_string(), v.value()));
+        }
+        Ok(out)
+    }
+
+    fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+        let write_txn = self.db.begin_write()?;
+        let (lease_epoch, next_offset) = {
+            let mut topics = write_txn.open_table(TOPICS_TABLE)?;
+            let prev_count = topics.get(topic)?.map(|v| v.value()).unwrap_or(0);
+            if partition + 1 > prev_count {
+                topics.insert(topic, partition + 1)?;
+            }
+
+            let key = PersistedState::part_key(topic, partition);
+            let mut parts = write_txn.open_table(PARTITIONS_TABLE)?;
+            let (prev_epoch, prev_off) = parts
+                .get(key.as_str())?
+                .map(|v| v.value())
+                .unwrap_or((0, 0));
+            let new_epoch = prev_epoch + 1;
+            parts.insert(key.as_str(), (new_epoch, prev_off))?;
+            (new_epoch, prev_off)
+        };
+        write_txn.commit()?;
+
+        let read_txn = self.db.begin_read()?;
+        let seg_table = read_txn.open_table(SEGMENTS_TABLE)?;
+        let mut segments = Vec::new();
+        for item in seg_table.range((topic, partition, i64::MIN)..=(topic, partition, i64::MAX))? {
+            let (_, val) = item?;
+            let entry: SegmentEntry = serde_json::from_slice(val.value())?;
+            segments.push(entry);
+        }
+        Ok(PartitionMeta {
+            lease_epoch,
+            next_offset,
+            segments,
+        })
+    }
+
+    fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+        let read_txn = self.db.begin_read()?;
+        let key = PersistedState::part_key(topic, partition);
+        let parts = read_txn.open_table(PARTITIONS_TABLE)?;
+        let (lease_epoch, next_offset) = parts
+            .get(key.as_str())?
+            .map(|v| v.value())
+            .unwrap_or((0, 0));
+
+        let seg_table = read_txn.open_table(SEGMENTS_TABLE)?;
+        let mut segments = Vec::new();
+        for item in seg_table.range((topic, partition, i64::MIN)..=(topic, partition, i64::MAX))? {
+            let (_, val) = item?;
+            let entry: SegmentEntry = serde_json::from_slice(val.value())?;
+            segments.push(entry);
+        }
+        Ok(PartitionMeta {
+            lease_epoch,
+            next_offset,
+            segments,
+        })
+    }
+
+    fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let write_txn = self.db.begin_write().map_err(anyhow::Error::from)?;
+        {
+            let mut parts = write_txn
+                .open_table(PARTITIONS_TABLE)
+                .map_err(anyhow::Error::from)?;
+            let mut segs = write_txn
+                .open_table(SEGMENTS_TABLE)
+                .map_err(anyhow::Error::from)?;
+
+            // Pass 1: verify lease_epoch fencing for every partition.
+            for c in commits {
+                let key = PersistedState::part_key(&c.topic, c.partition);
+                let actual = parts
+                    .get(key.as_str())
+                    .map_err(anyhow::Error::from)?
+                    .map(|v| v.value().0)
+                    .unwrap_or(0);
+                if actual != c.expected_epoch {
+                    return Err(MetaError::StaleLeaseEpoch {
+                        topic: c.topic.clone(),
+                        partition: c.partition,
+                        expected: c.expected_epoch,
+                        actual,
+                    });
+                }
+            }
+
+            // Pass 2: O(log N) incremental B-Tree insert per committed segment.
+            for c in commits {
+                let key = PersistedState::part_key(&c.topic, c.partition);
+                let (epoch, prev_off) = parts
+                    .get(key.as_str())
+                    .map_err(anyhow::Error::from)?
+                    .map(|v| v.value())
+                    .unwrap_or((c.expected_epoch, 0));
+                let new_off = prev_off.max(c.entry.next_offset);
+                parts
+                    .insert(key.as_str(), (epoch, new_off))
+                    .map_err(anyhow::Error::from)?;
+                let encoded = serde_json::to_vec(&c.entry).map_err(anyhow::Error::from)?;
+                segs.insert(
+                    (c.topic.as_str(), c.partition, c.entry.base_offset),
+                    encoded.as_slice(),
+                )
+                .map_err(anyhow::Error::from)?;
+            }
+        }
+        write_txn.commit().map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+
+    fn next_streamset_id(&self) -> Result<u64> {
+        let write_txn = self.db.begin_write()?;
+        let id = {
+            let mut table = write_txn.open_table(META_COUNTERS)?;
+            let next = table.get("streamset_id")?.map(|v| v.value()).unwrap_or(0) + 1;
+            table.insert("streamset_id", next)?;
+            next
+        };
+        write_txn.commit()?;
+        Ok(id)
+    }
+
+    fn commit_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
+            let key = PersistedState::offset_key(group_id, topic, partition);
+            table.insert(key.as_str(), offset)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<Option<i64>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
+        let key = PersistedState::offset_key(group_id, topic, partition);
+        Ok(table.get(key.as_str())?.map(|v| v.value()))
+    }
+}

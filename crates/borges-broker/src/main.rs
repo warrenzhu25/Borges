@@ -494,45 +494,52 @@ async fn run_adversarial_suite() -> Result<()> {
     println!();
 
     // ------------------------------------------------------------------
-    // Scenario 4: Metadata Scale Storm (FileMetaStore JSON O(N) rewrite cliff)
+    // Scenario 4: Metadata Scale Storm (JSON FileMetaStore O(N) vs RedbMetaStore O(log N))
     // ------------------------------------------------------------------
-    println!("[Scenario 4] Metadata Scale Storm (JSON FileMetaStore O(N) commit latency cliff)");
+    println!("[Scenario 4] Metadata Scale Storm: JSON FileMetaStore vs RedbMetaStore (B-Tree)");
     {
         let dir = std::env::temp_dir().join(format!("borges-adv-s4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let meta_path = dir.join("meta.json");
-        let meta = FileMetaStore::open(&meta_path)?;
-        let epoch = meta.acquire_partition_lease("metastorm", 0)?.lease_epoch;
+        let json_path = dir.join("meta.json");
+        let redb_path = dir.join("meta.redb");
+        let json_meta = FileMetaStore::open(&json_path)?;
+        let redb_meta = borges_storage::RedbMetaStore::open(&redb_path)?;
 
-        for target_n in [100usize, 1000, 3000] {
-            let current = meta.get_partition_meta("metastorm", 0)?.segments.len();
-            let mut lats_us = Vec::new();
-            for i in current..target_n {
-                let t0 = Instant::now();
-                meta.commit_streamset(&[borges_storage::SegmentCommit {
-                    topic: "metastorm".into(),
-                    partition: 0,
-                    expected_epoch: epoch,
-                    entry: borges_storage::SegmentEntry {
-                        base_offset: i as i64,
-                        next_offset: i as i64 + 1,
-                        object_key: format!("streamsets/seg-{i:016x}.bst"),
-                        byte_offset: 0,
-                        byte_len: 1024,
-                    },
-                }])?;
-                if i >= target_n.saturating_sub(50) {
-                    lats_us.push(t0.elapsed().as_micros() as u64);
+        for (label, store, path) in [
+            ("json", &json_meta as &dyn MetaStore, &json_path),
+            ("redb", &redb_meta as &dyn MetaStore, &redb_path),
+        ] {
+            let epoch = store.acquire_partition_lease("metastorm", 0)?.lease_epoch;
+            for target_n in [100usize, 1000, 3000] {
+                let current = store.get_partition_meta("metastorm", 0)?.segments.len();
+                let mut lats_us = Vec::new();
+                for i in current..target_n {
+                    let t0 = Instant::now();
+                    store.commit_streamset(&[borges_storage::SegmentCommit {
+                        topic: "metastorm".into(),
+                        partition: 0,
+                        expected_epoch: epoch,
+                        entry: borges_storage::SegmentEntry {
+                            base_offset: i as i64,
+                            next_offset: i as i64 + 1,
+                            object_key: format!("streamsets/seg-{i:016x}.bst"),
+                            byte_offset: 0,
+                            byte_len: 1024,
+                        },
+                    }])?;
+                    if i >= target_n.saturating_sub(50) {
+                        lats_us.push(t0.elapsed().as_micros() as u64);
+                    }
                 }
+                lats_us.sort_unstable();
+                let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+                let file_kb = std::fs::metadata(path)?.len() / 1024;
+                println!(
+                    "  [{label:<4}] segments={target_n:<5} | file={file_kb:>5} KiB | commit p50={:>6}us  p99={:>7}us",
+                    pct(&lats_us, 0.50),
+                    pct(&lats_us, 0.99)
+                );
             }
-            lats_us.sort_unstable();
-            let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
-            let file_kb = std::fs::metadata(&meta_path)?.len() / 1024;
-            println!(
-                "  segments={target_n:<5} | meta.json={file_kb:>5} KiB | commit p50={:>6}us  p99={:>7}us",
-                pct(&lats_us, 0.50),
-                pct(&lats_us, 0.99)
-            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
