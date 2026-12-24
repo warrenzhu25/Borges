@@ -83,6 +83,11 @@ Borges 的技术栈（Rust + Tokio + DataFusion + Arrow + Parquet + 对象存储
 
 新增独立 crate `crates/borges-pipeline`，通过 Cargo optional feature **`embedded-etl`**（**默认关闭**，避免纯 Broker 构建拉入 DataFusion / Iceberg 依赖）接入 `borges-broker`：
 
+> **决策理由（为什么做成可选 Crate + 角色开关，而不是直接写进 `borges-broker` 或一开始就拆独立项目？）**
+> - **放弃方案 A（直接硬编码进 `borges-broker`）**：DataFusion + Iceberg + `opendal` 会让编译时间翻倍、二进制体积暴增，且纯 Kafka 存储用户被迫背负无用依赖。
+> - **放弃方案 B（完全独立 repo 强耦合 TCP 消费）**：失去了小规模部署“单二进制零运维”和热数据“零 TCP 回环拷贝”的核心卖点。
+> - **最终选择**：同一 workspace 独立 crate + `embedded-etl` feature + `--role=all | broker | pipeline-worker`，做到**中小规模零回环单进程、大规模零代码改动拆进程**。
+
 ```
                       Kafka Clients (Produce / Fetch)
                                     │
@@ -139,6 +144,11 @@ Borges 本身基于 Tokio，但把 DataFusion 直接放进 `broker-io-rt` 会因
    - **安全 Spill 目录**：每条管道独立的 `DiskManager`（受全局磁盘配额约束）；启动时调用 `statfs` 校验目录文件系统 **`f_type != TMPFS_MAGIC`**（严禁落到吃内存的 `/tmp` `tmpfs`）并避开 WAL 所在盘，启动时自动清理上次 `SIGKILL` 遗留的孤立溢写文件。
    - **异常隔离**：校验 Cargo release profile 不启用 `panic = "abort"`；任何管道触发 panic（`JoinError::is_panic()`）或自身配额连续 3 次 `ResourcesExhausted` 后，**丢弃并重建全部内存态**（绝不复用 `AssertUnwindSafe` 污染态），仅将当前管道置为 `FAILED`。
 
+> **决策理由（为什么选“三层 Tokio Runtime + Broker 代理读”，而不是共用单 Runtime 或简单双 Runtime？）**
+> - **放弃方案 A（共用 `broker-io-rt`）**：Arrow 向量化 `poll_next()` 同步吃 CPU 5–20 ms，在 Tokio 协作调度下会直接饿死 WAL 回调和 Kafka TCP 响应，把 Broker P99 从 38 ms 打穿到数百毫秒。
+> - **放弃方案 B（简单双 Runtime，计算线程直接调 `StorageManager`）**：① 低优计算线程持有 Broker 内部锁时会引发**优先级反转**反过来卡死 Broker；② 4 核机器上计算与 S3/心跳挤在同一线程时，Parquet 压缩会阻塞租约续期导致假死切主。
+> - **最终选择与代价**：`broker-io-rt` 代理读与心跳 + `pipeline-io-rt` 管网络 + `pipeline-compute-rt` 管计算；代价是每次内部读多了一次同进程 `mpsc` 消息传递（微秒级），换来锁域与调度域彻底解耦。
+
 ---
 
 ## 4. 核心难题二：内部零回环消费者、Kafka 事务隔离与缓存保护
@@ -171,6 +181,11 @@ pub trait PartitionSource: Send + Sync {
    - 为冷回溯（`earliest`）配置独立的 `object_store` 连接池并发信号量与带宽限速，并配合每管道有界预读缓冲，防止冷回溯抢占 `StreamsetFlusher` PUT 带宽；
    - **Retention 越界硬失败（Fail-Closed）**：若 `next_offset` 已被 Kafka 保留策略清理导致 `OffsetOutOfRange`，**严禁静默重置为 `earliest` 或 `latest`**，直接置管道为 `FAILED(OffsetOutOfRange)` 告警。
 
+> **决策理由（为什么选“Pull 拉模式 + 只查不插缓存 + Fail-Closed”，而不是 Push 推送或普通 Fetch？）**
+> - **放弃方案 A（`PartitionActor` 顺手 Push 给 ETL）**：只要某条 ETL 下游 Iceberg 抖动或变慢，背压会直接沿着 Push 通道反推卡死在线 `Produce` 写入路径，违反“计算绝不影响存储”铁律。
+> - **放弃方案 B（冷回溯直接走普通 `WarmSegmentCache` 写入）**：一条从 `earliest` 回溯 10 GiB 的 ETL 几秒内就会把 `256 MiB` 共享热缓存冲刷干净，导致在线实时消费者缓存命中率归零。
+> - **放弃方案 C（`OffsetOutOfRange` 自动重置到 `latest`）**：会在用户毫无察觉的情况下静默丢弃整段历史数据，违背入湖审计正确性；必须 Fail-Closed 告警由运维显式决定重跑起点。
+
 ---
 
 ## 5. 核心难题三：默认拒绝（Default-Deny）SQL 校验器与毒丸 DLQ
@@ -194,6 +209,11 @@ pub trait PartitionSource: Send + Sync {
   - 文档明确声明 DLQ 为 **At-Least-Once**，每条 DLQ 记录携带确定性去重键 `(pipeline_id, source_topic_id, partition, offset, error_kind)`，且重放阶段对 `offset < committed_offsets[p]` 的旧记录**抑制重复发往 DLQ**；
   - `<source_topic>.dlq` 继承源 Topic ACL，禁止将任何 `*.dlq` 作为管道输入（防死循环），并支持 `include_raw_payload = false`（脱敏场景默认不把未脱敏原始报文复制进 DLQ）。
 
+> **决策理由（为什么做 Default-Deny SQL 白名单 + DLQ 坏行熔断，而不是放开全部 DataFusion SQL？）**
+> - **放弃方案 A（开放完整 DataFusion SQL）**：批处理引擎默认的 `GROUP BY`（无界状态）、全局 `ORDER BY`、`LIMIT`（微批边界不确定）、`now()`/`random()`（重放不一致）和 `generate_series`（内存炸弹）在无限流上必然引发静默算错或 OOM。
+> - **放弃方案 B（遇到脏数据直接整条管道报错停止，或无限制写 DLQ）**：单条脏 JSON 停管道会造成高频半夜告警；无限制写 DLQ 在上游改 Schema 时会把 Broker WAL 写量翻倍拖垮存储。
+> - **最终选择**：白名单默认拒绝 + 错行二分进 DLQ（明确声明 At-Least-Once + 去重键）+ 坏行率 > 50% 自动熔断，在可用性与稳定性之间取得工程平衡。
+
 ---
 
 ## 6. 核心难题四：增量有界滚动窗口（Partial/Final）与确定性 Watermark
@@ -212,6 +232,11 @@ pub trait PartitionSource: Send + Sync {
 4. **精确的 `safe_replay_offsets` 定义**：
    - 对每个分区 `p`，`safe_replay_offsets[p]` 定义为：**所有未提交状态（包括全部未关闭窗口 + 已关闭但尚未提交 Iceberg 的在途缓冲）所涵盖的最小源 Offset**（若无任何未提交状态，则等于 `committed_offsets[p]`）。
    - 同时将 `last_committed_window_end` 与 `watermark` 原子持久化进 Checkpoint，确保崩溃重放时迟到判定与窗口过滤完全确定。
+
+> **决策理由（为什么选“微批增量 `Partial` + 重放源流重建”，而不是缓存原始行或引入 RocksDB？）**
+> - **放弃方案 A（内存缓存未关窗口原始 `RecordBatch`）**：1 小时窗口在 10 MB/s 流量下需 ~36 GB 内存，直接 OOM。
+> - **放弃方案 B（嵌入本地 RocksDB 存窗口态）**：破坏 Borges 无状态存储定位，引入本地盘绑定、SST 压缩抖动与重型扩缩容运维税。
+> - **最终选择与代价**：微批先做 `Partial` 预聚合把内存压到“基数级”而非“原始行数级”，崩溃时从 `safe_replay_offsets` 重放源 Topic 重建未关窗口；代价是超长高吞吐窗口（如 1 小时）重启恢复耗时高于 Arroyo/Flink，但换来了**零本地状态盘、零外部状态库**的极简架构。
 
 ---
 
@@ -239,6 +264,11 @@ pub trait PartitionSource: Send + Sync {
   - 当整个 `commit_interval` 内所有记录都被 `WHERE` 过滤或进了 DLQ、产出 0 个 Parquet 文件时，仍需按有界心跳周期（如每 5 分钟或 Lag 达阈值）更新 Table Properties 推进 `offsets`，防止长时间不推进导致重启撞上 `OffsetOutOfRange`。
 - **HTTP 超时未知状态恢复**：
   - 沿 `main` 的 `parent-snapshot-id` 链完整回溯至发起请求前的精确 `expected_parent_id`（而非只查“最新几条”），对比目标 `tx_id` / `offsets` 确认是否已生效；若 `expected_parent_id` 已不在主链（被过期或回滚），直接停机告警人工介入。
+
+> **决策理由（为什么选“Fencing Snapshot + Table Properties + UUID 文件”，而不是仅靠 Snapshot Summary 或确定性文件名？）**
+> - **放弃方案 A（Offset 只存 `Snapshot Summary`）**：Iceberg 的 `rewrite_data_files`（Compaction）或 `expire_snapshots` 不会把自定义 Summary 继承到新快照，一旦触发维护作业，管道 Offset 会凭空丢失导致全量重读或丢数据。
+> - **放弃方案 B（按 `tx_id` 命名 Parquet 文件 + 仅在 Raft 递增 `epoch`）**：① HTTP 超时重试时重算出的 Parquet 会静默覆盖已被线上 Snapshot 引用的文件导致表损坏；② 新 Leader 尚未提交首次数据时，旧僵尸 Worker 仍能拿旧 `parent_snapshot_id` 绕过检查提交成功（TOCTOU 脑裂）。
+> - **最终选择**：切主先提交 Fencing Snapshot 推进 `main` 指针 + Table Properties 持久存 Checkpoint + 随机 UUID 不可变文件，从协议层彻底堵死脑裂与覆盖竞态。
 
 ---
 
