@@ -165,11 +165,9 @@ const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Rotating across a fixed ring of pre-zeroed segments eliminates both ext4
 /// file-growth stalls and steady-state background zeroing write amplification.
 const WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-/// Number of 64 MiB segments in the recycled WAL ring (4 x 64 MiB = 256 MiB).
-const WAL_RING_SEGMENTS: u64 = 4;
 
 /// Background pre-allocator and ring recycler for 64 MiB WAL segments.
-/// Pre-zeros up to `WAL_RING_SEGMENTS` segments once, then recycles rotated files
+/// Pre-zeros up to `ring_segments` segments once, then recycles rotated files
 /// in-place with zero additional zeroing (crash-safe via per-frame `generation` tags).
 struct RollingSegmentPool {
     ready_rx: Receiver<File>,
@@ -177,15 +175,20 @@ struct RollingSegmentPool {
 }
 
 impl RollingSegmentPool {
-    fn spawn(base_path: PathBuf, sync_policy: SyncPolicy, direct_enabled: bool) -> Self {
-        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<File>(WAL_RING_SEGMENTS as usize);
-        let (recycle_tx, recycle_rx) =
-            crossbeam_channel::bounded::<File>(WAL_RING_SEGMENTS as usize);
+    fn spawn(
+        base_path: PathBuf,
+        sync_policy: SyncPolicy,
+        direct_enabled: bool,
+        ring_segments: u64,
+    ) -> Self {
+        let cap = ring_segments.max(2) as usize;
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<File>(cap);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<File>(cap);
         let _ = std::thread::Builder::new()
             .name("borges-wal-segpool".into())
             .spawn(move || {
-                // Phase 1: pre-zero remaining ring segments (1..WAL_RING_SEGMENTS).
-                for seg_idx in 1..WAL_RING_SEGMENTS {
+                // Phase 1: pre-zero remaining ring segments (1..ring_segments).
+                for seg_idx in 1..ring_segments.max(2) {
                     let mut p = base_path.as_os_str().to_os_string();
                     p.push(format!(".seg{seg_idx:06}"));
                     let seg_path = PathBuf::from(p);
@@ -446,11 +449,12 @@ impl WalBackend {
     }
 
     fn spawn_pwritev(path: PathBuf, sync_policy: SyncPolicy, shards: usize) -> Result<Self> {
+        let ring_per_shard = (8 / shards.max(1) as u64).clamp(2, 4);
         let mut small_shards = Vec::with_capacity(shards);
         for s in 0..shards {
             let spath = Self::shard_path(&path, s);
             let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
-            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct);
+            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct, ring_per_shard);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-pwritev-s{s}"))
@@ -459,7 +463,7 @@ impl WalBackend {
         }
         let jpath = Self::jumbo_path(&path);
         let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
-        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct);
+        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct, 2);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
             .name("borges-wal-pwritev-jumbo".into())
@@ -501,11 +505,12 @@ impl WalBackend {
         let jumbo_ring =
             io_uring::IoUring::new(64).context("io_uring_setup failed for jumbo WAL lane")?;
 
+        let ring_per_shard = (8 / shards.max(1) as u64).clamp(2, 4);
         let mut small_shards = Vec::with_capacity(shards);
         for (s, ring) in rings.into_iter().enumerate() {
             let spath = Self::shard_path(&path, s);
             let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
-            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct);
+            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct, ring_per_shard);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-iouring-s{s}"))
@@ -516,7 +521,7 @@ impl WalBackend {
         }
         let jpath = Self::jumbo_path(&path);
         let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
-        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct);
+        let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct, 2);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
         std::thread::Builder::new()
             .name("borges-wal-iouring-jumbo".into())
