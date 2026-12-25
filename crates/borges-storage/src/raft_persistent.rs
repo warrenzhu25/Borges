@@ -49,11 +49,33 @@ pub const MAX_RAFT_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const LOG_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_log_meta");
 const LOG_ENTRIES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_entries");
 const SM_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_sm");
+const SM_TOPICS_TABLE: TableDefinition<&str, i32> = TableDefinition::new("raft_sm_topics");
+const SM_PARTITIONS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("raft_sm_partitions");
+const SM_OFFSETS_TABLE: TableDefinition<&str, i64> = TableDefinition::new("raft_sm_offsets");
+const SM_BROKERS_TABLE: TableDefinition<i32, &[u8]> = TableDefinition::new("raft_sm_brokers");
 
 const KEY_VOTE: &str = "vote";
 const KEY_LAST_PURGED: &str = "last_purged";
 const KEY_SM_STATE: &str = "sm_state";
+const KEY_SM_HEADER: &str = "sm_header";
 const KEY_SNAP_META: &str = "snap_meta";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SmHeader {
+    last_applied: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
+    next_streamset_id: u64,
+    recent_commit_ids: std::collections::VecDeque<String>,
+}
+
+struct SmDelta {
+    header_bytes: Vec<u8>,
+    topics: Vec<(String, i32)>,
+    partitions: Vec<(String, Vec<u8>)>,
+    offsets: Vec<(String, i64)>,
+    brokers: Vec<(i32, Vec<u8>)>,
+}
 
 fn io_err(
     subject: ErrorSubject<NodeId>,
@@ -398,16 +420,51 @@ impl RedbRaftStateMachine {
         txn.set_durability(Durability::Immediate);
         {
             let _ = txn.open_table(SM_TABLE)?;
+            let _ = txn.open_table(SM_TOPICS_TABLE)?;
+            let _ = txn.open_table(SM_PARTITIONS_TABLE)?;
+            let _ = txn.open_table(SM_OFFSETS_TABLE)?;
+            let _ = txn.open_table(SM_BROKERS_TABLE)?;
         }
         txn.commit()?;
 
-        // Load persisted state on startup (atomic state + last_applied + last_membership).
+        // Load persisted state on startup from normalized O(1) tables (falling back to
+        // legacy monolithic `sm_state` if upgrading from an older database).
         let state = {
             let rtxn = db.begin_read()?;
             let tbl = rtxn.open_table(SM_TABLE)?;
-            match tbl.get(KEY_SM_STATE)? {
-                Some(v) => serde_json::from_slice::<MetaStateData>(v.value())?,
-                None => MetaStateData::default(),
+            if let Some(v) = tbl.get(KEY_SM_HEADER)? {
+                let hdr: SmHeader = serde_json::from_slice(v.value())?;
+                let mut data = MetaStateData {
+                    last_applied: hdr.last_applied,
+                    last_membership: hdr.last_membership,
+                    next_streamset_id: hdr.next_streamset_id,
+                    recent_commit_ids: hdr.recent_commit_ids,
+                    ..Default::default()
+                };
+                for entry in rtxn.open_table(SM_TOPICS_TABLE)?.iter()? {
+                    let (k, v) = entry?;
+                    data.topics.insert(k.value().to_string(), v.value());
+                }
+                for entry in rtxn.open_table(SM_PARTITIONS_TABLE)?.iter()? {
+                    let (k, v) = entry?;
+                    let pm: PartitionMeta = serde_json::from_slice(v.value())?;
+                    data.partitions.insert(k.value().to_string(), pm);
+                }
+                for entry in rtxn.open_table(SM_OFFSETS_TABLE)?.iter()? {
+                    let (k, v) = entry?;
+                    data.consumer_offsets
+                        .insert(k.value().to_string(), v.value());
+                }
+                for entry in rtxn.open_table(SM_BROKERS_TABLE)?.iter()? {
+                    let (k, v) = entry?;
+                    let bi: BrokerInfo = serde_json::from_slice(v.value())?;
+                    data.brokers.insert(k.value(), bi);
+                }
+                data
+            } else if let Some(v) = tbl.get(KEY_SM_STATE)? {
+                serde_json::from_slice::<MetaStateData>(v.value())?
+            } else {
+                MetaStateData::default()
             }
         };
 
@@ -458,10 +515,9 @@ impl RedbRaftStateMachine {
         self.state.read().unwrap().clone()
     }
 
-    async fn persist_state_and_optional_snapshot(
+    async fn persist_delta(
         db: Arc<Database>,
-        state_bytes: Vec<u8>,
-        snap_meta_bytes: Option<Vec<u8>>,
+        delta: SmDelta,
     ) -> std::result::Result<(), StorageError<NodeId>> {
         tokio::task::spawn_blocking(move || {
             let mut txn = db
@@ -469,14 +525,178 @@ impl RedbRaftStateMachine {
                 .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
             txn.set_durability(Durability::Immediate);
             {
-                let mut tbl = txn
+                let mut meta = txn
                     .open_table(SM_TABLE)
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                tbl.insert(KEY_SM_STATE, state_bytes.as_slice())
+                meta.insert(KEY_SM_HEADER, delta.header_bytes.as_slice())
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                if let Some(ref sm) = snap_meta_bytes {
-                    tbl.insert(KEY_SNAP_META, sm.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+
+                if !delta.topics.is_empty() {
+                    let mut tbl = txn
+                        .open_table(SM_TOPICS_TABLE)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for (k, v) in delta.topics {
+                        tbl.insert(k.as_str(), v)
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
+                }
+                if !delta.partitions.is_empty() {
+                    let mut tbl = txn
+                        .open_table(SM_PARTITIONS_TABLE)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for (k, v) in delta.partitions {
+                        tbl.insert(k.as_str(), v.as_slice())
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
+                }
+                if !delta.offsets.is_empty() {
+                    let mut tbl = txn
+                        .open_table(SM_OFFSETS_TABLE)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for (k, v) in delta.offsets {
+                        tbl.insert(k.as_str(), v)
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
+                }
+                if !delta.brokers.is_empty() {
+                    let mut tbl = txn
+                        .open_table(SM_BROKERS_TABLE)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for (k, v) in delta.brokers {
+                        tbl.insert(k, v.as_slice())
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
+                }
+            }
+            txn.commit()
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?
+    }
+
+    async fn persist_full_snapshot_state(
+        db: Arc<Database>,
+        data: MetaStateData,
+        snap_meta_bytes: Vec<u8>,
+    ) -> std::result::Result<(), StorageError<NodeId>> {
+        let header_bytes = serde_json::to_vec(&SmHeader {
+            last_applied: data.last_applied,
+            last_membership: data.last_membership,
+            next_streamset_id: data.next_streamset_id,
+            recent_commit_ids: data.recent_commit_ids,
+        })
+        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+        let partitions: Vec<(String, Vec<u8>)> = data
+            .partitions
+            .into_iter()
+            .map(|(k, v)| {
+                serde_json::to_vec(&v)
+                    .map(|b| (k, b))
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let brokers: Vec<(i32, Vec<u8>)> = data
+            .brokers
+            .into_iter()
+            .map(|(k, v)| {
+                serde_json::to_vec(&v)
+                    .map(|b| (k, b))
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let topics: Vec<(String, i32)> = data.topics.into_iter().collect();
+        let offsets: Vec<(String, i64)> = data.consumer_offsets.into_iter().collect();
+
+        tokio::task::spawn_blocking(move || {
+            let mut txn = db
+                .begin_write()
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut meta = txn
+                    .open_table(SM_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                meta.insert(KEY_SM_HEADER, header_bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                meta.insert(KEY_SNAP_META, snap_meta_bytes.as_slice())
+                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+
+                let mut t_tbl = txn
+                    .open_table(SM_TOPICS_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                let old_t: Vec<String> = t_tbl
+                    .iter()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+                    .collect();
+                for k in old_t {
+                    t_tbl
+                        .remove(k.as_str())
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+                for (k, v) in topics {
+                    t_tbl
+                        .insert(k.as_str(), v)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+
+                let mut p_tbl = txn
+                    .open_table(SM_PARTITIONS_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                let old_p: Vec<String> = p_tbl
+                    .iter()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+                    .collect();
+                for k in old_p {
+                    p_tbl
+                        .remove(k.as_str())
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+                for (k, v) in partitions {
+                    p_tbl
+                        .insert(k.as_str(), v.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+
+                let mut o_tbl = txn
+                    .open_table(SM_OFFSETS_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                let old_o: Vec<String> = o_tbl
+                    .iter()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+                    .collect();
+                for k in old_o {
+                    o_tbl
+                        .remove(k.as_str())
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+                for (k, v) in offsets {
+                    o_tbl
+                        .insert(k.as_str(), v)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+
+                let mut b_tbl = txn
+                    .open_table(SM_BROKERS_TABLE)
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                let old_b: Vec<i32> = b_tbl
+                    .iter()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
+                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
+                    .collect();
+                for k in old_b {
+                    b_tbl
+                        .remove(k)
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                }
+                for (k, v) in brokers {
+                    b_tbl
+                        .insert(k, v.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
                 }
             }
             txn.commit()
@@ -569,25 +789,129 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let (resps, state_bytes) = {
+        let (resps, delta) = {
             let mut g = self.state.write().unwrap();
             let mut resps = Vec::new();
+            let mut dirty_topics = std::collections::HashSet::<String>::new();
+            let mut dirty_partitions = std::collections::HashSet::<String>::new();
+            let mut dirty_offsets = std::collections::HashSet::<String>::new();
+            let mut dirty_brokers = std::collections::HashSet::<i32>::new();
+            let mut all_partitions_dirty = false;
+
             for entry in entries {
                 g.last_applied = Some(entry.log_id);
                 match entry.payload {
                     EntryPayload::Blank => resps.push(MetaResponse::Unit),
-                    EntryPayload::Normal(cmd) => resps.push(g.apply(cmd)),
+                    EntryPayload::Normal(cmd) => {
+                        match &cmd {
+                            MetaCommand::RegisterBroker(info) => {
+                                dirty_brokers.insert(info.broker_id);
+                                all_partitions_dirty = true;
+                            }
+                            MetaCommand::MarkBrokerDead { broker_id, .. }
+                            | MetaCommand::DrainBroker { broker_id, .. } => {
+                                dirty_brokers.insert(*broker_id);
+                                all_partitions_dirty = true;
+                            }
+                            MetaCommand::RebalancePartitions => {
+                                all_partitions_dirty = true;
+                            }
+                            MetaCommand::CreateTopic {
+                                topic,
+                                num_partitions,
+                            } => {
+                                dirty_topics.insert(topic.clone());
+                                for pid in 0..(*num_partitions).max(1) {
+                                    dirty_partitions.insert(MetaStateData::part_key(topic, pid));
+                                }
+                            }
+                            MetaCommand::AcquirePartitionLease { topic, partition } => {
+                                dirty_partitions.insert(MetaStateData::part_key(topic, *partition));
+                            }
+                            MetaCommand::CommitStreamset { commits, .. } => {
+                                for c in commits {
+                                    dirty_partitions
+                                        .insert(MetaStateData::part_key(&c.topic, c.partition));
+                                }
+                            }
+                            MetaCommand::NextStreamsetId => {}
+                            MetaCommand::CommitConsumerOffset {
+                                group_id,
+                                topic,
+                                partition,
+                                ..
+                            } => {
+                                dirty_offsets
+                                    .insert(MetaStateData::offset_key(group_id, topic, *partition));
+                            }
+                        }
+                        resps.push(g.apply(cmd));
+                    }
                     EntryPayload::Membership(mem) => {
                         g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
                         resps.push(MetaResponse::Unit);
                     }
                 }
             }
-            let bytes = serde_json::to_vec(&*g)
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-            (resps, bytes)
+
+            let header_bytes = serde_json::to_vec(&SmHeader {
+                last_applied: g.last_applied,
+                last_membership: g.last_membership.clone(),
+                next_streamset_id: g.next_streamset_id,
+                recent_commit_ids: g.recent_commit_ids.clone(),
+            })
+            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+
+            let topics: Vec<(String, i32)> = dirty_topics
+                .into_iter()
+                .filter_map(|k| g.topics.get(&k).map(|&v| (k, v)))
+                .collect();
+            let partitions: Vec<(String, Vec<u8>)> = if all_partitions_dirty {
+                g.partitions
+                    .iter()
+                    .map(|(k, v)| {
+                        serde_json::to_vec(v)
+                            .map(|b| (k.clone(), b))
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
+                    })
+                    .collect::<std::result::Result<_, _>>()?
+            } else {
+                dirty_partitions
+                    .into_iter()
+                    .filter_map(|k| g.partitions.get(&k).map(|v| (k, v)))
+                    .map(|(k, v)| {
+                        serde_json::to_vec(v)
+                            .map(|b| (k, b))
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
+                    })
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            let offsets: Vec<(String, i64)> = dirty_offsets
+                .into_iter()
+                .filter_map(|k| g.consumer_offsets.get(&k).map(|&v| (k, v)))
+                .collect();
+            let brokers: Vec<(i32, Vec<u8>)> = dirty_brokers
+                .into_iter()
+                .filter_map(|k| g.brokers.get(&k).map(|v| (k, v)))
+                .map(|(k, v)| {
+                    serde_json::to_vec(v)
+                        .map(|b| (k, b))
+                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
+                })
+                .collect::<std::result::Result<_, _>>()?;
+
+            (
+                resps,
+                SmDelta {
+                    header_bytes,
+                    topics,
+                    partitions,
+                    offsets,
+                    brokers,
+                },
+            )
         };
-        Self::persist_state_and_optional_snapshot(Arc::clone(&self.db), state_bytes, None).await?;
+        Self::persist_delta(Arc::clone(&self.db), delta).await?;
         Ok(resps)
     }
 
@@ -611,8 +935,6 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
         data.last_applied = meta.last_log_id;
         data.last_membership = meta.last_membership.clone();
-        let state_bytes = serde_json::to_vec(&data)
-            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
         let snap_meta_bytes = serde_json::to_vec(meta)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
 
@@ -632,12 +954,8 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         .await
         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))??;
 
-        Self::persist_state_and_optional_snapshot(
-            Arc::clone(&self.db),
-            state_bytes,
-            Some(snap_meta_bytes),
-        )
-        .await?;
+        Self::persist_full_snapshot_state(Arc::clone(&self.db), data.clone(), snap_meta_bytes)
+            .await?;
         *self.state.write().unwrap() = data;
         Ok(())
     }
@@ -821,6 +1139,69 @@ pub async fn serve_raft_rpc_full(
     serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats).await
 }
 
+/// Lightweight persistent TCP keep-alive pool for internal Raft & controller RPCs.
+/// Eliminates per-RPC TCP 3-way handshake overhead while transparently reconnecting
+/// on stale/reset sockets.
+#[derive(Clone, Default)]
+struct RpcConnPool {
+    idle: Arc<std::sync::Mutex<HashMap<String, Vec<TcpStream>>>>,
+}
+
+impl RpcConnPool {
+    async fn call(&self, addr: &str, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
+        let pooled = {
+            let mut g = self.idle.lock().unwrap();
+            g.get_mut(addr).and_then(Vec::pop)
+        };
+        if let Some(mut stream) = pooled {
+            let attempt = tokio::time::timeout(timeout, async {
+                write_framed_json(&mut stream, req).await?;
+                read_framed_json(&mut stream).await
+            })
+            .await;
+            if let Ok(Ok(resp)) = attempt
+                && !matches!(
+                    resp,
+                    RaftRpcResp::AppendEntries(Err(_))
+                        | RaftRpcResp::Vote(Err(_))
+                        | RaftRpcResp::InstallSnapshot(Err(_))
+                )
+            {
+                self.return_conn(addr, stream);
+                return Ok(resp);
+            }
+            // Pooled socket closed or stale peer returned a Raft error; reconnect below.
+        }
+        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("RPC connect timeout to {addr}"))??;
+        let _ = stream.set_nodelay(true);
+        let resp = tokio::time::timeout(timeout, async {
+            write_framed_json(&mut stream, req).await?;
+            read_framed_json(&mut stream).await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC timeout to {addr}"))??;
+        if !matches!(
+            resp,
+            RaftRpcResp::AppendEntries(Err(_))
+                | RaftRpcResp::Vote(Err(_))
+                | RaftRpcResp::InstallSnapshot(Err(_))
+        ) {
+            self.return_conn(addr, stream);
+        }
+        Ok(resp)
+    }
+
+    fn return_conn(&self, addr: &str, stream: TcpStream) {
+        let mut g = self.idle.lock().unwrap();
+        let vec = g.entry(addr.to_string()).or_default();
+        if vec.len() < 4 {
+            vec.push(stream);
+        }
+    }
+}
+
 async fn serve_raft_rpc_inner(
     listener: TcpListener,
     raft: Raft<TypeConfig>,
@@ -837,72 +1218,92 @@ async fn serve_raft_rpc_inner(
         let hb = heartbeats.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
-                let req: RaftRpcReq =
-                    tokio::time::timeout(Duration::from_secs(15), read_framed_json(&mut stream))
-                        .await??;
-                let resp = match req {
-                    RaftRpcReq::AppendEntries { token, req } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else {
-                            RaftRpcResp::AppendEntries(raft.append_entries(req).await)
-                        }
-                    }
-                    RaftRpcReq::Vote { token, req } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else {
-                            RaftRpcResp::Vote(raft.vote(req).await)
-                        }
-                    }
-                    RaftRpcReq::InstallSnapshot { token, req } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else {
-                            RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
-                        }
-                    }
-                    RaftRpcReq::ClientWrite { token, cmd } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else {
-                            match raft.client_write(cmd).await {
-                                Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
-                                Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
+                // Persistent keep-alive loop: serves multiple framed RPCs per TCP connection
+                // and exits cleanly on peer EOF or 60s idle timeout.
+                loop {
+                    let req: RaftRpcReq = match tokio::time::timeout(
+                        Duration::from_secs(60),
+                        read_framed_json(&mut stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) | Err(_) => break,
+                    };
+                    let resp = match req {
+                        RaftRpcReq::AppendEntries { token, req } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                RaftRpcResp::AppendEntries(raft.append_entries(req).await)
                             }
                         }
-                    }
-                    RaftRpcReq::Heartbeat {
-                        token,
-                        broker_id,
-                        incarnation_id,
-                    } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else {
-                            // Verify Raft leader still holds quorum before renewing broker lease.
-                            match raft.ensure_linearizable().await {
-                                Ok(_) => {
-                                    hb.record(broker_id, incarnation_id);
-                                    RaftRpcResp::Heartbeat(Ok(()))
+                        RaftRpcReq::Vote { token, req } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                RaftRpcResp::Vote(raft.vote(req).await)
+                            }
+                        }
+                        RaftRpcReq::InstallSnapshot { token, req } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
+                            }
+                        }
+                        RaftRpcReq::ClientWrite { token, cmd } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                match raft.client_write(cmd).await {
+                                    Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
+                                    Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
                                 }
-                                Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
                             }
                         }
-                    }
-                    RaftRpcReq::GetState { token } => {
-                        if token != expected_token {
-                            RaftRpcResp::Unauthorized
-                        } else if let Some(ref sm) = sm {
-                            RaftRpcResp::State(Ok(sm.snapshot_data()))
-                        } else {
-                            RaftRpcResp::State(Err(
-                                "state snapshots disabled on this Raft RPC listener".to_string(),
-                            ))
+                        RaftRpcReq::Heartbeat {
+                            token,
+                            broker_id,
+                            incarnation_id,
+                        } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                // Verify Raft leader still holds quorum before renewing broker lease.
+                                match raft.ensure_linearizable().await {
+                                    Ok(_) => {
+                                        hb.record(broker_id, incarnation_id);
+                                        RaftRpcResp::Heartbeat(Ok(()))
+                                    }
+                                    Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
+                                }
+                            }
                         }
+                        RaftRpcReq::GetState { token } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else if let Some(ref sm) = sm {
+                                RaftRpcResp::State(Ok(sm.snapshot_data()))
+                            } else {
+                                RaftRpcResp::State(Err(
+                                    "state snapshots disabled on this Raft RPC listener"
+                                        .to_string(),
+                                ))
+                            }
+                        }
+                    };
+                    let is_fatal = matches!(
+                        resp,
+                        RaftRpcResp::AppendEntries(Err(RaftError::Fatal(_)))
+                            | RaftRpcResp::Vote(Err(RaftError::Fatal(_)))
+                            | RaftRpcResp::InstallSnapshot(Err(RaftError::Fatal(_)))
+                    );
+                    write_framed_json(&mut stream, &resp).await?;
+                    if is_fatal {
+                        break;
                     }
-                };
-                write_framed_json(&mut stream, &resp).await?;
+                }
                 Ok(())
             }
             .await;
@@ -937,6 +1338,7 @@ pub struct NetworkRaftMetaStore {
     local_lease_until: Arc<RwLock<Instant>>,
     local_lease_ttl: Duration,
     leader_lease_ttl: Duration,
+    pool: RpcConnPool,
 }
 
 impl NetworkRaftMetaStore {
@@ -964,6 +1366,7 @@ impl NetworkRaftMetaStore {
             local_lease_until: Arc::new(RwLock::new(Instant::now() + local_lease_ttl)),
             local_lease_ttl,
             leader_lease_ttl,
+            pool: RpcConnPool::default(),
         }
     }
 
@@ -996,14 +1399,7 @@ impl NetworkRaftMetaStore {
             token: self.auth_token.clone(),
             cmd,
         };
-        let resp: RaftRpcResp = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut stream = TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
-            write_framed_json(&mut stream, &req).await?;
-            read_framed_json(&mut stream).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("raft write forward timeout to {addr}"))??;
+        let resp: RaftRpcResp = self.pool.call(addr, &req, Duration::from_secs(5)).await?;
         match resp {
             RaftRpcResp::ClientWrite(Ok(r)) => Ok(r),
             RaftRpcResp::ClientWrite(Err(e)) => anyhow::bail!("forwarded raft write failed: {e}"),
@@ -1095,14 +1491,7 @@ impl NetworkRaftMetaStore {
                 broker_id: self.broker_id,
                 incarnation_id: self.incarnation_id,
             };
-            let resp: RaftRpcResp = tokio::time::timeout(Duration::from_secs(2), async {
-                let mut stream = TcpStream::connect(addr).await?;
-                let _ = stream.set_nodelay(true);
-                write_framed_json(&mut stream, &req).await?;
-                read_framed_json(&mut stream).await
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("heartbeat RPC timeout to {addr}"))??;
+            let resp: RaftRpcResp = self.pool.call(addr, &req, Duration::from_secs(2)).await?;
             match resp {
                 RaftRpcResp::Heartbeat(Ok(())) => {}
                 RaftRpcResp::Heartbeat(Err(e)) => anyhow::bail!("heartbeat rejected: {e}"),
@@ -1295,6 +1684,7 @@ pub struct StatelessClusterMetaStore {
     cache: Arc<RwLock<MetaStateData>>,
     local_lease_until: Arc<RwLock<Instant>>,
     local_lease_ttl: Duration,
+    pool: RpcConnPool,
 }
 
 impl StatelessClusterMetaStore {
@@ -1317,18 +1707,17 @@ impl StatelessClusterMetaStore {
             cache: Arc::new(RwLock::new(MetaStateData::default())),
             local_lease_until: Arc::new(RwLock::new(Instant::now())),
             local_lease_ttl,
+            pool: RpcConnPool::default(),
         })
     }
 
-    async fn rpc_call(addr: &str, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
-        tokio::time::timeout(timeout, async {
-            let mut stream = TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
-            write_framed_json(&mut stream, req).await?;
-            read_framed_json(&mut stream).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("controller RPC timeout to {addr}"))?
+    async fn rpc_call(
+        &self,
+        addr: &str,
+        req: &RaftRpcReq,
+        timeout: Duration,
+    ) -> Result<RaftRpcResp> {
+        self.pool.call(addr, req, timeout).await
     }
 
     /// Sends a Raft metadata write to the cached leader, transparently failing over
@@ -1345,7 +1734,7 @@ impl StatelessClusterMetaStore {
                     token: self.auth_token.clone(),
                     cmd: cmd.clone(),
                 };
-                match Self::rpc_call(addr, &req, Duration::from_secs(5)).await {
+                match self.rpc_call(addr, &req, Duration::from_secs(5)).await {
                     Ok(RaftRpcResp::ClientWrite(Ok(resp))) => {
                         self.leader_idx.store(idx, Ordering::Relaxed);
                         return Ok(resp);
@@ -1382,7 +1771,7 @@ impl StatelessClusterMetaStore {
             let req = RaftRpcReq::GetState {
                 token: self.auth_token.clone(),
             };
-            match Self::rpc_call(addr, &req, Duration::from_secs(3)).await {
+            match self.rpc_call(addr, &req, Duration::from_secs(3)).await {
                 Ok(RaftRpcResp::State(Ok(state))) => {
                     *self.cache.write().unwrap() = state;
                     return Ok(());
@@ -1469,7 +1858,7 @@ impl StatelessClusterMetaStore {
                 broker_id: self.broker_id,
                 incarnation_id: self.incarnation_id,
             };
-            match Self::rpc_call(addr, &req, Duration::from_secs(2)).await {
+            match self.rpc_call(addr, &req, Duration::from_secs(2)).await {
                 Ok(RaftRpcResp::Heartbeat(Ok(()))) => {
                     self.leader_idx.store(idx, Ordering::Relaxed);
                     renewed = true;
@@ -1659,12 +2048,14 @@ impl ClusterMeta for StatelessClusterMetaStore {
 #[derive(Clone)]
 pub struct TcpRaftNetworkFactory {
     auth_token: String,
+    pool: RpcConnPool,
 }
 
 impl TcpRaftNetworkFactory {
     pub fn new(auth_token: impl Into<String>) -> Self {
         Self {
             auth_token: auth_token.into(),
+            pool: RpcConnPool::default(),
         }
     }
 }
@@ -1672,18 +2063,12 @@ impl TcpRaftNetworkFactory {
 pub struct TcpRaftNetwork {
     addr: String,
     auth_token: String,
+    pool: RpcConnPool,
 }
 
 impl TcpRaftNetwork {
     async fn call(&self, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
-        tokio::time::timeout(timeout, async {
-            let mut stream = TcpStream::connect(&self.addr).await?;
-            let _ = stream.set_nodelay(true);
-            write_framed_json(&mut stream, req).await?;
-            read_framed_json(&mut stream).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("raft RPC timeout to {}", self.addr))?
+        self.pool.call(&self.addr, req, timeout).await
     }
 }
 
@@ -1694,6 +2079,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpRaftNetworkFactory {
         TcpRaftNetwork {
             addr: node.addr.clone(),
             auth_token: self.auth_token.clone(),
+            pool: self.pool.clone(),
         }
     }
 }

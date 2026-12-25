@@ -5,8 +5,8 @@
 //! S3 PUT calls and enabling zero-data-movement broker failover.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -110,26 +110,51 @@ async fn flusher_loop(
 ) {
     let mut pending: Vec<PendingBatch> = Vec::new();
     let mut pending_bytes = 0usize;
+    let mut has_sync_waiter = false;
     let sem = Arc::new(Semaphore::new(max_in_flight));
     let mut ticker = tokio::time::interval(flush_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Short group-commit coalescing deadline for Mode A (`--sync-s3-acks`) callers so
+    // latency-sensitive writes don't sit idle waiting for the full 25ms/250ms ticker.
+    let mut sync_deadline: Option<tokio::time::Instant> = None;
+    let sync_coalesce_window = flush_interval.min(Duration::from_millis(2));
+    let sync_flush_bytes = max_bytes.min(256 * 1024);
 
     loop {
+        let sync_sleep = async {
+            match sync_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             maybe_cmd = rx.recv() => {
                 match maybe_cmd {
                     Some(FlusherCmd::Enqueue(batch)) => {
+                        if batch.ack.is_some() {
+                            has_sync_waiter = true;
+                            if sync_deadline.is_none() {
+                                sync_deadline = Some(tokio::time::Instant::now() + sync_coalesce_window);
+                            }
+                        }
                         pending_bytes += batch.payload.len();
                         pending.push(batch);
                         // Adaptive Streamset coalescing: if an upload permit is free at
-                        // `max_bytes`, flush immediately; if S3 is momentarily saturated,
+                        // threshold, flush immediately; if S3 is momentarily saturated,
                         // keep coalescing up to `8 * max_bytes` into a larger object instead
                         // of stalling `rx` and backpressuring PartitionActors.
                         let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
-                        if pending_bytes >= max_bytes {
+                        let trigger_bytes = if has_sync_waiter {
+                            sync_flush_bytes
+                        } else {
+                            max_bytes
+                        };
+                        if pending_bytes >= trigger_bytes || (has_sync_waiter && pending.len() >= 16) {
                             if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                                 let batches = std::mem::take(&mut pending);
                                 pending_bytes = 0;
+                                has_sync_waiter = false;
+                                sync_deadline = None;
                                 spawn_upload_with_permit(
                                     Arc::clone(&store),
                                     Arc::clone(&meta),
@@ -139,6 +164,8 @@ async fn flusher_loop(
                             } else if pending_bytes >= hard_cap {
                                 let batches = std::mem::take(&mut pending);
                                 pending_bytes = 0;
+                                has_sync_waiter = false;
+                                sync_deadline = None;
                                 spawn_upload(
                                     Arc::clone(&store),
                                     Arc::clone(&meta),
@@ -152,6 +179,8 @@ async fn flusher_loop(
                     Some(FlusherCmd::FlushNow(reply)) => {
                         let batches = std::mem::take(&mut pending);
                         pending_bytes = 0;
+                        has_sync_waiter = false;
+                        sync_deadline = None;
                         // Wait for any in-flight background uploads to finish first, then flush remaining.
                         let res = if !batches.is_empty() {
                             flush_batches(&store, &meta, batches).await
@@ -175,10 +204,21 @@ async fn flusher_loop(
                     }
                 }
             }
+            _ = sync_sleep => {
+                sync_deadline = None;
+                if !pending.is_empty() {
+                    let batches = std::mem::take(&mut pending);
+                    pending_bytes = 0;
+                    has_sync_waiter = false;
+                    spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
+                }
+            }
             _ = ticker.tick() => {
                 if !pending.is_empty() {
                     let batches = std::mem::take(&mut pending);
                     pending_bytes = 0;
+                    has_sync_waiter = false;
+                    sync_deadline = None;
                     spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
                 }
             }
@@ -213,6 +253,23 @@ async fn spawn_upload(
     spawn_upload_with_permit(store, meta, permit, batches);
 }
 
+fn next_local_streamset_key() -> String {
+    static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+    static LOCAL_SEQ: AtomicU64 = AtomicU64::new(1);
+    let proc_id = *PROCESS_NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let pid = std::process::id() as u64;
+        nanos ^ (pid.rotate_left(32))
+    });
+    let seq = LOCAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    format!("streamsets/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst")
+}
+
 /// Groups pending batches by `(topic, partition)` so each partition's records
 /// are contiguous inside the immutable Streamset object, writes ONE object to
 /// `ObjectStore`, and commits all segment entries atomically to `MetaStore`.
@@ -238,12 +295,9 @@ async fn flush_batches(
             .push(b);
     }
 
-    let seg_id = meta.next_streamset_id()?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos());
-    // Globally unique immutable key prevents zombie brokers from overwriting committed objects.
-    let object_key = format!("streamsets/seg-{seg_id:016x}-{nonce:032x}.bst");
+    // Globally unique locally generated object key eliminates an entire Raft consensus
+    // round-trip (`NextStreamsetId`) on every flush while preventing zombie overwrites.
+    let object_key = next_local_streamset_key();
     let mut buf = BytesMut::with_capacity(total_expected_bytes);
     let mut commits = Vec::with_capacity(grouped.len());
     let mut acks: Vec<oneshot::Sender<Result<()>>> = Vec::new();
