@@ -16,20 +16,24 @@ use coordinator::{GroupCoordinator, select_group_coordinator};
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
-    CreateTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse, FetchRequest,
-    FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, HeartbeatRequest,
+    CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest,
+    DescribeConfigsResponse, DescribeGroupsRequest, DescribeGroupsResponse, FetchRequest,
+    FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, GroupId, HeartbeatRequest,
     HeartbeatResponse, InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest,
-    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListOffsetsRequest,
-    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
-    ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
+    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest,
+    ListGroupsResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
+    OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
+    ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_topics_response::CreatableTopicResult,
+    delete_topics_response::DeletableTopicResult,
     describe_configs_response::DescribeConfigsResult,
+    describe_groups_response::{DescribedGroup, DescribedGroupMember},
     fetch_response::{FetchableTopicResponse, PartitionData as FetchPartitionData},
     find_coordinator_response::Coordinator,
     join_group_response::JoinGroupResponseMember,
     leave_group_response::MemberResponse,
+    list_groups_response::ListedGroup,
     list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse},
     metadata_response::{MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic},
     offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic},
@@ -256,6 +260,18 @@ async fn dispatch_request(
                     .with_min_version(0)
                     .with_max_version(7),
                 ApiVersion::default()
+                    .with_api_key(ApiKey::DeleteTopics as i16)
+                    .with_min_version(0)
+                    .with_max_version(6),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::DescribeGroups as i16)
+                    .with_min_version(0)
+                    .with_max_version(5),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::ListGroups as i16)
+                    .with_min_version(0)
+                    .with_max_version(5),
+                ApiVersion::default()
                     .with_api_key(ApiKey::OffsetCommit as i16)
                     .with_min_version(0)
                     .with_max_version(8),
@@ -450,6 +466,94 @@ async fn dispatch_request(
                 );
             }
             let resp = CreateTopicsResponse::default().with_topics(results);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::DeleteTopics => {
+            let req = DeleteTopicsRequest::decode(body, api_version)?;
+            let mut names: Vec<String> =
+                req.topic_names.into_iter().map(|t| t.to_string()).collect();
+            for state in req.topics {
+                if let Some(n) = state.name {
+                    names.push(n.to_string());
+                }
+            }
+            let mut results = Vec::with_capacity(names.len());
+            for name in names {
+                let existed = storage
+                    .delete_topic(&name, std::time::Duration::from_secs(300))
+                    .await;
+                results.push(
+                    DeletableTopicResult::default()
+                        .with_name(Some(TopicName(StrBytes::from_string(name))))
+                        .with_error_code(if existed { 0 } else { 3 }), // UNKNOWN_TOPIC_OR_PARTITION
+                );
+            }
+            let resp = DeleteTopicsResponse::default().with_responses(results);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::ListGroups => {
+            let _req = ListGroupsRequest::decode(body, api_version)?;
+            let groups = coordinator.list_groups().await;
+            let listed = groups
+                .into_iter()
+                .map(|(gid, state)| {
+                    ListedGroup::default()
+                        .with_group_id(GroupId(StrBytes::from_string(gid)))
+                        .with_protocol_type(StrBytes::from_static_str("consumer"))
+                        .with_group_state(StrBytes::from_string(state))
+                })
+                .collect();
+            let resp = ListGroupsResponse::default()
+                .with_error_code(0)
+                .with_groups(listed);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::DescribeGroups => {
+            let req = DescribeGroupsRequest::decode(body, api_version)?;
+            let mut described = Vec::with_capacity(req.groups.len());
+            for gid in req.groups {
+                let gid_str = gid.as_str();
+                if !is_group_coordinator(cluster, gid_str) {
+                    coordinator.evict_group(gid_str).await;
+                    described.push(
+                        DescribedGroup::default()
+                            .with_group_id(gid)
+                            .with_error_code(16), // NOT_COORDINATOR
+                    );
+                    continue;
+                }
+                match coordinator.describe_group(gid_str).await {
+                    Some((state, proto, members)) => {
+                        let out_members = members
+                            .into_iter()
+                            .map(|m| {
+                                DescribedGroupMember::default()
+                                    .with_member_id(StrBytes::from_string(m.member_id))
+                                    .with_member_metadata(m.protocol_metadata)
+                                    .with_member_assignment(m.assignment)
+                            })
+                            .collect();
+                        described.push(
+                            DescribedGroup::default()
+                                .with_group_id(gid)
+                                .with_error_code(0)
+                                .with_group_state(StrBytes::from_string(state))
+                                .with_protocol_type(StrBytes::from_static_str("consumer"))
+                                .with_protocol_data(StrBytes::from_string(proto))
+                                .with_members(out_members),
+                        );
+                    }
+                    None => {
+                        described.push(
+                            DescribedGroup::default()
+                                .with_group_id(gid)
+                                .with_error_code(0)
+                                .with_group_state(StrBytes::from_static_str("Dead")),
+                        );
+                    }
+                }
+            }
+            let resp = DescribeGroupsResponse::default().with_groups(described);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Produce => {
@@ -2162,6 +2266,84 @@ mod tests {
 
         t1.abort();
         t2.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_topics_list_and_describe_groups_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-admin-apis-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?),
+        );
+        let srv = tokio::spawn(broker.serve(listener));
+        let mut s = TcpStream::connect(addr).await?;
+
+        // Create topic -> DeleteTopics returns 0 -> second DeleteTopics returns 3 (UNKNOWN_TOPIC).
+        let create_req = CreateTopicsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_topics_request::CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("ephemeral")))
+                .with_num_partitions(2)
+                .with_replication_factor(1),
+        ]);
+        let cr: CreateTopicsResponse =
+            round_trip(&mut s, ApiKey::CreateTopics, 5, 1, &create_req).await?;
+        assert_eq!(cr.topics[0].error_code, 0);
+
+        let del_req = DeleteTopicsRequest::default()
+            .with_topic_names(vec![TopicName(StrBytes::from_static_str("ephemeral"))]);
+        let dr1: DeleteTopicsResponse =
+            round_trip(&mut s, ApiKey::DeleteTopics, 5, 2, &del_req).await?;
+        assert_eq!(dr1.responses[0].error_code, 0);
+
+        let dr2: DeleteTopicsResponse =
+            round_trip(&mut s, ApiKey::DeleteTopics, 5, 3, &del_req).await?;
+        assert_eq!(dr2.responses[0].error_code, 3);
+
+        // JoinGroup -> ListGroups & DescribeGroups report the active Stable group.
+        let join_req = JoinGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_protocol_type(StrBytes::from_static_str("consumer"));
+        let jr: JoinGroupResponse = round_trip(&mut s, ApiKey::JoinGroup, 5, 4, &join_req).await?;
+        assert_eq!(jr.error_code, 0);
+
+        let lg: ListGroupsResponse = round_trip(
+            &mut s,
+            ApiKey::ListGroups,
+            4,
+            5,
+            &ListGroupsRequest::default(),
+        )
+        .await?;
+        assert_eq!(lg.error_code, 0);
+        assert!(
+            lg.groups
+                .iter()
+                .any(|g| g.group_id.as_str() == "analytics-cg")
+        );
+
+        let dg_req = DescribeGroupsRequest::default()
+            .with_groups(vec![GroupId(StrBytes::from_static_str("analytics-cg"))]);
+        let dg: DescribeGroupsResponse =
+            round_trip(&mut s, ApiKey::DescribeGroups, 5, 6, &dg_req).await?;
+        assert_eq!(dg.groups[0].error_code, 0);
+        assert_eq!(dg.groups[0].group_state.as_str(), "Stable");
+        assert_eq!(dg.groups[0].members.len(), 1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

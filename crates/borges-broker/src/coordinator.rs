@@ -193,6 +193,41 @@ impl GroupCoordinator {
     pub async fn evict_group(&self, group_id: &str) {
         self.groups.write().await.remove(group_id);
     }
+
+    /// Lists all active consumer groups currently coordinated by this broker.
+    pub async fn list_groups(&self) -> Vec<(String, String)> {
+        let groups = self.groups.read().await;
+        groups
+            .iter()
+            .map(|(gid, g)| {
+                let state = if g.members.is_empty() {
+                    "Empty"
+                } else {
+                    "Stable"
+                };
+                (gid.clone(), state.to_string())
+            })
+            .collect()
+    }
+
+    /// Returns a snapshot of a consumer group's state and members for `DescribeGroups`.
+    pub async fn describe_group(
+        &self,
+        group_id: &str,
+    ) -> Option<(String, String, Vec<MemberState>)> {
+        let groups = self.groups.read().await;
+        let g = groups.get(group_id)?;
+        let state = if g.members.is_empty() {
+            "Empty"
+        } else {
+            "Stable"
+        };
+        Some((
+            state.to_string(),
+            g.protocol_name.clone(),
+            g.members.values().cloned().collect(),
+        ))
+    }
 }
 
 #[cfg(test)]

@@ -61,6 +61,10 @@ pub enum MetaCommand {
         topic: String,
         num_partitions: i32,
     },
+    DeleteTopic {
+        topic: String,
+        delete_after_ms: u64,
+    },
     AcquirePartitionLease {
         topic: String,
         partition: i32,
@@ -315,6 +319,42 @@ impl MetaStateData {
                 } else {
                     MetaResponse::Bool(false)
                 }
+            }
+            MetaCommand::DeleteTopic {
+                topic,
+                delete_after_ms,
+            } => {
+                if self.topics.remove(&topic).is_none() {
+                    return MetaResponse::Bool(false);
+                }
+                let prefix = format!("{topic}:");
+                let mut candidate_keys = std::collections::HashSet::<String>::new();
+                self.partitions.retain(|k, meta| {
+                    if k.starts_with(&prefix) {
+                        for seg in &meta.segments {
+                            candidate_keys.insert(seg.object_key.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !candidate_keys.is_empty() {
+                    let mut live_keys = std::collections::HashSet::<&str>::new();
+                    for meta in self.partitions.values() {
+                        for seg in &meta.segments {
+                            live_keys.insert(seg.object_key.as_str());
+                        }
+                    }
+                    for obj_key in candidate_keys {
+                        if !live_keys.contains(obj_key.as_str()) {
+                            self.pending_gc_objects
+                                .entry(obj_key)
+                                .or_insert(delete_after_ms);
+                        }
+                    }
+                }
+                MetaResponse::Bool(true)
             }
             MetaCommand::AcquirePartitionLease { topic, partition } => {
                 let key = Self::part_key(&topic, partition);

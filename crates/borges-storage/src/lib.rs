@@ -1067,6 +1067,22 @@ impl StorageManager {
         true
     }
 
+    /// Deletes a topic from both `MetaStore` (tombstoning unreferenced Streamsets for GC)
+    /// and local in-memory partition actor handles. Returns `true` if the topic existed.
+    pub async fn delete_topic(&self, name: &str, gc_grace: Duration) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_millis() as u64);
+        let delete_after_ms = now_ms.saturating_add(gc_grace.as_millis() as u64);
+        let meta_removed = self
+            .meta_store
+            .as_ref()
+            .and_then(|m| m.delete_topic(name, delete_after_ms).ok())
+            .unwrap_or(false);
+        let local_removed = self.topics.write().await.remove(name).is_some();
+        meta_removed || local_removed
+    }
+
     pub async fn get_or_create_partition(
         &self,
         topic: &str,

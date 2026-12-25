@@ -67,6 +67,12 @@ pub trait MetaStore: Send + Sync {
     /// Creates a topic if absent. Returns `true` if newly created.
     fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool>;
 
+    /// Deletes a topic and all its partition metadata, scheduling any unreferenced
+    /// Streamset objects for GC after `delete_after_ms`. Returns `true` if the topic existed.
+    fn delete_topic(&self, _topic: &str, _delete_after_ms: u64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Lists all topics and their partition counts.
     fn list_topics(&self) -> Result<Vec<(String, i32)>>;
 

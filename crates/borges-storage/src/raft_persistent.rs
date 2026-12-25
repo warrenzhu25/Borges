@@ -74,7 +74,9 @@ struct SmHeader {
 struct SmDelta {
     header_bytes: Vec<u8>,
     topics: Vec<(String, i32)>,
+    deleted_topics: Vec<String>,
     partitions: Vec<(String, Vec<u8>)>,
+    deleted_partitions: Vec<String>,
     offsets: Vec<(String, i64)>,
     brokers: Vec<(i32, Vec<u8>)>,
 }
@@ -543,19 +545,27 @@ impl RedbRaftStateMachine {
                 meta.insert(KEY_SM_HEADER, delta.header_bytes.as_slice())
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
 
-                if !delta.topics.is_empty() {
+                if !delta.topics.is_empty() || !delta.deleted_topics.is_empty() {
                     let mut tbl = txn
                         .open_table(SM_TOPICS_TABLE)
                         .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for k in delta.deleted_topics {
+                        tbl.remove(k.as_str())
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
                     for (k, v) in delta.topics {
                         tbl.insert(k.as_str(), v)
                             .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
                     }
                 }
-                if !delta.partitions.is_empty() {
+                if !delta.partitions.is_empty() || !delta.deleted_partitions.is_empty() {
                     let mut tbl = txn
                         .open_table(SM_PARTITIONS_TABLE)
                         .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for k in delta.deleted_partitions {
+                        tbl.remove(k.as_str())
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
                     for (k, v) in delta.partitions {
                         tbl.insert(k.as_str(), v.as_slice())
                             .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
@@ -806,7 +816,9 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
             let mut g = self.state.write().unwrap();
             let mut resps = Vec::new();
             let mut dirty_topics = std::collections::HashSet::<String>::new();
+            let mut deleted_topics = std::collections::HashSet::<String>::new();
             let mut dirty_partitions = std::collections::HashSet::<String>::new();
+            let mut deleted_partitions = std::collections::HashSet::<String>::new();
             let mut dirty_offsets = std::collections::HashSet::<String>::new();
             let mut dirty_brokers = std::collections::HashSet::<i32>::new();
             let mut all_partitions_dirty = false;
@@ -833,9 +845,23 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                 topic,
                                 num_partitions,
                             } => {
+                                deleted_topics.remove(topic);
                                 dirty_topics.insert(topic.clone());
                                 for pid in 0..(*num_partitions).max(1) {
-                                    dirty_partitions.insert(MetaStateData::part_key(topic, pid));
+                                    let pk = MetaStateData::part_key(topic, pid);
+                                    deleted_partitions.remove(&pk);
+                                    dirty_partitions.insert(pk);
+                                }
+                            }
+                            MetaCommand::DeleteTopic { topic, .. } => {
+                                dirty_topics.remove(topic);
+                                deleted_topics.insert(topic.clone());
+                                let prefix = format!("{topic}:");
+                                for k in g.partitions.keys() {
+                                    if k.starts_with(&prefix) {
+                                        dirty_partitions.remove(k);
+                                        deleted_partitions.insert(k.clone());
+                                    }
                                 }
                             }
                             MetaCommand::AcquirePartitionLease { topic, partition } => {
@@ -926,7 +952,9 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 SmDelta {
                     header_bytes,
                     topics,
+                    deleted_topics: deleted_topics.into_iter().collect(),
                     partitions,
+                    deleted_partitions: deleted_partitions.into_iter().collect(),
                     offsets,
                     brokers,
                 },
@@ -1586,6 +1614,16 @@ impl MetaStore for NetworkRaftMetaStore {
         }
     }
 
+    fn delete_topic(&self, topic: &str, delete_after_ms: u64) -> Result<bool> {
+        match self.write_blocking(MetaCommand::DeleteTopic {
+            topic: topic.to_string(),
+            delete_after_ms,
+        })? {
+            MetaResponse::Bool(b) => Ok(b),
+            _ => anyhow::bail!("unexpected raft response for delete_topic"),
+        }
+    }
+
     fn list_topics(&self) -> Result<Vec<(String, i32)>> {
         Ok(self.sm.list_topics())
     }
@@ -1960,6 +1998,18 @@ impl MetaStore for StatelessClusterMetaStore {
         })? {
             MetaResponse::Bool(b) => b,
             _ => anyhow::bail!("unexpected controller response for create_topic"),
+        };
+        self.refresh_state_blocking();
+        Ok(res)
+    }
+
+    fn delete_topic(&self, topic: &str, delete_after_ms: u64) -> Result<bool> {
+        let res = match self.write_blocking(MetaCommand::DeleteTopic {
+            topic: topic.to_string(),
+            delete_after_ms,
+        })? {
+            MetaResponse::Bool(b) => b,
+            _ => anyhow::bail!("unexpected controller response for delete_topic"),
         };
         self.refresh_state_blocking();
         Ok(res)
