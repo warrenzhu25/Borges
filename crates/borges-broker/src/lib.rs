@@ -246,8 +246,16 @@ async fn dispatch_request(
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {
-            let _req = ApiVersionsRequest::decode(body, api_version)?;
-            let mut resp = ApiVersionsResponse::default().with_error_code(0);
+            // Per KIP-511, if a client probes with an unsupported ApiVersions version (e.g. v4+),
+            // reply with v0 + UNSUPPORTED_VERSION (35) and our supported api_keys so the client
+            // immediately negotiates down to v3 without closing the connection.
+            let unsupported = !(0..=3).contains(&api_version);
+            if !unsupported {
+                let _req = ApiVersionsRequest::decode(body, api_version)?;
+            }
+            let resp_version = if unsupported { 0 } else { api_version };
+            let mut resp =
+                ApiVersionsResponse::default().with_error_code(if unsupported { 35 } else { 0 });
             resp.api_keys = vec![
                 ApiVersion::default()
                     .with_api_key(ApiKey::Produce as i16)
@@ -322,7 +330,7 @@ async fn dispatch_request(
                     .with_min_version(0)
                     .with_max_version(4),
             ];
-            Ok(encode_response(correlation_id, api_version, &resp)?)
+            Ok(encode_response(correlation_id, resp_version, &resp)?)
         }
         ApiKey::InitProducerId => {
             static NEXT_PRODUCER_ID: AtomicI64 = AtomicI64::new(1);
@@ -2453,13 +2461,13 @@ mod tests {
         .await?;
         assert_eq!(r5.responses[0].partition_responses[0].error_code, 47);
 
-        // 6. Unsupported compression codec (Snappy=2) -> UNSUPPORTED_COMPRESSION_TYPE (76).
+        // 6. Unsupported compression codec (codec=5) -> UNSUPPORTED_COMPRESSION_TYPE (76).
         let r6: ProduceResponse = round_trip(
             &mut s,
             ApiKey::Produce,
             8,
             6,
-            &send_produce(make_batch(-1, -1, -1, 2)),
+            &send_produce(make_batch(-1, -1, -1, 5)),
         )
         .await?;
         assert_eq!(r6.responses[0].partition_responses[0].error_code, 76);

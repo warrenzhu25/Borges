@@ -102,11 +102,11 @@ pub fn patch_record_batch_offsets(
                 "CRC32C mismatch at offset {pos}: header={stored_crc:#010x}, computed={computed_crc:#010x}"
             )));
         }
-        // Validate compression codec is supported by our decoder & Lakehouse compactor
-        // (0 = None, 4 = Zstd) before accepting into WAL/S3.
+        // Validate compression codec is one of the 5 standard Kafka codecs
+        // (0=None, 1=Gzip, 2=Snappy, 3=LZ4, 4=Zstd) supported by our decoder & Lakehouse compactor.
         let attributes = i16::from_be_bytes(buf[pos + 21..pos + 23].try_into().unwrap());
         let compression = attributes & 0x07;
-        if compression != 0 && compression != 4 {
+        if !(0..=4).contains(&compression) {
             return Err(ProtoError::UnsupportedCompression(compression));
         }
         let last_offset_delta = i32::from_be_bytes(buf[pos + 23..pos + 27].try_into().unwrap());
@@ -133,7 +133,14 @@ pub fn decode_request_header(buf: &mut Bytes) -> Result<(ApiKey, RequestHeader),
     let api_version = i16::from_be_bytes([buf[2], buf[3]]);
     let api_key =
         ApiKey::try_from(api_key_raw).map_err(|_| ProtoError::UnsupportedApiKey(api_key_raw))?;
-    let header_version = api_key.request_header_version(api_version);
+    // Per KIP-511, newer clients may probe `ApiVersions` with v4+; all v3+ requests use
+    // RequestHeader v2, so clamp to v3 for header decoding and let the handler reply with v0.
+    let header_api_version = if api_key == ApiKey::ApiVersions && api_version > 3 {
+        3
+    } else {
+        api_version
+    };
+    let header_version = api_key.request_header_version(header_api_version);
     let header = RequestHeader::decode(buf, header_version)
         .map_err(|e| ProtoError::Decode(e.to_string()))?;
     Ok((api_key, header))
@@ -287,6 +294,33 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
         let decompressed: Vec<u8>;
         let records_buf: &[u8] = match compression {
             0 => body_raw,
+            1 => {
+                // Kafka RecordBatch v2 codec 1 = Gzip.
+                use std::io::Read;
+                let mut dec = flate2::read::GzDecoder::new(body_raw);
+                let mut out_buf = Vec::new();
+                dec.read_to_end(&mut out_buf).map_err(|e| {
+                    ProtoError::InvalidRecordBatch(format!("gzip decode failed: {e}"))
+                })?;
+                decompressed = out_buf;
+                &decompressed
+            }
+            2 => {
+                // Kafka RecordBatch v2 codec 2 = Snappy (raw or xerial framed).
+                decompressed = decode_kafka_snappy(body_raw)?;
+                &decompressed
+            }
+            3 => {
+                // Kafka RecordBatch v2 codec 3 = LZ4 frame.
+                use std::io::Read;
+                let mut dec = lz4_flex::frame::FrameDecoder::new(body_raw);
+                let mut out_buf = Vec::new();
+                dec.read_to_end(&mut out_buf).map_err(|e| {
+                    ProtoError::InvalidRecordBatch(format!("lz4 decode failed: {e}"))
+                })?;
+                decompressed = out_buf;
+                &decompressed
+            }
             4 => {
                 // Kafka RecordBatch v2 codec 4 = Zstd.
                 decompressed = zstd::stream::decode_all(body_raw).map_err(|e| {
@@ -295,9 +329,7 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
                 &decompressed
             }
             other => {
-                return Err(ProtoError::InvalidRecordBatch(format!(
-                    "compressed RecordBatch (codec={other}) not yet supported in decoder"
-                )));
+                return Err(ProtoError::UnsupportedCompression(other));
             }
         };
 
@@ -343,6 +375,43 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
     }
 
     Ok(out)
+}
+
+fn decode_kafka_snappy(input: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    // Kafka clients (including Java & franz-go) commonly wrap Snappy in xerial framing:
+    // 8-byte magic `\x82SNAPPY\x00`, 4-byte version, 4-byte compat, then [4-byte chunk_len + raw snappy]*.
+    const XERIAL_MAGIC: &[u8; 8] = b"\x82SNAPPY\x00";
+    if input.len() >= 16 && &input[..8] == XERIAL_MAGIC {
+        let mut out = Vec::new();
+        let mut pos = 16usize;
+        let mut dec = snap::raw::Decoder::new();
+        while pos < input.len() {
+            if pos + 4 > input.len() {
+                return Err(ProtoError::InvalidRecordBatch(
+                    "truncated xerial snappy chunk length".into(),
+                ));
+            }
+            let chunk_len = u32::from_be_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + chunk_len > input.len() {
+                return Err(ProtoError::InvalidRecordBatch(
+                    "truncated xerial snappy chunk body".into(),
+                ));
+            }
+            let chunk = dec
+                .decompress_vec(&input[pos..pos + chunk_len])
+                .map_err(|e| {
+                    ProtoError::InvalidRecordBatch(format!("snappy decode failed: {e}"))
+                })?;
+            out.extend_from_slice(&chunk);
+            pos += chunk_len;
+        }
+        Ok(out)
+    } else {
+        snap::raw::Decoder::new()
+            .decompress_vec(input)
+            .map_err(|e| ProtoError::InvalidRecordBatch(format!("snappy decode failed: {e}")))
+    }
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<i64, ProtoError> {
