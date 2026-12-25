@@ -32,11 +32,11 @@ jobs:
           curl -fsSL https://downloads.apache.org/kafka/4.0.0/kafka_2.13-4.0.0.tgz \
             | tar -xz -C /tmp/bench-native
           mv /tmp/bench-native/kafka_2.13-4.0.0 /tmp/bench-native/kafka
-      - name: Build release borges-broker
-        run: cargo build --release --bin borges-broker
+      - name: Build release borges-broker and borges-bench
+        run: cargo build --release --bin borges-broker --bin borges-bench
       - name: Run 4-broker live chaos E2E (exact value-set oracle + negative self-test + 3-broker franz-go)
         run: ./benchmarks/run_live_chaos_e2e.sh
       - name: Run 3->4->3 stateless autoscaling E2E (20,000/20,000 zero loss)
         run: ./benchmarks/run_stateless_autoscale_e2e.sh
       - name: Run 50ms high-RTT cold-takeover handover benchmark
-        run: ./target/release/borges-broker bench-autoscale-handover --s3-rtt-ms 50 --jitter-ms 10
+        run: ./target/release/borges-bench bench-autoscale-handover --s3-rtt-ms 50 --jitter-ms 10

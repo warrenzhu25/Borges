@@ -39,6 +39,7 @@ DURATION_SECS="${DURATION_SECS:-60}"
 OPEN_LOOP_RATE="${OPEN_LOOP_RATE:-5000}"
 WAL_SHARDS="${WAL_SHARDS:-4}"
 BIN="./target/release/borges-broker"
+BENCH_BIN="./target/release/borges-bench"
 
 BROKER_CORES="$(taskset -c "$BROKER_CPUS" nproc)"
 FS_TYPE="$(findmnt -no FSTYPE -T "$DATA_DIR" 2>/dev/null || df -T "$DATA_DIR" | awk 'NR==2{print $2}')"
@@ -144,21 +145,21 @@ run_borges_case() {
   print_proc_metrics "Borges[$case_name] idle" "$BPID" "$dir"
 
   echo "--- Warmup (${WARMUP_SECS}s) ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
     --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
     --duration-secs "$WARMUP_SECS" --payload-bytes "$payload" $rr_flag
   echo "--- Closed-Loop Steady-State (${DURATION_SECS}s) ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
     --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
     --duration-secs "$DURATION_SECS" --payload-bytes "$payload" $rr_flag
   if [[ "$OPEN_LOOP_RATE" -gt 0 ]]; then
     echo "--- Open-Loop Constant Rate (${OPEN_LOOP_RATE}/s, ${DURATION_SECS}s) ---"
-    taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
+    taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19092 --mode produce \
       --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
       --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
   fi
   echo "--- Fetch All Written Data ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19092 --mode fetch \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19092 --mode fetch \
     --topic "$topic" --partitions "$parts" --clients 16
   print_proc_metrics "Borges[$case_name] end" "$BPID" "$dir"
   stop_proc "$BPID"; BPID=""
@@ -201,21 +202,21 @@ EOF
   print_proc_metrics "Redpanda[$case_name] idle" "$RPID" "$dir"
 
   echo "--- Warmup (${WARMUP_SECS}s) ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
     --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
     --duration-secs "$WARMUP_SECS" --payload-bytes "$payload" $rr_flag
   echo "--- Closed-Loop Steady-State (${DURATION_SECS}s) ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
     --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
     --duration-secs "$DURATION_SECS" --payload-bytes "$payload" $rr_flag
   if [[ "$OPEN_LOOP_RATE" -gt 0 ]]; then
     echo "--- Open-Loop Constant Rate (${OPEN_LOOP_RATE}/s, ${DURATION_SECS}s) ---"
-    taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
+    taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19093 --mode produce \
       --topic "$topic" --partitions "$parts" --clients 16 --in-flight 5 \
       --duration-secs "$DURATION_SECS" --rate-per-sec "$OPEN_LOOP_RATE" --payload-bytes "$payload" $rr_flag
   fi
   echo "--- Fetch All Written Data ---"
-  taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka --addr 127.0.0.1:19093 --mode fetch \
+  taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka --addr 127.0.0.1:19093 --mode fetch \
     --topic "$topic" --partitions "$parts" --clients 16
   print_proc_metrics "Redpanda[$case_name] end" "$RPID" "$dir"
   stop_proc "$RPID"; RPID=""

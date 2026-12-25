@@ -6,6 +6,7 @@ members = [
     "crates/borges-storage",
     "crates/borges-lakehouse",
     "crates/borges-broker",
+    "crates/borges-bench",
 ]
 
 [workspace.package]

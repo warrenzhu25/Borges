@@ -31,6 +31,7 @@ WEED_BIN="${WEED_BIN:-/tmp/bench-native/weed}"
 WARMUP_SECS="${WARMUP_SECS:-5}"
 DURATION_SECS="${DURATION_SECS:-15}"
 BIN="./target/release/borges-broker"
+BENCH_BIN="./target/release/borges-bench"
 
 if [[ ! -x "$WEED_BIN" ]]; then
   echo "ERROR: SeaweedFS binary not found at $WEED_BIN" >&2
@@ -38,7 +39,7 @@ if [[ ! -x "$WEED_BIN" ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  cargo build --release --bin borges-broker
+  cargo build --release --bin borges-broker --bin borges-bench
 fi
 
 WORK_DIR="$(mktemp -d "$DATA_DIR/borges-s3-bench-XXXXXX")"
@@ -122,17 +123,17 @@ BPID=$!
 wait_port_ready 19092 "$BPID" "$WORK_DIR/b1.log"
 
 echo "--- Phase 1: Warmup (${WARMUP_SECS}s, 16p-4k) ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka \
+taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka \
   --addr 127.0.0.1:19092 --mode produce --topic s3t --partitions 16 \
   --clients 16 --in-flight 5 --duration-secs "$WARMUP_SECS" --payload-bytes 4096
 
 echo "--- Phase 2: S3-Tiered Closed-Loop Steady-State (${DURATION_SECS}s, 16p-4k) ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka \
+taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka \
   --addr 127.0.0.1:19092 --mode produce --topic s3t --partitions 16 \
   --clients 16 --in-flight 5 --duration-secs "$DURATION_SECS" --payload-bytes 4096
 
 echo "--- Phase 3: S3-Tiered Open-Loop 5,000/s (${DURATION_SECS}s, 16p-4k) ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka \
+taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka \
   --addr 127.0.0.1:19092 --mode produce --topic s3t --partitions 16 \
   --clients 16 --in-flight 5 --duration-secs "$DURATION_SECS" --payload-bytes 4096 \
   --rate-per-sec 5000
@@ -161,11 +162,11 @@ BPID=$!
 wait_port_ready 19092 "$BPID" "$WORK_DIR/b2.log"
 
 echo "--- Pass 1: Cold S3 Fetch (0% WarmSegmentCache) ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka \
+taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka \
   --addr 127.0.0.1:19092 --mode fetch --topic s3t --partitions 16 --clients 16
 
 echo "--- Pass 2: WarmSegmentCache Fetch (in-RAM warm tier) ---"
-taskset -c "$CLIENT_CPUS" "$BIN" bench-kafka \
+taskset -c "$CLIENT_CPUS" "$BENCH_BIN" bench-kafka \
   --addr 127.0.0.1:19092 --mode fetch --topic s3t --partitions 16 --clients 16
 
 echo -n "Broker #2 end memory: "

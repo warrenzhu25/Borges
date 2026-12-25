@@ -1,0 +1,23 @@
+[package]
+name = "borges-bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+borges-broker = { path = "../borges-broker" }
+borges-lakehouse.workspace = true
+borges-proto.workspace = true
+borges-storage.workspace = true
+borges-wal.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+kafka-protocol.workspace = true
+object_store.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

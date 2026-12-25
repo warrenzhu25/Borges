@@ -361,6 +361,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "borges-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "borges-broker",
+ "borges-lakehouse",
+ "borges-proto",
+ "borges-storage",
+ "borges-wal",
+ "bytes",
+ "clap",
+ "futures",
+ "kafka-protocol",
+ "object_store",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "borges-broker"
 version = "0.1.0"
 dependencies = [
@@ -429,10 +450,12 @@ dependencies = [
  "object_store",
  "openraft",
  "redb",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
