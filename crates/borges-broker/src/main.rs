@@ -115,12 +115,12 @@ enum Command {
         /// S3 region (used with `--s3-endpoint`).
         #[arg(long, default_value = "us-east-1")]
         s3_region: String,
-        /// S3 access key ID (used with `--s3-endpoint`).
-        #[arg(long, default_value = "borges")]
-        s3_access_key: String,
-        /// S3 secret access key (used with `--s3-endpoint`).
-        #[arg(long, default_value = "borges123")]
-        s3_secret_key: String,
+        /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
+        #[arg(long)]
+        s3_access_key: Option<String>,
+        /// S3 secret access key (prefer `AWS_SECRET_ACCESS_KEY` env / IAM role in production).
+        #[arg(long)]
+        s3_secret_key: Option<String>,
         /// Optional shared metadata JSON or `.redb` path (used together with `--object-store-dir` or `--s3-endpoint`).
         #[arg(long)]
         meta_path: Option<PathBuf>,
@@ -139,9 +139,10 @@ enum Command {
         /// One-time cluster bootstrap flag (only initializes when Raft log is fresh).
         #[arg(long, default_value_t = false)]
         raft_bootstrap: bool,
-        /// Shared-secret token authenticating internal Raft RPC traffic.
-        #[arg(long, default_value = "borges-raft-dev-token")]
-        raft_token: String,
+        /// Shared-secret token authenticating internal Raft RPC traffic
+        /// (prefer `BORGES_RAFT_TOKEN` env var in production to avoid CLI argv exposure).
+        #[arg(long)]
+        raft_token: Option<String>,
         /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`)
         /// to join as a 100% stateless Data Broker (zero local Raft/redb state).
         #[arg(long)]
@@ -158,6 +159,13 @@ enum Command {
         /// Maximum concurrent in-flight S3 Streamset PUT uploads per broker.
         #[arg(long, default_value_t = 16)]
         s3_max_in_flight: usize,
+        /// Hard broker-wide byte budget across queued, pending, and in-flight S3 PUT payloads
+        /// (default 128 MiB). Prevents OOM during prolonged S3 outages or `503 SlowDown` brownouts.
+        #[arg(long, default_value_t = 128 * 1024 * 1024)]
+        s3_max_buffered_bytes: usize,
+        /// Hard graceful shutdown deadline in seconds on SIGTERM/SIGINT (keep below K8s terminationGracePeriodSeconds).
+        #[arg(long, default_value_t = 25)]
+        drain_timeout_secs: u64,
         /// Optional background Lakehouse compaction + two-phase S3 Streamset GC interval in seconds (0 = disabled).
         #[arg(long, default_value_t = 0)]
         gc_interval_secs: u64,
@@ -179,6 +187,9 @@ enum Command {
         /// Optional comma-separated `user:password` list to enforce SASL/PLAIN authentication.
         #[arg(long)]
         sasl_users: Option<String>,
+        /// Optional path to a mounted secret file containing `user:password` lines (preferred over `--sasl-users` in production).
+        #[arg(long)]
+        sasl_users_file: Option<PathBuf>,
         /// Optional comma-separated allowlist of SASL usernames permitted to execute Admin APIs
         /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
         #[arg(long)]
@@ -313,9 +324,10 @@ enum Command {
         /// Optional failed controller Raft node ID to remove from voting membership.
         #[arg(long)]
         remove_id: Option<u64>,
-        /// Shared-secret token authenticating internal Raft RPC traffic.
-        #[arg(long, default_value = "borges-raft-dev-token")]
-        raft_token: String,
+        /// Shared-secret token authenticating internal Raft RPC traffic
+        /// (prefer `BORGES_RAFT_TOKEN` env var in production to avoid CLI argv exposure).
+        #[arg(long)]
+        raft_token: Option<String>,
     },
     /// Dedicated stateless Lakehouse Parquet Compactor & Two-Phase S3 GC worker
     /// (decouples heavy CPU/I/O Parquet encoding completely off Raft Controller Leaders).
@@ -422,6 +434,8 @@ async fn async_main() -> Result<()> {
             s3_sync_coalesce_ms,
             s3_sync_flush_bytes,
             s3_max_in_flight,
+            s3_max_buffered_bytes,
+            drain_timeout_secs,
             gc_interval_secs,
             gc_grace_secs,
             gc_dry_run,
@@ -429,10 +443,14 @@ async fn async_main() -> Result<()> {
             tls_cert,
             tls_key,
             sasl_users,
+            sasl_users_file,
             sasl_admins,
             max_connections,
             max_request_bytes,
         } => {
+            let raft_token = raft_token
+                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
+                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
             let recovered_frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
@@ -447,15 +465,29 @@ async fn async_main() -> Result<()> {
 
             let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> =
                 if let Some(endpoint) = s3_endpoint {
-                    let s3 = AmazonS3Builder::new()
+                    // Start from standard AWS env/IMDS/IRSA credential chain; only apply explicit
+                    // CLI keys when provided (keeping dev defaults only if no env creds exist).
+                    let mut builder = AmazonS3Builder::from_env()
                         .with_endpoint(&endpoint)
                         .with_bucket_name(&s3_bucket)
                         .with_region(&s3_region)
-                        .with_access_key_id(&s3_access_key)
-                        .with_secret_access_key(&s3_secret_key)
                         .with_allow_http(endpoint.starts_with("http://"))
-                        .with_virtual_hosted_style_request(false)
-                        .build()?;
+                        .with_virtual_hosted_style_request(false);
+                    if let Some(ak) = s3_access_key.as_deref() {
+                        builder = builder.with_access_key_id(ak);
+                    } else if std::env::var("AWS_ACCESS_KEY_ID").is_err()
+                        && endpoint.starts_with("http://127.0.0.1")
+                    {
+                        builder = builder.with_access_key_id("borges");
+                    }
+                    if let Some(sk) = s3_secret_key.as_deref() {
+                        builder = builder.with_secret_access_key(sk);
+                    } else if std::env::var("AWS_SECRET_ACCESS_KEY").is_err()
+                        && endpoint.starts_with("http://127.0.0.1")
+                    {
+                        builder = builder.with_secret_access_key("borges123");
+                    }
+                    let s3 = builder.build()?;
                     let default_meta = wal_path
                         .parent()
                         .unwrap_or_else(|| std::path::Path::new("/tmp"))
@@ -636,13 +668,11 @@ async fn async_main() -> Result<()> {
                     } else {
                         Duration::from_millis(250)
                     };
-                    let streamset_cfg = StreamsetConfig {
-                        max_bytes: 8 * 1024 * 1024,
-                        flush_interval,
-                        sync_coalesce_window: Duration::from_millis(s3_sync_coalesce_ms),
-                        sync_flush_bytes: s3_sync_flush_bytes,
-                        max_in_flight: s3_max_in_flight,
-                    };
+                    let mut streamset_cfg = StreamsetConfig::new(8 * 1024 * 1024, flush_interval);
+                    streamset_cfg.sync_coalesce_window = Duration::from_millis(s3_sync_coalesce_ms);
+                    streamset_cfg.sync_flush_bytes = s3_sync_flush_bytes;
+                    streamset_cfg.max_in_flight = s3_max_in_flight;
+                    streamset_cfg.max_buffered_bytes = s3_max_buffered_bytes;
                     StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
                         .with_sync_s3_durability(sync_s3_acks)
                         .with_cold_reader(compactor)
@@ -675,8 +705,14 @@ async fn async_main() -> Result<()> {
             } else if tls_cert.is_some() || tls_key.is_some() {
                 anyhow::bail!("both --tls-cert and --tls-key must be specified together");
             }
-            if let Some(ref spec) = sasl_users {
-                let mut auth = borges_broker::security::SaslPlainAuth::parse_users(spec)?;
+            let sasl_auth = if let Some(ref path) = sasl_users_file {
+                Some(borges_broker::security::SaslPlainAuth::from_file(path)?)
+            } else if let Some(ref spec) = sasl_users {
+                Some(borges_broker::security::SaslPlainAuth::parse_users(spec)?)
+            } else {
+                None
+            };
+            if let Some(mut auth) = sasl_auth {
                 if let Some(ref admins) = sasl_admins {
                     auth = auth.with_admins(admins)?;
                 }
@@ -686,40 +722,57 @@ async fn async_main() -> Result<()> {
             if let Some(cluster) = cluster_store {
                 broker = broker.with_cluster(cluster);
             }
+            let metrics_for_drain = broker.metrics();
             if let Some(maddr) = metrics_listen {
                 let mlistener = TcpListener::bind(maddr).await?;
                 let m = broker.metrics();
+                let storage_for_metrics = storage_for_drain.clone();
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        borges_broker::metrics::serve_metrics_http(mlistener, m, metrics_cluster)
-                            .await
+                    if let Err(e) = borges_broker::metrics::serve_metrics_http_with_storage(
+                        mlistener,
+                        m,
+                        metrics_cluster,
+                        Some(storage_for_metrics),
+                    )
+                    .await
                     {
                         tracing::error!(error = %e, "metrics HTTP server stopped");
                     }
                 });
             }
-            if let Some(stateless) = stateless_handle {
-                let mut sigterm =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-                tokio::select! {
-                    res = broker.serve(listener) => res?,
-                    _ = tokio::signal::ctrl_c() => {
-                        tracing::info!(broker_id, "SIGINT received; stop-accept -> flush S3 -> drain stateless Data Broker");
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let drain_deadline = Duration::from_secs(drain_timeout_secs.max(1));
+            tokio::select! {
+                res = broker.serve(listener) => res?,
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!(broker_id, "SIGINT received; flipping /readyz -> 503 and initiating bounded graceful drain");
+                    metrics_for_drain.set_draining(true);
+                    if let Some(ref stateless) = stateless_handle {
                         stateless.begin_drain();
+                    }
+                    let _ = tokio::time::timeout(drain_deadline, async {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                         let _ = storage_for_drain.flush_streamsets().await;
-                        let _ = stateless.drain_self().await;
-                    }
-                    _ = sigterm.recv() => {
-                        tracing::info!(broker_id, "SIGTERM received; stop-accept -> flush S3 -> drain stateless Data Broker");
-                        stateless.begin_drain();
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        let _ = storage_for_drain.flush_streamsets().await;
-                        let _ = stateless.drain_self().await;
-                    }
+                        if let Some(ref stateless) = stateless_handle {
+                            let _ = stateless.drain_self().await;
+                        }
+                    }).await;
                 }
-            } else {
-                broker.serve(listener).await?;
+                _ = sigterm.recv() => {
+                    tracing::info!(broker_id, "SIGTERM received; flipping /readyz -> 503 and initiating bounded graceful drain");
+                    metrics_for_drain.set_draining(true);
+                    if let Some(ref stateless) = stateless_handle {
+                        stateless.begin_drain();
+                    }
+                    let _ = tokio::time::timeout(drain_deadline, async {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = storage_for_drain.flush_streamsets().await;
+                        if let Some(ref stateless) = stateless_handle {
+                            let _ = stateless.drain_self().await;
+                        }
+                    }).await;
+                }
             }
         }
         Command::BenchWal {
@@ -768,6 +821,9 @@ async fn async_main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect();
+            let raft_token = raft_token
+                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
+                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
             let voters =
                 raft_replace_controller_rpc(&addrs, &raft_token, add_id, add_addr, remove_id)
                     .await?;
@@ -1086,19 +1142,15 @@ async fn run_bench_s3_rtt(
     meta.create_topic("s3-rtt", partitions)?;
 
     let wal = WalBackend::open(dir.join("b.wal"), WalMode::Null)?;
-    let storage = StorageManager::with_shared_storage_config(
-        wal,
-        store,
-        meta,
-        StreamsetConfig {
-            max_bytes: max_streamset_bytes,
-            flush_interval: Duration::from_millis(flush_interval_ms),
-            sync_coalesce_window: Duration::from_millis(sync_coalesce_ms),
-            sync_flush_bytes,
-            max_in_flight,
-        },
-    )
-    .with_sync_s3_durability(true);
+    let mut scfg = StreamsetConfig::new(
+        max_streamset_bytes,
+        Duration::from_millis(flush_interval_ms),
+    );
+    scfg.sync_coalesce_window = Duration::from_millis(sync_coalesce_ms);
+    scfg.sync_flush_bytes = sync_flush_bytes;
+    scfg.max_in_flight = max_in_flight;
+    let storage = StorageManager::with_shared_storage_config(wal, store, meta, scfg)
+        .with_sync_s3_durability(true);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

@@ -26,6 +26,20 @@ use crate::raft_persistent::{HeartbeatTracker, RedbRaftStateMachine};
 /// Hard cap on any single internal Raft RPC frame (16 MiB) to prevent OOM on bogus prefixes.
 pub const MAX_RAFT_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Constant-time token comparison to prevent timing side-channels on internal Raft RPCs.
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Authenticated JSON-over-TCP wire envelope for internal Raft RPCs & 1-hop leader forwarding.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RaftRpcReq {
@@ -236,28 +250,28 @@ async fn serve_raft_rpc_inner(
                     };
                     let resp = match req {
                         RaftRpcReq::AppendEntries { token, req } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 RaftRpcResp::AppendEntries(raft.append_entries(req).await)
                             }
                         }
                         RaftRpcReq::Vote { token, req } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 RaftRpcResp::Vote(raft.vote(req).await)
                             }
                         }
                         RaftRpcReq::InstallSnapshot { token, req } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
                             }
                         }
                         RaftRpcReq::ClientWrite { token, cmd } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 match raft.client_write(cmd).await {
@@ -271,7 +285,7 @@ async fn serve_raft_rpc_inner(
                             broker_id,
                             incarnation_id,
                         } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 // Verify Raft leader still holds quorum before renewing broker lease.
@@ -285,7 +299,7 @@ async fn serve_raft_rpc_inner(
                             }
                         }
                         RaftRpcReq::GetState { token } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else if let Some(ref sm) = sm {
                                 RaftRpcResp::State(Ok(sm.snapshot_data()))
@@ -301,7 +315,7 @@ async fn serve_raft_rpc_inner(
                             node_id,
                             addr,
                         } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 match raft.add_learner(node_id, BasicNode { addr }, true).await {
@@ -315,7 +329,7 @@ async fn serve_raft_rpc_inner(
                             voters,
                             retain,
                         } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 match raft.change_membership(voters, retain).await {
@@ -325,7 +339,7 @@ async fn serve_raft_rpc_inner(
                             }
                         }
                         RaftRpcReq::GetMembership { token } => {
-                            if token != expected_token {
+                            if !token_matches(&token, &expected_token) {
                                 RaftRpcResp::Unauthorized
                             } else {
                                 let voters: BTreeSet<NodeId> = raft

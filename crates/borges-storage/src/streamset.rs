@@ -43,12 +43,27 @@ pub struct FlushStats {
 }
 
 enum FlusherCmd {
-    Enqueue(PendingBatch),
+    Enqueue(PendingBatch, ByteBudgetPermit),
     FlushNow(oneshot::Sender<Result<FlushStats>>),
 }
 
+/// RAII byte-budget permit held from `StreamsetFlusher::enqueue` through coalescing,
+/// S3 upload, and Raft commit. Dropping it releases the byte permits and decrements
+/// `buffered_bytes`, guaranteeing zero permit leaks on errors or cancellation.
+struct ByteBudgetPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    bytes: u64,
+    buffered_bytes: Arc<AtomicU64>,
+}
+
+impl Drop for ByteBudgetPermit {
+    fn drop(&mut self) {
+        self.buffered_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// Tuning parameters for [`StreamsetFlusher`] batching, Mode-A sync coalescing,
-/// and concurrent S3 PUT pipelining.
+/// byte-bounded backpressure, and concurrent S3 PUT pipelining.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamsetConfig {
     /// Target object size for async (Mode B) Streamset flushes.
@@ -63,6 +78,15 @@ pub struct StreamsetConfig {
     pub sync_flush_bytes: usize,
     /// Maximum concurrent in-flight `ObjectStore::put` calls.
     pub max_in_flight: usize,
+    /// Hard broker-wide byte budget across queued, pending-coalesce, and in-flight S3 PUT
+    /// payloads. Prevents OOM during prolonged S3 outages or `503 SlowDown` brownouts.
+    pub max_buffered_bytes: usize,
+    /// Maximum time `enqueue()` waits for byte budget before returning a retriable
+    /// backpressure timeout error.
+    pub enqueue_timeout: Duration,
+    /// Per-attempt timeout for each `ObjectStore::put` call so hung TCP sockets never
+    /// permanently pin an in-flight upload permit.
+    pub put_attempt_timeout: Duration,
 }
 
 impl StreamsetConfig {
@@ -73,6 +97,9 @@ impl StreamsetConfig {
             sync_coalesce_window: flush_interval.min(Duration::from_millis(15)),
             sync_flush_bytes: max_bytes,
             max_in_flight: 16,
+            max_buffered_bytes: 128 * 1024 * 1024,
+            enqueue_timeout: Duration::from_secs(10),
+            put_attempt_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -81,6 +108,11 @@ impl StreamsetConfig {
 #[derive(Clone)]
 pub struct StreamsetFlusher {
     tx: mpsc::Sender<FlusherCmd>,
+    byte_budget: Arc<Semaphore>,
+    max_buffered_bytes: usize,
+    enqueue_timeout: Duration,
+    buffered_bytes: Arc<AtomicU64>,
+    backpressure_rejects: Arc<AtomicU64>,
 }
 
 impl StreamsetFlusher {
@@ -114,13 +146,62 @@ impl StreamsetFlusher {
         cfg: StreamsetConfig,
     ) -> Self {
         let (tx, rx) = mpsc::channel(32_768);
+        let max_buffered_bytes = cfg.max_buffered_bytes.max(1);
+        let byte_budget = Arc::new(Semaphore::new(max_buffered_bytes));
+        let buffered_bytes = Arc::new(AtomicU64::new(0));
+        let backpressure_rejects = Arc::new(AtomicU64::new(0));
         tokio::spawn(flusher_loop(store, meta, cfg, rx));
-        Self { tx }
+        Self {
+            tx,
+            byte_budget,
+            max_buffered_bytes,
+            enqueue_timeout: cfg.enqueue_timeout,
+            buffered_bytes,
+            backpressure_rejects,
+        }
+    }
+
+    /// Current bytes held across flusher queue, pending coalesce buffer, and in-flight S3 PUTs.
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Total `enqueue()` calls rejected because the global byte budget remained exhausted
+    /// past `enqueue_timeout`.
+    pub fn backpressure_rejects_total(&self) -> u64 {
+        self.backpressure_rejects.load(Ordering::Relaxed)
     }
 
     pub async fn enqueue(&self, batch: PendingBatch) -> Result<()> {
+        let charge = batch.payload.len().max(1).min(self.max_buffered_bytes);
+        let charge_u32 = u32::try_from(charge).unwrap_or(u32::MAX);
+        let permit = match tokio::time::timeout(
+            self.enqueue_timeout,
+            Arc::clone(&self.byte_budget).acquire_many_owned(charge_u32),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return Err(anyhow::anyhow!("StreamsetFlusher byte budget closed")),
+            Err(_) => {
+                self.backpressure_rejects.fetch_add(1, Ordering::Relaxed);
+                return Err(anyhow::anyhow!(
+                    "flusher byte budget exhausted ({} / {} bytes); backpressure timeout after {:?}",
+                    self.buffered_bytes.load(Ordering::Relaxed),
+                    self.max_buffered_bytes,
+                    self.enqueue_timeout
+                ));
+            }
+        };
+        let bytes_u64 = charge as u64;
+        self.buffered_bytes.fetch_add(bytes_u64, Ordering::Relaxed);
+        let guard = ByteBudgetPermit {
+            _permit: permit,
+            bytes: bytes_u64,
+            buffered_bytes: Arc::clone(&self.buffered_bytes),
+        };
         self.tx
-            .send(FlusherCmd::Enqueue(batch))
+            .send(FlusherCmd::Enqueue(batch, guard))
             .await
             .map_err(|_| anyhow::anyhow!("StreamsetFlusher task stopped"))
     }
@@ -146,9 +227,11 @@ async fn flusher_loop(
     let max_in_flight = cfg.max_in_flight.max(1);
     let sync_coalesce_window = cfg.sync_coalesce_window;
     let sync_flush_bytes = cfg.sync_flush_bytes.max(1);
+    let put_attempt_timeout = cfg.put_attempt_timeout;
     let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
 
     let mut pending: Vec<PendingBatch> = Vec::new();
+    let mut pending_guards: Vec<ByteBudgetPermit> = Vec::new();
     let mut pending_bytes = 0usize;
     let mut has_sync_waiter = false;
     let mut flush_wanted = false;
@@ -181,6 +264,7 @@ async fn flusher_loop(
             Some(permit) = wait_permit => {
                 if !pending.is_empty() {
                     let batches = std::mem::take(&mut pending);
+                    let guards = std::mem::take(&mut pending_guards);
                     pending_bytes = 0;
                     has_sync_waiter = false;
                     flush_wanted = false;
@@ -190,6 +274,8 @@ async fn flusher_loop(
                         Arc::clone(&meta),
                         permit,
                         batches,
+                        guards,
+                        put_attempt_timeout,
                     );
                 } else {
                     flush_wanted = false;
@@ -198,7 +284,7 @@ async fn flusher_loop(
             }
             maybe_cmd = rx.recv(), if can_recv => {
                 match maybe_cmd {
-                    Some(FlusherCmd::Enqueue(batch)) => {
+                    Some(FlusherCmd::Enqueue(batch, guard)) => {
                         if batch.ack.is_some() {
                             has_sync_waiter = true;
                             if sync_deadline.is_none() && !flush_wanted {
@@ -212,6 +298,7 @@ async fn flusher_loop(
                         }
                         pending_bytes += batch.payload.len();
                         pending.push(batch);
+                        pending_guards.push(guard);
                         let trigger_bytes = if has_sync_waiter {
                             sync_flush_bytes
                         } else {
@@ -220,6 +307,7 @@ async fn flusher_loop(
                         if pending_bytes >= trigger_bytes || flush_wanted {
                             if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                                 let batches = std::mem::take(&mut pending);
+                                let guards = std::mem::take(&mut pending_guards);
                                 pending_bytes = 0;
                                 has_sync_waiter = false;
                                 flush_wanted = false;
@@ -229,6 +317,8 @@ async fn flusher_loop(
                                     Arc::clone(&meta),
                                     permit,
                                     batches,
+                                    guards,
+                                    put_attempt_timeout,
                                 );
                             } else {
                                 flush_wanted = true;
@@ -238,12 +328,13 @@ async fn flusher_loop(
                     }
                     Some(FlusherCmd::FlushNow(reply)) => {
                         let batches = std::mem::take(&mut pending);
+                        let _guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
                         has_sync_waiter = false;
                         flush_wanted = false;
                         sync_deadline = None;
                         let res = if !batches.is_empty() {
-                            flush_batches(&store, &meta, batches).await
+                            flush_batches(&store, &meta, batches, put_attempt_timeout).await
                         } else {
                             Ok(FlushStats {
                                 object_key: None,
@@ -257,7 +348,8 @@ async fn flusher_loop(
                     None => {
                         if !pending.is_empty() {
                             let batches = std::mem::take(&mut pending);
-                            let _ = flush_batches(&store, &meta, batches).await;
+                            let _guards = std::mem::take(&mut pending_guards);
+                            let _ = flush_batches(&store, &meta, batches, put_attempt_timeout).await;
                         }
                         let _ = sem.acquire_many(max_in_flight as u32).await;
                         break;
@@ -269,6 +361,7 @@ async fn flusher_loop(
                 if !pending.is_empty() {
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                         let batches = std::mem::take(&mut pending);
+                        let guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
                         has_sync_waiter = false;
                         flush_wanted = false;
@@ -277,6 +370,8 @@ async fn flusher_loop(
                             Arc::clone(&meta),
                             permit,
                             batches,
+                            guards,
+                            put_attempt_timeout,
                         );
                     } else {
                         flush_wanted = true;
@@ -287,6 +382,7 @@ async fn flusher_loop(
                 if !pending.is_empty() {
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                         let batches = std::mem::take(&mut pending);
+                        let guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
                         has_sync_waiter = false;
                         flush_wanted = false;
@@ -296,6 +392,8 @@ async fn flusher_loop(
                             Arc::clone(&meta),
                             permit,
                             batches,
+                            guards,
+                            put_attempt_timeout,
                         );
                     } else {
                         flush_wanted = true;
@@ -312,10 +410,13 @@ fn spawn_upload_with_permit(
     meta: Arc<dyn MetaStore>,
     permit: tokio::sync::OwnedSemaphorePermit,
     batches: Vec<PendingBatch>,
+    _byte_guards: Vec<ByteBudgetPermit>,
+    put_attempt_timeout: Duration,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
-        if let Err(e) = flush_batches(&store, &meta, batches).await {
+        let _guards = _byte_guards;
+        if let Err(e) = flush_batches(&store, &meta, batches, put_attempt_timeout).await {
             warn!(error = %e, "concurrent Streamset flush failed");
         }
     });
@@ -335,7 +436,11 @@ fn next_local_streamset_key() -> String {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos());
-    format!("streamsets/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst")
+    // 256-way high-entropy hex shard prefix distributes S3 PUT load evenly across
+    // S3 prefix partitions (avoiding the 3,500 PUT/s single-prefix throttle).
+    let mix = proc_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard = ((mix >> 56) ^ (mix & 0xff)) as u8;
+    format!("streamsets/{shard:02x}/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst")
 }
 
 /// Groups pending batches by `(topic, partition)` so each partition's records
@@ -345,6 +450,7 @@ async fn flush_batches(
     store: &Arc<dyn ObjectStore>,
     meta: &Arc<dyn MetaStore>,
     batches: Vec<PendingBatch>,
+    put_attempt_timeout: Duration,
 ) -> Result<FlushStats> {
     if batches.is_empty() {
         return Ok(FlushStats {
@@ -411,34 +517,64 @@ async fn flush_batches(
     let path = ObjectPath::from(object_key.as_str());
     let payload_bytes = buf.freeze();
 
-    // Retry transient ObjectStore PUT failures with bounded exponential backoff
-    // so brief S3 503/timeout brownouts never drop committed WAL batches.
+    // Retry transient ObjectStore PUT failures with per-attempt timeout and full-jitter
+    // exponential backoff (extra backoff on S3 `503 SlowDown`) so brief brownouts never
+    // drop committed batches and hung sockets never permanently pin upload permits.
     const MAX_PUT_ATTEMPTS: u32 = 6;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match store
-            .put(&path, PutPayload::from_bytes(payload_bytes.clone()))
-            .await
-        {
-            Ok(_) => break,
-            Err(e) if attempt < MAX_PUT_ATTEMPTS => {
-                let backoff_ms = 10u64 << (attempt - 1).min(4);
+        let put_res = tokio::time::timeout(
+            put_attempt_timeout,
+            store.put(&path, PutPayload::from_bytes(payload_bytes.clone())),
+        )
+        .await;
+        match put_res {
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) if attempt < MAX_PUT_ATTEMPTS => {
+                let err_str = e.to_string();
+                let is_slowdown = err_str.contains("503") || err_str.contains("SlowDown");
+                let cap_ms = (10u64 << (attempt - 1).min(5)) * if is_slowdown { 3 } else { 1 };
+                let jitter_seed = (total_bytes as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ u64::from(attempt).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let backoff_ms = 1 + (jitter_seed % cap_ms.max(1));
                 warn!(
                     attempt,
                     backoff_ms,
+                    is_slowdown,
                     object_key = %object_key,
-                    error = %e,
-                    "transient ObjectStore PUT failure; retrying"
+                    error = %err_str,
+                    "transient ObjectStore PUT failure; retrying with full-jitter backoff"
                 );
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            Err(e) => {
+            Err(_) if attempt < MAX_PUT_ATTEMPTS => {
+                let cap_ms = 20u64 << (attempt - 1).min(5);
+                let backoff_ms = 1 + ((attempt as u64 * 17) % cap_ms.max(1));
+                warn!(
+                    attempt,
+                    backoff_ms,
+                    timeout = ?put_attempt_timeout,
+                    object_key = %object_key,
+                    "ObjectStore PUT attempt timed out; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Ok(Err(e)) => {
                 let msg = format!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {e}");
                 for tx in acks {
                     let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
                 }
                 return Err(e.into());
+            }
+            Err(_) => {
+                let msg = format!(
+                    "S3 PUT timed out after {MAX_PUT_ATTEMPTS} attempts ({put_attempt_timeout:?}/attempt)"
+                );
+                for tx in acks {
+                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                }
+                return Err(anyhow::anyhow!("{msg}"));
             }
         }
     }
@@ -558,4 +694,149 @@ pub async fn run_streamset_gc_once(
         skipped_live_ref,
         dry_run: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chaos::{ChaosConfig, ChaosObjectStore};
+    use crate::meta::FileMetaStore;
+    use object_store::memory::InMemory;
+    use std::collections::HashSet;
+
+    #[test]
+    fn streamset_key_has_high_entropy_shard_prefix() {
+        let mut shards = HashSet::new();
+        for _ in 0..64 {
+            let key = next_local_streamset_key();
+            assert!(
+                key.starts_with("streamsets/"),
+                "unexpected key prefix: {key}"
+            );
+            let parts: Vec<&str> = key.split('/').collect();
+            assert_eq!(
+                parts.len(),
+                3,
+                "expected streamsets/<shard>/seg-..., got {key}"
+            );
+            assert_eq!(
+                parts[1].len(),
+                2,
+                "expected 2-hex-digit shard, got {}",
+                parts[1]
+            );
+            assert!(u8::from_str_radix(parts[1], 16).is_ok());
+            shards.insert(parts[1].to_string());
+        }
+        assert!(
+            shards.len() >= 16,
+            "expected high-entropy distribution across hex shards, got only {} distinct shards",
+            shards.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn streamset_byte_budget_bounds_memory_and_recovers_after_s3_blackout() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-budget-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let chaos = Arc::new(ChaosObjectStore::new(
+            mem,
+            ChaosConfig {
+                seed: 7,
+                put_fail_pct: 0,
+                get_fail_pct: 0,
+                max_delay_ms: 0,
+            },
+        ));
+        // Simulate a severe S3 blackout (5s hung PUTs).
+        chaos.set_hung_delay_ms(5_000);
+        let store: Arc<dyn ObjectStore> = chaos.clone();
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(FileMetaStore::open(dir.join("meta.json")).unwrap());
+        meta.create_topic("bp", 1).unwrap();
+        let pm = meta.acquire_partition_lease("bp", 0).unwrap();
+
+        let mut cfg = StreamsetConfig::new(16 * 1024, Duration::from_millis(20));
+        cfg.max_in_flight = 1;
+        cfg.max_buffered_bytes = 64 * 1024;
+        cfg.enqueue_timeout = Duration::from_millis(60);
+        cfg.put_attempt_timeout = Duration::from_millis(120);
+
+        let flusher = StreamsetFlusher::spawn_with_config(store, meta, cfg);
+
+        // Fire 12 × 16 KiB = 192 KiB (3× the 64 KiB byte budget) during S3 blackout.
+        let payload = Bytes::from(vec![0xABu8; 16 * 1024]);
+        let mut rejected = 0usize;
+        for i in 0..12i64 {
+            let res = flusher
+                .enqueue(PendingBatch {
+                    topic: "bp".into(),
+                    partition: 0,
+                    lease_epoch: pm.lease_epoch,
+                    base_offset: i,
+                    next_offset: i + 1,
+                    payload: payload.clone(),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                })
+                .await;
+            assert!(
+                flusher.buffered_bytes() <= cfg.max_buffered_bytes as u64,
+                "buffered_bytes {} exceeded hard budget {}",
+                flusher.buffered_bytes(),
+                cfg.max_buffered_bytes
+            );
+            if res.is_err() {
+                rejected += 1;
+            }
+        }
+        assert!(
+            rejected > 0 && flusher.backpressure_rejects_total() > 0,
+            "byte budget MUST reject excess batches during S3 blackout instead of OOMing"
+        );
+
+        // Clear S3 blackout; all in-flight permits must drain back to 0 and fresh writes succeed!
+        chaos.set_hung_delay_ms(0);
+        let _ = flusher.flush_now().await;
+        // Wait briefly for any timed-out background tasks to drop their permits.
+        for _ in 0..20 {
+            if flusher.buffered_bytes() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            flusher.buffered_bytes(),
+            0,
+            "all byte-budget permits must be released after S3 recovery"
+        );
+
+        let (ack_tx, ack_rx) = oneshot::channel();
+        flusher
+            .enqueue(PendingBatch {
+                topic: "bp".into(),
+                partition: 0,
+                lease_epoch: pm.lease_epoch,
+                base_offset: 100,
+                next_offset: 101,
+                payload: Bytes::from_static(b"post-recovery"),
+                producer_update: None,
+                flushed_watermark: None,
+                ack: Some(ack_tx),
+            })
+            .await
+            .unwrap();
+        ack_rx.await.unwrap().unwrap();
+        assert_eq!(flusher.buffered_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

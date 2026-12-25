@@ -1424,6 +1424,20 @@ impl StorageManager {
         self.wal.backend_name()
     }
 
+    /// Current bytes held across the `StreamsetFlusher` queue, pending buffer, and in-flight PUTs.
+    pub fn flusher_buffered_bytes(&self) -> u64 {
+        self.flusher
+            .as_ref()
+            .map_or(0, StreamsetFlusher::buffered_bytes)
+    }
+
+    /// Total `StreamsetFlusher::enqueue` rejections caused by byte-budget backpressure.
+    pub fn flusher_backpressure_rejects_total(&self) -> u64 {
+        self.flusher
+            .as_ref()
+            .map_or(0, StreamsetFlusher::backpressure_rejects_total)
+    }
+
     pub async fn flush_streamsets(&self) -> Result<FlushStats> {
         match &self.flusher {
             Some(flusher) => flusher.flush_now().await,

@@ -20,12 +20,38 @@ pub struct SaslPlainAuth {
     admins: Option<Arc<HashSet<String>>>,
 }
 
+impl std::fmt::Debug for SaslPlainAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaslPlainAuth")
+            .field("user_count", &self.users.len())
+            .field("admin_count", &self.admins.as_ref().map(|a| a.len()))
+            .finish()
+    }
+}
+
 impl SaslPlainAuth {
     pub fn new(users: HashMap<String, String>) -> Self {
         Self {
             users: Arc::new(users),
             admins: None,
         }
+    }
+
+    /// Loads `user:password` pairs from a mounted secret file (one per line or comma-separated;
+    /// blank lines and `#` comments are ignored), avoiding CLI argv secret exposure in `ps`.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let raw = std::fs::read_to_string(p)
+            .with_context(|| format!("reading SASL users file {}", p.display()))?;
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            entries.push(trimmed);
+        }
+        Self::parse_users(&entries.join(","))
     }
 
     /// Configures an explicit comma-separated allowlist of admin usernames (`--sasl-admins`).

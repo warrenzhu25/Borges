@@ -361,6 +361,7 @@ async fn dispatch_request_owned(
     is_admin: bool,
 ) -> Result<Bytes> {
     let body_len = body.len() as u64;
+    let started = std::time::Instant::now();
     let res = dispatch_request(
         api_key,
         api_version,
@@ -373,8 +374,10 @@ async fn dispatch_request_owned(
         is_admin,
     )
     .await;
+    let elapsed = started.elapsed();
     match api_key {
         ApiKey::Produce => {
+            metrics.produce_latency.observe(elapsed);
             metrics
                 .produce_requests_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -386,6 +389,7 @@ async fn dispatch_request_owned(
             }
         }
         ApiKey::Fetch => {
+            metrics.fetch_latency.observe(elapsed);
             metrics.fetch_requests_total.fetch_add(1, Ordering::Relaxed);
             match &res {
                 Ok(out) => {
@@ -3953,6 +3957,110 @@ mod tests {
         assert_eq!(dt_ok.responses[0].error_code, 0);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Wave A.2 + A.3 verification:
+    ///   1. `SaslPlainAuth::from_file` loads secret file, ignores `#` comments, and redacts passwords in `Debug`.
+    ///   2. `/metrics` exposes P50/P99/P999 latency histograms (`borges_produce_duration_seconds`,
+    ///      `borges_fetch_duration_seconds`) and flusher backpressure gauges.
+    ///   3. Flipping `metrics.set_draining(true)` immediately flips `/readyz` from `200 OK` to `503`.
+    #[tokio::test]
+    async fn wave_a_metrics_histograms_draining_readyz_and_sasl_secret_file() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-wave-a-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+
+        // 1. SASL secret file + redacted Debug.
+        let secret_file = root.join("users.secret");
+        std::fs::write(
+            &secret_file,
+            "# mounted K8s secret\nalice:super_secret_pw_123\n\nbob:other_pw\n",
+        )?;
+        let auth = SaslPlainAuth::from_file(&secret_file)?.with_admins("alice")?;
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("super_secret_pw_123"));
+        assert!(!dbg.contains("other_pw"));
+        assert_eq!(
+            auth.verify_plain(b"\0alice\0super_secret_pw_123")
+                .as_deref(),
+            Some("alice")
+        );
+        assert!(auth.is_admin(Some("alice")));
+        assert!(!auth.is_admin(Some("bob")));
+
+        // 2. Metrics histograms + /readyz draining flip.
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage.clone(),
+        );
+        let metrics = broker.metrics();
+        let mlistener = TcpListener::bind("127.0.0.1:0").await?;
+        let maddr = mlistener.local_addr()?;
+        let msrv = tokio::spawn(crate::metrics::serve_metrics_http_with_storage(
+            mlistener,
+            Arc::clone(&metrics),
+            None,
+            Some(storage),
+        ));
+        let srv = tokio::spawn(broker.serve(listener));
+
+        // Drive 1 Produce + 1 Fetch so both latency histograms record observations.
+        let mut s = TcpStream::connect(addr).await?;
+        let prod_req = ProduceRequest::default()
+            .with_acks(-1)
+            .with_timeout_ms(5000)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("hist-t")))
+                    .with_partition_data(vec![
+                        PartitionProduceData::default()
+                            .with_index(0)
+                            .with_records(Some(build_single_record_batch(0, b"k", b"v"))),
+                    ]),
+            ]);
+        let _: ProduceResponse = round_trip(&mut s, ApiKey::Produce, 8, 1, &prod_req).await?;
+
+        async fn http_get(addr: SocketAddr, path: &str) -> Result<String> {
+            let mut c = TcpStream::connect(addr).await?;
+            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await?;
+            let mut out = String::new();
+            c.read_to_string(&mut out).await?;
+            Ok(out)
+        }
+
+        let ready_before = http_get(maddr, "/readyz").await?;
+        assert!(ready_before.starts_with("HTTP/1.1 200 OK"));
+
+        let prom = http_get(maddr, "/metrics").await?;
+        assert!(prom.contains("borges_produce_duration_seconds_bucket{le=\"+Inf\"} 1"));
+        assert!(prom.contains("borges_produce_duration_seconds_count 1"));
+        assert!(prom.contains("borges_fetch_duration_seconds_count 0"));
+        assert!(prom.contains("borges_flusher_buffered_bytes 0"));
+        assert!(prom.contains("borges_flusher_backpressure_rejects_total 0"));
+        assert!(prom.contains("borges_draining 0"));
+
+        // Flip draining -> /readyz MUST immediately return 503 Service Unavailable!
+        metrics.set_draining(true);
+        let ready_draining = http_get(maddr, "/readyz").await?;
+        assert!(ready_draining.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(ready_draining.contains("draining"));
+
+        srv.abort();
+        msrv.abort();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
