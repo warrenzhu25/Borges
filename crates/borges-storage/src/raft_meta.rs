@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::{
     MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentCommit,
-    SegmentEntry,
+    SegmentEntry, TopicConfig,
 };
 
 pub type NodeId = u64;
@@ -98,6 +98,17 @@ pub enum MetaCommand {
     CompleteGcObjects {
         object_keys: Vec<String>,
     },
+    /// Persists authoritative per-topic configuration (`retention.ms`, `retention.bytes`, etc.).
+    AlterTopicConfig {
+        topic: String,
+        config: TopicConfig,
+    },
+    /// Enforces `retention.ms` & `retention.bytes` across all topics, advancing
+    /// `log_start_offset` and scheduling unreferenced objects into `pending_gc_objects`.
+    EnforceRetention {
+        now_ms: u64,
+        delete_after_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +153,8 @@ pub(crate) struct MetaStateData {
     pub(crate) topics: BTreeMap<String, i32>,
     #[serde(default)]
     pub(crate) topic_ids: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub(crate) topic_configs: BTreeMap<String, TopicConfig>,
     pub(crate) partitions: BTreeMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: BTreeMap<String, i64>,
     /// Bounded ring of recently committed `commit_id`s for idempotent retries.
@@ -158,6 +171,7 @@ pub(crate) struct MetaStateData {
 }
 
 const MAX_RECENT_COMMIT_IDS: usize = 4096;
+const MAX_PRODUCER_STATES_PER_PARTITION: usize = 4096;
 
 /// Exact structural projection of all semantic fields of [`MetaStateData`], excluding
 /// Raft log bookkeeping (`last_applied`, `last_membership`). Used for collision-free
@@ -170,6 +184,7 @@ pub(crate) struct CanonicalMetaState {
     pub(crate) brokers: BTreeMap<i32, BrokerInfo>,
     pub(crate) topics: BTreeMap<String, i32>,
     pub(crate) topic_ids: BTreeMap<String, u64>,
+    pub(crate) topic_configs: BTreeMap<String, TopicConfig>,
     pub(crate) partitions: BTreeMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: BTreeMap<String, i64>,
     pub(crate) recent_commit_ids: VecDeque<String>,
@@ -233,6 +248,7 @@ impl MetaStateData {
             brokers: self.brokers.clone(),
             topics: self.topics.clone(),
             topic_ids: self.topic_ids.clone(),
+            topic_configs: self.topic_configs.clone(),
             partitions: self.partitions.clone(),
             consumer_offsets: self.consumer_offsets.clone(),
             recent_commit_ids: self.recent_commit_ids.clone(),
@@ -462,8 +478,10 @@ impl MetaStateData {
                                 topic_id: tid,
                                 lease_epoch: if leader_id.is_some() { 1 } else { 0 },
                                 next_offset: 0,
+                                log_start_offset: 0,
                                 leader_id,
                                 segments: Vec::new(),
+                                segment_max_timestamps: BTreeMap::new(),
                                 producer_states: BTreeMap::new(),
                             },
                         );
@@ -496,8 +514,10 @@ impl MetaStateData {
                             topic_id: tid,
                             lease_epoch: if leader_id.is_some() { 1 } else { 0 },
                             next_offset: 0,
+                            log_start_offset: 0,
                             leader_id,
                             segments: Vec::new(),
+                            segment_max_timestamps: BTreeMap::new(),
                             producer_states: BTreeMap::new(),
                         },
                     );
@@ -512,6 +532,7 @@ impl MetaStateData {
                     return MetaResponse::Bool(false);
                 }
                 self.topic_ids.remove(&topic);
+                self.topic_configs.remove(&topic);
                 let prefix = format!("{topic}:");
                 let mut candidate_keys = std::collections::HashSet::<String>::new();
                 self.partitions.retain(|k, meta| {
@@ -579,10 +600,11 @@ impl MetaStateData {
                                 && s.next_offset == c.entry.next_offset
                                 && s.object_key == c.entry.object_key
                         });
-                        if !is_idempotent_dup
-                            && !is_exact_seg_dup
-                            && c.entry.base_offset < meta.next_offset
-                        {
+                        let overlaps_existing = meta.segments.iter().any(|s| {
+                            c.entry.base_offset < s.next_offset
+                                && s.base_offset < c.entry.next_offset
+                        });
+                        if !is_idempotent_dup && !is_exact_seg_dup && overlaps_existing {
                             return MetaResponse::CommitResult(Err(format!(
                                 "overlap:{}:{}:{}:{}",
                                 c.topic, c.partition, c.entry.base_offset, meta.next_offset
@@ -619,6 +641,19 @@ impl MetaStateData {
                     meta.segments.sort_by_key(|s| s.base_offset);
                     for (pid, pstate) in c.producer_updates {
                         meta.producer_states.insert(pid, pstate);
+                    }
+                    // Bound per-partition producer_states to prevent unbounded controller RAM
+                    // growth from ephemeral/serverless producers: evict oldest idle PIDs.
+                    while meta.producer_states.len() > MAX_PRODUCER_STATES_PER_PARTITION {
+                        if let Some((&oldest_pid, _)) = meta
+                            .producer_states
+                            .iter()
+                            .min_by_key(|&(&pid, st)| (st.last_base_offset, pid))
+                        {
+                            meta.producer_states.remove(&oldest_pid);
+                        } else {
+                            break;
+                        }
                     }
                 }
                 if let Some(cid) = commit_id {
@@ -689,6 +724,84 @@ impl MetaStateData {
                     self.pending_gc_objects.remove(&k);
                 }
                 MetaResponse::Unit
+            }
+            MetaCommand::AlterTopicConfig { topic, config } => {
+                if !self.topics.contains_key(&topic) || config.validate().is_err() {
+                    return MetaResponse::Bool(false);
+                }
+                self.topic_configs.insert(topic, config);
+                MetaResponse::Bool(true)
+            }
+            MetaCommand::EnforceRetention {
+                now_ms,
+                delete_after_ms,
+            } => {
+                let mut candidate_keys = std::collections::HashSet::<String>::new();
+                let mut expired_segments = 0u64;
+                let now_i64 = now_ms as i64;
+                let part_keys: Vec<String> = self.partitions.keys().cloned().collect();
+                for pk in part_keys {
+                    let topic = pk.rsplit_once(':').map_or(pk.as_str(), |(t, _)| t);
+                    let cfg = self.topic_configs.get(topic).cloned().unwrap_or_default();
+                    let Some(meta) = self.partitions.get_mut(&pk) else {
+                        continue;
+                    };
+                    if meta.segments.is_empty() {
+                        continue;
+                    }
+                    // 1. Time-based retention (`retention_ms >= 0`): expire leading segments whose
+                    // `max_timestamp_ms` is older than `now_ms - retention_ms` (ignoring future timestamps).
+                    if cfg.retention_ms >= 0 {
+                        let cutoff = now_i64.saturating_sub(cfg.retention_ms);
+                        while let Some(first) = meta.segments.first() {
+                            let seg_ts = meta
+                                .segment_max_timestamps
+                                .get(&first.base_offset)
+                                .copied()
+                                .unwrap_or(0);
+                            if seg_ts > 0 && seg_ts <= cutoff {
+                                let removed = meta.segments.remove(0);
+                                meta.segment_max_timestamps.remove(&removed.base_offset);
+                                meta.log_start_offset =
+                                    meta.log_start_offset.max(removed.next_offset);
+                                candidate_keys.insert(removed.object_key);
+                                expired_segments += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    // 2. Size-based retention (`retention_bytes >= 0`): expire oldest leading
+                    // segments until remaining partition segment bytes <= `retention_bytes`.
+                    if cfg.retention_bytes >= 0 {
+                        let limit = cfg.retention_bytes as u64;
+                        let mut total_bytes: u64 = meta.segments.iter().map(|s| s.byte_len).sum();
+                        while total_bytes > limit && meta.segments.len() > 1 {
+                            let removed = meta.segments.remove(0);
+                            total_bytes = total_bytes.saturating_sub(removed.byte_len);
+                            meta.segment_max_timestamps.remove(&removed.base_offset);
+                            meta.log_start_offset = meta.log_start_offset.max(removed.next_offset);
+                            candidate_keys.insert(removed.object_key);
+                            expired_segments += 1;
+                        }
+                    }
+                }
+                if !candidate_keys.is_empty() {
+                    let mut live_keys = std::collections::HashSet::<&str>::new();
+                    for meta in self.partitions.values() {
+                        for seg in &meta.segments {
+                            live_keys.insert(seg.object_key.as_str());
+                        }
+                    }
+                    for obj_key in candidate_keys {
+                        if !live_keys.contains(obj_key.as_str()) {
+                            self.pending_gc_objects
+                                .entry(obj_key)
+                                .or_insert(delete_after_ms);
+                        }
+                    }
+                }
+                MetaResponse::StreamsetId(expired_segments)
             }
         }
     }
@@ -1299,5 +1412,119 @@ mod tests {
                 .unwrap(),
             Some(50)
         );
+    }
+
+    #[test]
+    fn retention_ms_bytes_log_start_offset_and_idle_pid_eviction() {
+        let mut st = MetaStateData::default();
+        st.apply(MetaCommand::CreateTopic {
+            topic: "ret".into(),
+            num_partitions: 2,
+        });
+        // Reject unsupported cleanup.policy=compact.
+        let bad_cfg = TopicConfig {
+            cleanup_policy: "compact".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            st.apply(MetaCommand::AlterTopicConfig {
+                topic: "ret".into(),
+                config: bad_cfg,
+            }),
+            MetaResponse::Bool(false)
+        ));
+
+        // Persist valid retention.ms = 1_000ms and retention.bytes = 100 bytes.
+        let cfg = TopicConfig {
+            retention_ms: 1_000,
+            retention_bytes: 100,
+            max_message_bytes: 1024 * 1024,
+            cleanup_policy: "delete".into(),
+        };
+        assert!(matches!(
+            st.apply(MetaCommand::AlterTopicConfig {
+                topic: "ret".into(),
+                config: cfg.clone(),
+            }),
+            MetaResponse::Bool(true)
+        ));
+        assert_eq!(st.topic_configs.get("ret"), Some(&cfg));
+
+        // Commit 3 segments on p0 with timestamps 1000, 5000, 9000 (each 80 bytes).
+        for (idx, ts) in [(0i64, 1_000i64), (1, 5_000), (2, 9_000)] {
+            let key = format!("streamsets/ret-{idx}.bst");
+            let resp = st.apply(MetaCommand::CommitStreamset {
+                commit_id: Some(format!("ret-{idx}")),
+                commits: vec![RaftSegmentCommit {
+                    topic: "ret".into(),
+                    partition: 0,
+                    expected_epoch: 0,
+                    entry: SegmentEntry {
+                        base_offset: idx * 10,
+                        next_offset: (idx + 1) * 10,
+                        object_key: key,
+                        byte_offset: 0,
+                        byte_len: 80,
+                    },
+                    producer_updates: vec![],
+                }],
+            });
+            assert!(matches!(resp, MetaResponse::CommitResult(Ok(()))));
+            st.partitions
+                .get_mut(&MetaStateData::part_key("ret", 0))
+                .unwrap()
+                .segment_max_timestamps
+                .insert(idx * 10, ts);
+        }
+
+        // Enforce retention at now_ms = 6_500:
+        //   - seg 0 (ts=1000 <= 5500) expires by retention.ms
+        //   - seg 1 (ts=5000 <= 5500) expires by retention.ms
+        //   - seg 2 (ts=9000, 80 bytes <= 100) stays live!
+        let resp = st.apply(MetaCommand::EnforceRetention {
+            now_ms: 6_500,
+            delete_after_ms: 10_000,
+        });
+        assert!(matches!(resp, MetaResponse::StreamsetId(2)));
+        let pm = &st.partitions[&MetaStateData::part_key("ret", 0)];
+        assert_eq!(pm.log_start_offset, 20);
+        assert_eq!(pm.segments.len(), 1);
+        assert_eq!(pm.segments[0].base_offset, 20);
+        assert!(st.pending_gc_objects.contains_key("streamsets/ret-0.bst"));
+        assert!(st.pending_gc_objects.contains_key("streamsets/ret-1.bst"));
+        assert!(!st.pending_gc_objects.contains_key("streamsets/ret-2.bst"));
+
+        // Verify idle producer_states eviction cap (MAX_PRODUCER_STATES_PER_PARTITION = 4096).
+        let mut updates = Vec::new();
+        for pid in 1..=4110i64 {
+            updates.push((
+                pid,
+                ProducerSeqState {
+                    producer_epoch: 0,
+                    last_sequence: 0,
+                    last_base_offset: pid,
+                },
+            ));
+        }
+        st.apply(MetaCommand::CommitStreamset {
+            commit_id: Some("pid-cap".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "ret".into(),
+                partition: 1,
+                expected_epoch: 0,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 1,
+                    object_key: "streamsets/pid-cap.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 10,
+                },
+                producer_updates: updates,
+            }],
+        });
+        let p1 = &st.partitions[&MetaStateData::part_key("ret", 1)];
+        assert_eq!(p1.producer_states.len(), MAX_PRODUCER_STATES_PER_PARTITION);
+        assert!(!p1.producer_states.contains_key(&1));
+        assert!(p1.producer_states.contains_key(&4110));
     }
 }

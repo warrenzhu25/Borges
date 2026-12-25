@@ -10,10 +10,10 @@ use anyhow::Result;
 use tokio::time::Instant;
 use tracing::debug;
 
-use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit};
+use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit, TopicConfig};
 use crate::raft_meta::{BrokerInfo, MetaCommand, MetaResponse, MetaStateData, RaftSegmentCommit};
 use crate::raft_persistent::ClusterMeta;
-use crate::raft_rpc::{RaftRpcReq, RaftRpcResp, RpcConnPool};
+use crate::raft_rpc::{RaftMtlsConfig, RaftRpcReq, RaftRpcResp, RpcConnPool};
 
 /// Pure stateless Data Broker `ClusterMeta` client that talks to a fixed 3-node Raft
 /// Metadata Controller over authenticated TCP without running Raft or holding any
@@ -54,6 +54,12 @@ impl StatelessClusterMetaStore {
             local_lease_ttl,
             pool: RpcConnPool::default(),
         })
+    }
+
+    /// Configures mutual TLS (`mTLS`) for all controller RPCs made by this stateless client.
+    pub fn with_mtls(mut self, mtls: Option<RaftMtlsConfig>) -> Self {
+        self.pool = RpcConnPool::with_mtls(mtls);
+        self
     }
 
     async fn rpc_call(
@@ -428,6 +434,41 @@ impl MetaStore for StatelessClusterMetaStore {
         Ok(g.partitions
             .values()
             .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key)))
+    }
+
+    fn is_object_pending_gc(&self, object_key: &str) -> Result<bool> {
+        let g = self.cache.read().unwrap();
+        Ok(g.pending_gc_objects.contains_key(object_key))
+    }
+
+    fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
+        let g = self.cache.read().unwrap();
+        Ok(g.topic_configs.get(topic).cloned().unwrap_or_default())
+    }
+
+    fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
+        config.validate()?;
+        let resp = self.write_blocking(MetaCommand::AlterTopicConfig {
+            topic: topic.to_string(),
+            config,
+        })?;
+        self.refresh_state_blocking();
+        match resp {
+            MetaResponse::Bool(ok) => Ok(ok),
+            _ => anyhow::bail!("unexpected raft response for alter_topic_config"),
+        }
+    }
+
+    fn enforce_retention(&self, now_ms: u64, delete_after_ms: u64) -> Result<u64> {
+        let resp = self.write_blocking(MetaCommand::EnforceRetention {
+            now_ms,
+            delete_after_ms,
+        })?;
+        self.refresh_state_blocking();
+        match resp {
+            MetaResponse::StreamsetId(n) => Ok(n),
+            _ => anyhow::bail!("unexpected raft response for enforce_retention"),
+        }
     }
 
     fn complete_gc_objects(&self, object_keys: &[String]) -> Result<()> {

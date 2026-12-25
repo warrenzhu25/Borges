@@ -633,10 +633,37 @@ async fn dispatch_request(
                 .resources
                 .into_iter()
                 .map(|r| {
+                    let mut configs = Vec::new();
+                    if r.resource_type == 2 {
+                        let tname = r.resource_name.to_string();
+                        let cfg = storage
+                            .meta_store()
+                            .and_then(|m| m.get_topic_config(&tname).ok())
+                            .unwrap_or_default();
+                        let pairs = [
+                            ("retention.ms", cfg.retention_ms.to_string()),
+                            ("retention.bytes", cfg.retention_bytes.to_string()),
+                            ("max.message.bytes", cfg.max_message_bytes.to_string()),
+                            ("cleanup.policy", cfg.cleanup_policy),
+                        ];
+                        for (k, v) in pairs {
+                            let requested = r.configuration_keys.as_ref().is_none_or(|keys| {
+                                keys.is_empty() || keys.iter().any(|rk| rk.as_str() == k)
+                            });
+                            if requested {
+                                configs.push(
+                                    kafka_protocol::messages::describe_configs_response::DescribeConfigsResourceResult::default()
+                                        .with_name(StrBytes::from_static_str(k))
+                                        .with_value(Some(StrBytes::from_string(v))),
+                                );
+                            }
+                        }
+                    }
                     DescribeConfigsResult::default()
                         .with_error_code(0)
                         .with_resource_type(r.resource_type)
                         .with_resource_name(r.resource_name)
+                        .with_configs(configs)
                 })
                 .collect();
             let resp = DescribeConfigsResponse::default().with_results(results);
@@ -1149,14 +1176,16 @@ async fn dispatch_request(
                             match handle {
                                 Some(handle) => {
                                     let hwm = handle.high_watermark();
-                                    if fetch_offset > hwm {
+                                    let log_start = handle.log_start_offset();
+                                    if fetch_offset < log_start || fetch_offset > hwm {
                                         return (
                                             0,
                                             FetchPartitionData::default()
                                                 .with_partition_index(pid)
                                                 .with_error_code(1) // OFFSET_OUT_OF_RANGE
                                                 .with_high_watermark(hwm)
-                                                .with_last_stable_offset(hwm),
+                                                .with_last_stable_offset(hwm)
+                                                .with_log_start_offset(log_start),
                                         );
                                     }
                                     match handle.fetch(fetch_offset, p_max).await {
@@ -1169,6 +1198,7 @@ async fn dispatch_request(
                                                     .with_error_code(0)
                                                     .with_high_watermark(res.high_watermark)
                                                     .with_last_stable_offset(res.high_watermark)
+                                                    .with_log_start_offset(log_start)
                                                     .with_records(Some(res.records)),
                                             )
                                         }
@@ -1665,16 +1695,67 @@ async fn dispatch_request(
         }
         ApiKey::IncrementalAlterConfigs => {
             let req = IncrementalAlterConfigsRequest::decode(body, api_version)?;
-            let responses = req
-                .resources
-                .into_iter()
-                .map(|r| {
+            let mut responses = Vec::with_capacity(req.resources.len());
+            for r in req.resources {
+                if !is_admin {
+                    responses.push(
+                        AlterConfigsResourceResponse::default()
+                            .with_error_code(31) // CLUSTER_AUTHORIZATION_FAILED
+                            .with_resource_type(r.resource_type)
+                            .with_resource_name(r.resource_name),
+                    );
+                    continue;
+                }
+                let mut code: i16 = 0;
+                if r.resource_type == 2 && !r.configs.is_empty() {
+                    let tname = r.resource_name.to_string();
+                    let mut cfg = storage
+                        .meta_store()
+                        .and_then(|m| m.get_topic_config(&tname).ok())
+                        .unwrap_or_default();
+                    for entry in &r.configs {
+                        let key = entry.name.as_str();
+                        let val = entry.value.as_ref().map(|v| v.as_str()).unwrap_or("");
+                        match key {
+                            "retention.ms" => match val.parse::<i64>() {
+                                Ok(v) => cfg.retention_ms = v,
+                                Err(_) => code = 40, // INVALID_CONFIG
+                            },
+                            "retention.bytes" => match val.parse::<i64>() {
+                                Ok(v) => cfg.retention_bytes = v,
+                                Err(_) => code = 40,
+                            },
+                            "max.message.bytes" => match val.parse::<i64>() {
+                                Ok(v) => cfg.max_message_bytes = v,
+                                Err(_) => code = 40,
+                            },
+                            "cleanup.policy" => {
+                                cfg.cleanup_policy = val.to_string();
+                            }
+                            _ => {
+                                // Honest config API: reject unsupported keys loudly instead of fake OK!
+                                code = 40; // INVALID_CONFIG
+                            }
+                        }
+                    }
+                    if code == 0 && cfg.validate().is_err() {
+                        code = 40; // INVALID_CONFIG
+                    }
+                    if code == 0
+                        && !req.validate_only
+                        && let Some(meta) = storage.meta_store()
+                        && meta.alter_topic_config(&tname, cfg).is_err()
+                    {
+                        code = 40;
+                    }
+                }
+                responses.push(
                     AlterConfigsResourceResponse::default()
-                        .with_error_code(if is_admin { 0 } else { 31 })
+                        .with_error_code(code)
                         .with_resource_type(r.resource_type)
-                        .with_resource_name(r.resource_name)
-                })
-                .collect();
+                        .with_resource_name(r.resource_name),
+                );
+            }
             let resp = IncrementalAlterConfigsResponse::default().with_responses(responses);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
@@ -4061,6 +4142,140 @@ mod tests {
 
         srv.abort();
         msrv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Wave B verification over real Kafka TCP:
+    ///   1. `IncrementalAlterConfigs` rejects `cleanup.policy=compact` with `40 INVALID_CONFIG`
+    ///      (honest config API, never silent fake success) and accepts valid `retention.ms`.
+    ///   2. `DescribeConfigs` returns authoritative config entries (`retention.ms`, `cleanup.policy`, etc.).
+    ///   3. `ListOffsets(timestamp > 0)` returns the exact first offset with `record.timestamp >= target`,
+    ///      or `-1` if target exceeds all timestamps.
+    #[tokio::test]
+    async fn wave_b_honest_configs_and_timestamp_list_offsets_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-wave-b-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        );
+        let srv = tokio::spawn(broker.serve(listener));
+        let mut s = TcpStream::connect(addr).await?;
+
+        // 1. Reject unsupported cleanup.policy=compact with 40 (INVALID_CONFIG).
+        use kafka_protocol::messages::incremental_alter_configs_request::{
+            AlterConfigsResource, AlterableConfig,
+        };
+        let bad_iac = IncrementalAlterConfigsRequest::default().with_resources(vec![
+            AlterConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from_static_str("ts-topic"))
+                .with_configs(vec![
+                    AlterableConfig::default()
+                        .with_name(StrBytes::from_static_str("cleanup.policy"))
+                        .with_config_operation(0)
+                        .with_value(Some(StrBytes::from_static_str("compact"))),
+                ]),
+        ]);
+        let bad_resp: IncrementalAlterConfigsResponse =
+            round_trip(&mut s, ApiKey::IncrementalAlterConfigs, 1, 1, &bad_iac).await?;
+        assert_eq!(bad_resp.responses[0].error_code, 40);
+
+        // 2. Accept valid retention.ms and verify DescribeConfigs returns real entries.
+        let ok_iac = IncrementalAlterConfigsRequest::default().with_resources(vec![
+            AlterConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from_static_str("ts-topic"))
+                .with_configs(vec![
+                    AlterableConfig::default()
+                        .with_name(StrBytes::from_static_str("retention.ms"))
+                        .with_config_operation(0)
+                        .with_value(Some(StrBytes::from_static_str("3600000"))),
+                ]),
+        ]);
+        let ok_resp: IncrementalAlterConfigsResponse =
+            round_trip(&mut s, ApiKey::IncrementalAlterConfigs, 1, 2, &ok_iac).await?;
+        assert_eq!(ok_resp.responses[0].error_code, 0);
+
+        let desc_req = DescribeConfigsRequest::default().with_resources(vec![
+            kafka_protocol::messages::describe_configs_request::DescribeConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(StrBytes::from_static_str("ts-topic")),
+        ]);
+        let desc_resp: DescribeConfigsResponse =
+            round_trip(&mut s, ApiKey::DescribeConfigs, 4, 3, &desc_req).await?;
+        assert_eq!(desc_resp.results[0].error_code, 0);
+        assert!(
+            desc_resp.results[0]
+                .configs
+                .iter()
+                .any(|c| c.name.as_str() == "cleanup.policy"
+                    && c.value.as_ref().map(|v| v.as_str()) == Some("delete"))
+        );
+
+        // 3. Produce 3 records with timestamps 10_000, 20_000, 30_000 and verify ListOffsets(ts > 0).
+        for (i, ts) in [(0, 10_000i64), (1, 20_000), (2, 30_000)] {
+            let batch = borges_proto::build_single_record_batch_full(
+                0,
+                ts,
+                Some(b"k"),
+                Some(format!("v-{i}").as_bytes()),
+            );
+            let preq = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("ts-topic")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let presp: ProduceResponse =
+                round_trip(&mut s, ApiKey::Produce, 8, 10 + i, &preq).await?;
+            assert_eq!(presp.responses[0].partition_responses[0].error_code, 0);
+        }
+
+        let query_ts = |ts: i64| {
+            ListOffsetsRequest::default().with_topics(vec![
+                kafka_protocol::messages::list_offsets_request::ListOffsetsTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str("ts-topic")))
+                    .with_partitions(vec![
+                        kafka_protocol::messages::list_offsets_request::ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_timestamp(ts),
+                    ]),
+            ])
+        };
+
+        let r_15k: ListOffsetsResponse =
+            round_trip(&mut s, ApiKey::ListOffsets, 5, 20, &query_ts(15_000)).await?;
+        assert_eq!(r_15k.topics[0].partitions[0].offset, 1);
+
+        let r_25k: ListOffsetsResponse =
+            round_trip(&mut s, ApiKey::ListOffsets, 5, 21, &query_ts(25_000)).await?;
+        assert_eq!(r_25k.topics[0].partitions[0].offset, 2);
+
+        let r_99k: ListOffsetsResponse =
+            round_trip(&mut s, ApiKey::ListOffsets, 5, 22, &query_ts(99_000)).await?;
+        assert_eq!(r_99k.topics[0].partitions[0].offset, -1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

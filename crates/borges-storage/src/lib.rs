@@ -36,7 +36,7 @@ use tokio::sync::{RwLock, Semaphore, mpsc, oneshot, watch};
 
 pub use meta::{
     FileMetaStore, MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry,
-    RedbMetaStore, SegmentCommit, SegmentEntry,
+    RedbMetaStore, SegmentCommit, SegmentEntry, TopicConfig,
 };
 pub use raft_meta::{BrokerInfo, LocalRaftRouter, NodeId, RaftMetaStore, TypeConfig};
 pub use raft_persistent::{
@@ -45,8 +45,10 @@ pub use raft_persistent::{
     raft_change_membership_rpc, raft_replace_controller_rpc, serve_raft_rpc_full,
     serve_raft_rpc_with_heartbeats,
 };
+pub use raft_rpc::{RaftMtlsConfig, load_raft_mtls, serve_raft_rpc_full_with_mtls};
 pub use streamset::{
-    FlushStats, GcStats, PendingBatch, StreamsetConfig, StreamsetFlusher, run_streamset_gc_once,
+    FlushStats, GcStats, OrphanSweepStats, PendingBatch, StreamsetConfig, StreamsetFlusher,
+    run_orphan_s3_sweeper_once, run_streamset_gc_once,
 };
 
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
@@ -410,6 +412,15 @@ impl PartitionHandle {
         *self.hwm_rx.borrow()
     }
 
+    /// Returns the monotonic logical lower offset boundary (`log_start_offset`)
+    /// advanced by retention expiry.
+    pub fn log_start_offset(&self) -> i64 {
+        self.meta_store
+            .as_ref()
+            .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
+            .map_or(0, |pm| pm.log_start_offset)
+    }
+
     /// Subscribes to high-watermark updates for race-free Fetch long-polling.
     #[inline]
     pub fn subscribe_hwm(&self) -> watch::Receiver<i64> {
@@ -466,6 +477,30 @@ impl PartitionHandle {
     }
 
     pub async fn list_offsets(&self, timestamp: i64) -> Result<i64> {
+        let log_start = self
+            .meta_store
+            .as_ref()
+            .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
+            .map_or(0, |pm| pm.log_start_offset);
+        if timestamp == -2 {
+            return Ok(log_start);
+        }
+        if timestamp >= 0 {
+            // Kafka `offsetsForTimes`: return the first offset with `record.timestamp >= timestamp`
+            // across cold S3/Parquet + hot TailCache, or `-1` if no record matches.
+            let fetched = self.fetch(log_start, 64 * 1024 * 1024).await?;
+            if fetched.records.is_empty() {
+                return Ok(-1);
+            }
+            let decoded = borges_proto::decode_record_batches(&fetched.records)
+                .map_err(|e| anyhow::anyhow!("decoding records for ListOffsets: {e}"))?;
+            for rec in decoded {
+                if rec.timestamp >= timestamp {
+                    return Ok(rec.offset);
+                }
+            }
+            return Ok(-1);
+        }
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(PartitionCmd::ListOffsets { timestamp, reply })
@@ -1422,6 +1457,11 @@ impl StorageManager {
 
     pub fn wal_backend_name(&self) -> &'static str {
         self.wal.backend_name()
+    }
+
+    /// Returns the underlying `MetaStore` if shared metadata storage is configured.
+    pub fn meta_store(&self) -> Option<&Arc<dyn MetaStore>> {
+        self.meta_store.as_ref()
     }
 
     /// Current bytes held across the `StreamsetFlusher` queue, pending buffer, and in-flight PUTs.

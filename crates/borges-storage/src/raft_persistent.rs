@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::meta::{MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit};
+use crate::meta::{
+    MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit, TopicConfig,
+};
 use crate::raft_meta::{
     BrokerInfo, MetaCommand, MetaResponse, MetaStateData, NodeId, RaftSegmentCommit, TypeConfig,
 };
@@ -69,6 +71,8 @@ struct SmHeader {
     next_topic_id: u64,
     #[serde(default)]
     topic_ids: BTreeMap<String, u64>,
+    #[serde(default)]
+    topic_configs: BTreeMap<String, TopicConfig>,
     recent_commit_ids: std::collections::VecDeque<String>,
     #[serde(default)]
     pending_gc_objects: BTreeMap<String, u64>,
@@ -447,6 +451,7 @@ impl RedbRaftStateMachine {
                     next_streamset_id: hdr.next_streamset_id,
                     next_topic_id: hdr.next_topic_id,
                     topic_ids: hdr.topic_ids,
+                    topic_configs: hdr.topic_configs,
                     recent_commit_ids: hdr.recent_commit_ids,
                     pending_gc_objects: hdr.pending_gc_objects,
                     ..Default::default()
@@ -621,6 +626,7 @@ impl RedbRaftStateMachine {
             next_streamset_id: data.next_streamset_id,
             next_topic_id: data.next_topic_id,
             topic_ids: data.topic_ids,
+            topic_configs: data.topic_configs,
             recent_commit_ids: data.recent_commit_ids,
             pending_gc_objects: data.pending_gc_objects,
         })
@@ -912,7 +918,11 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                         .insert(MetaStateData::part_key(&e.topic, e.partition));
                                 }
                             }
-                            MetaCommand::CompleteGcObjects { .. } => {}
+                            MetaCommand::CompleteGcObjects { .. }
+                            | MetaCommand::AlterTopicConfig { .. } => {}
+                            MetaCommand::EnforceRetention { .. } => {
+                                all_partitions_dirty = true;
+                            }
                         }
                         resps.push(g.apply(cmd));
                     }
@@ -929,6 +939,7 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 next_streamset_id: g.next_streamset_id,
                 next_topic_id: g.next_topic_id,
                 topic_ids: g.topic_ids.clone(),
+                topic_configs: g.topic_configs.clone(),
                 recent_commit_ids: g.recent_commit_ids.clone(),
                 pending_gc_objects: g.pending_gc_objects.clone(),
             })
@@ -1171,6 +1182,12 @@ impl NetworkRaftMetaStore {
             leader_lease_ttl,
             pool: RpcConnPool::default(),
         }
+    }
+
+    /// Configures mutual TLS (`mTLS`) for 1-hop controller-to-leader RPCs.
+    pub fn with_mtls(mut self, mtls: Option<crate::raft_rpc::RaftMtlsConfig>) -> Self {
+        self.pool = RpcConnPool::with_mtls(mtls);
+        self
     }
 
     pub fn broker_id(&self) -> i32 {
@@ -1502,6 +1519,45 @@ impl MetaStore for NetworkRaftMetaStore {
 
     fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
         Ok(self.sm.is_object_referenced(object_key))
+    }
+
+    fn is_object_pending_gc(&self, object_key: &str) -> Result<bool> {
+        Ok(self
+            .sm
+            .snapshot_data()
+            .pending_gc_objects
+            .contains_key(object_key))
+    }
+
+    fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
+        Ok(self
+            .sm
+            .snapshot_data()
+            .topic_configs
+            .get(topic)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
+        config.validate()?;
+        match self.write_blocking(MetaCommand::AlterTopicConfig {
+            topic: topic.to_string(),
+            config,
+        })? {
+            MetaResponse::Bool(ok) => Ok(ok),
+            _ => anyhow::bail!("unexpected raft response for alter_topic_config"),
+        }
+    }
+
+    fn enforce_retention(&self, now_ms: u64, delete_after_ms: u64) -> Result<u64> {
+        match self.write_blocking(MetaCommand::EnforceRetention {
+            now_ms,
+            delete_after_ms,
+        })? {
+            MetaResponse::StreamsetId(n) => Ok(n),
+            _ => anyhow::bail!("unexpected raft response for enforce_retention"),
+        }
     }
 
     fn complete_gc_objects(&self, object_keys: &[String]) -> Result<()> {

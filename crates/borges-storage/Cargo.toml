@@ -14,10 +14,12 @@ futures.workspace = true
 object_store.workspace = true
 openraft.workspace = true
 redb.workspace = true
+rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = "0.26"
 tracing.workspace = true
 
 [dev-dependencies]

@@ -44,6 +44,52 @@ pub struct ProducerSeqState {
     pub last_base_offset: i64,
 }
 
+/// Durable per-topic configuration persisted in Raft `MetaStateData` and exposed
+/// authoritatively via Kafka `DescribeConfigs` / `IncrementalAlterConfigs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct TopicConfig {
+    /// Time-based retention in milliseconds (`-1` = infinite). Default: 7 days.
+    pub retention_ms: i64,
+    /// Per-partition size-based retention in bytes (`-1` = unlimited). Default: `-1`.
+    pub retention_bytes: i64,
+    /// Maximum single batch size in bytes. Default: 1 MiB.
+    pub max_message_bytes: i64,
+    /// Cleanup policy (only `"delete"` is supported; `"compact"` is explicitly rejected).
+    pub cleanup_policy: String,
+}
+
+impl Default for TopicConfig {
+    fn default() -> Self {
+        Self {
+            retention_ms: 7 * 24 * 3600 * 1000,
+            retention_bytes: -1,
+            max_message_bytes: 1024 * 1024,
+            cleanup_policy: "delete".to_string(),
+        }
+    }
+}
+
+impl TopicConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.cleanup_policy != "delete" {
+            anyhow::bail!(
+                "unsupported cleanup.policy '{}' (only 'delete' is supported)",
+                self.cleanup_policy
+            );
+        }
+        if self.retention_ms < -1 {
+            anyhow::bail!("invalid retention.ms {}", self.retention_ms);
+        }
+        if self.retention_bytes < -1 {
+            anyhow::bail!("invalid retention.bytes {}", self.retention_bytes);
+        }
+        if self.max_message_bytes <= 0 {
+            anyhow::bail!("invalid max.message.bytes {}", self.max_message_bytes);
+        }
+        Ok(())
+    }
+}
+
 /// Durable metadata for a single partition.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PartitionMeta {
@@ -51,9 +97,17 @@ pub struct PartitionMeta {
     pub topic_id: u64,
     pub lease_epoch: u64,
     pub next_offset: i64,
+    /// Monotonic logical lower offset boundary advanced by retention expiry.
+    /// Fetch requests below `log_start_offset` return `OFFSET_OUT_OF_RANGE`.
+    #[serde(default)]
+    pub log_start_offset: i64,
     #[serde(default)]
     pub leader_id: Option<i32>,
     pub segments: Vec<SegmentEntry>,
+    /// Per-segment max record timestamp (`segment.base_offset -> max_timestamp_ms`),
+    /// used by time-based `retention.ms` and `ListOffsets(timestamp > 0)`.
+    #[serde(default)]
+    pub segment_max_timestamps: BTreeMap<i64, i64>,
     /// Idempotent producer deduplication state (`producer_id -> ProducerSeqState`),
     /// persisted across crashes and stateless broker takeovers.
     #[serde(default)]
@@ -120,6 +174,28 @@ pub trait MetaStore: Send + Sync {
         partition: i32,
         offset: i64,
     ) -> Result<()>;
+
+    /// Returns the authoritative persisted [`TopicConfig`] for `topic` (or defaults).
+    fn get_topic_config(&self, _topic: &str) -> Result<TopicConfig> {
+        Ok(TopicConfig::default())
+    }
+
+    /// Validates and persists an updated [`TopicConfig`] for `topic`.
+    fn alter_topic_config(&self, _topic: &str, config: TopicConfig) -> Result<bool> {
+        config.validate()?;
+        Ok(true)
+    }
+
+    /// Enforces `retention.ms` and `retention.bytes` across all partitions, advancing
+    /// `log_start_offset` and tombstoning unreferenced objects for two-phase GC.
+    fn enforce_retention(&self, _now_ms: u64, _delete_after_ms: u64) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Returns `true` if `object_key` is currently tracked in `pending_gc_objects`.
+    fn is_object_pending_gc(&self, _object_key: &str) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Fetches a consumer group's committed offset for `(group_id, topic, partition)`,
     /// returning `None` if no offset has been committed yet.
@@ -339,6 +415,15 @@ impl MetaStore for FileMetaStore {
         let key = PersistedState::offset_key(group_id, topic, partition);
         Ok(state.consumer_offsets.get(&key).copied())
     }
+
+    fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
+        let _guard = self.lock.lock().unwrap();
+        let state = self.load_state()?;
+        Ok(state
+            .partitions
+            .values()
+            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -453,8 +538,10 @@ impl MetaStore for RedbMetaStore {
             topic_id: 0,
             lease_epoch,
             next_offset,
+            log_start_offset: 0,
             leader_id: None,
             segments,
+            segment_max_timestamps: BTreeMap::new(),
             producer_states: BTreeMap::new(),
         })
     }
@@ -479,8 +566,10 @@ impl MetaStore for RedbMetaStore {
             topic_id: 0,
             lease_epoch,
             next_offset,
+            log_start_offset: 0,
             leader_id: None,
             segments,
+            segment_max_timestamps: BTreeMap::new(),
             producer_states: BTreeMap::new(),
         })
     }
@@ -579,5 +668,18 @@ impl MetaStore for RedbMetaStore {
         let table = read_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
         let key = PersistedState::offset_key(group_id, topic, partition);
         Ok(table.get(key.as_str())?.map(|v| v.value()))
+    }
+
+    fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
+        let read_txn = self.db.begin_read()?;
+        let seg_table = read_txn.open_table(SEGMENTS_TABLE)?;
+        for item in seg_table.iter()? {
+            let (_, val) = item?;
+            let entry: SegmentEntry = serde_json::from_slice(val.value())?;
+            if entry.object_key == object_key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

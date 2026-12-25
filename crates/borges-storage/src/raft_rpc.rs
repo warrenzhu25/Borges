@@ -4,10 +4,13 @@
 //! connection pool, and `openraft::RaftNetwork` implementation with shared-secret auth.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -16,12 +19,102 @@ use openraft::raft::{
 };
 use openraft::{BasicNode, Raft};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::debug;
 
 use crate::raft_meta::{MetaCommand, MetaResponse, MetaStateData, NodeId, TypeConfig};
 use crate::raft_persistent::{HeartbeatTracker, RedbRaftStateMachine};
+
+/// Mutual TLS (mTLS) configuration for internal Raft & controller RPC traffic.
+/// Both peers verify each other's certificates against the trusted cluster CA.
+#[derive(Clone)]
+pub struct RaftMtlsConfig {
+    pub acceptor: TlsAcceptor,
+    pub connector: TlsConnector,
+    pub server_name: String,
+}
+
+impl std::fmt::Debug for RaftMtlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RaftMtlsConfig")
+            .field("server_name", &self.server_name)
+            .finish()
+    }
+}
+
+/// Loads a mutual-TLS (`mTLS`) server acceptor + client connector from PEM files.
+pub fn load_raft_mtls(
+    cert_path: impl AsRef<Path>,
+    key_path: impl AsRef<Path>,
+    ca_path: impl AsRef<Path>,
+    server_name: impl Into<String>,
+) -> Result<RaftMtlsConfig> {
+    let cert_p = cert_path.as_ref();
+    let key_p = key_path.as_ref();
+    let ca_p = ca_path.as_ref();
+
+    let mut cert_reader = BufReader::new(
+        File::open(cert_p)
+            .with_context(|| format!("opening Raft TLS cert {}", cert_p.display()))?,
+    );
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<_, _>>()
+        .context("parsing Raft TLS PEM certs")?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates found in {}", cert_p.display());
+    }
+
+    let mut key_reader = BufReader::new(
+        File::open(key_p).with_context(|| format!("opening Raft TLS key {}", key_p.display()))?,
+    );
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .context("parsing Raft TLS private key")?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_p.display()))?;
+
+    let mut ca_reader = BufReader::new(
+        File::open(ca_p).with_context(|| format!("opening Raft TLS CA {}", ca_p.display()))?,
+    );
+    let mut roots = RootCertStore::empty();
+    for ca_cert in rustls_pemfile::certs(&mut ca_reader) {
+        roots.add(ca_cert.context("parsing Raft CA cert")?)?;
+    }
+    if roots.is_empty() {
+        anyhow::bail!("no CA certificates found in {}", ca_p.display());
+    }
+
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), Arc::clone(&provider))
+            .build()
+            .context("building mTLS client verifier")?;
+
+    let server_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(certs.clone(), key.clone_key())
+        .context("building Raft mTLS ServerConfig")?;
+
+    let client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .context("building Raft mTLS ClientConfig")?;
+
+    let server_name = server_name.into();
+    let _ = ServerName::try_from(server_name.clone())
+        .map_err(|_| anyhow::anyhow!("invalid --raft-tls-server-name '{server_name}'"))?;
+
+    Ok(RaftMtlsConfig {
+        acceptor: TlsAcceptor::from(Arc::new(server_cfg)),
+        connector: TlsConnector::from(Arc::new(client_cfg)),
+        server_name,
+    })
+}
 
 /// Hard cap on any single internal Raft RPC frame (16 MiB) to prevent OOM on bogus prefixes.
 pub const MAX_RAFT_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -100,7 +193,10 @@ pub(crate) enum RaftRpcResp {
     Unauthorized,
 }
 
-async fn write_framed_json<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<()> {
+async fn write_framed_json<S: AsyncWrite + Unpin, T: Serialize>(
+    stream: &mut S,
+    msg: &T,
+) -> Result<()> {
     let payload = serde_json::to_vec(msg)?;
     if payload.len() > MAX_RAFT_FRAME_BYTES {
         anyhow::bail!("raft RPC frame {} exceeds 16 MiB cap", payload.len());
@@ -111,7 +207,9 @@ async fn write_framed_json<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Res
     Ok(())
 }
 
-async fn read_framed_json<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
+async fn read_framed_json<S: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    stream: &mut S,
+) -> Result<T> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -138,7 +236,7 @@ pub async fn serve_raft_rpc_with_heartbeats(
     auth_token: String,
     heartbeats: HeartbeatTracker,
 ) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, None, auth_token, heartbeats).await
+    serve_raft_rpc_inner(listener, raft, None, auth_token, heartbeats, None).await
 }
 
 /// Serves full internal Raft RPCs including read-only state snapshots for stateless Data Brokers.
@@ -149,18 +247,56 @@ pub async fn serve_raft_rpc_full(
     auth_token: String,
     heartbeats: HeartbeatTracker,
 ) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats).await
+    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats, None).await
 }
 
-/// Lightweight persistent TCP keep-alive pool for internal Raft & controller RPCs.
-/// Eliminates per-RPC TCP 3-way handshake overhead while transparently reconnecting
-/// on stale/reset sockets.
+/// Serves full internal Raft RPCs over optional mutual TLS (`mTLS`).
+pub async fn serve_raft_rpc_full_with_mtls(
+    listener: TcpListener,
+    raft: Raft<TypeConfig>,
+    sm: RedbRaftStateMachine,
+    auth_token: String,
+    heartbeats: HeartbeatTracker,
+    mtls: Option<RaftMtlsConfig>,
+) -> Result<()> {
+    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats, mtls).await
+}
+
+enum RpcStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl RpcStream {
+    async fn call(&mut self, req: &RaftRpcReq) -> Result<RaftRpcResp> {
+        match self {
+            RpcStream::Plain(s) => {
+                write_framed_json(s, req).await?;
+                read_framed_json(s).await
+            }
+            RpcStream::Tls(s) => {
+                write_framed_json(s.as_mut(), req).await?;
+                read_framed_json(s.as_mut()).await
+            }
+        }
+    }
+}
+
+/// Lightweight persistent TCP/mTLS keep-alive pool for internal Raft & controller RPCs.
 #[derive(Clone, Default)]
 pub(crate) struct RpcConnPool {
-    idle: Arc<std::sync::Mutex<HashMap<String, Vec<TcpStream>>>>,
+    idle: Arc<std::sync::Mutex<HashMap<String, Vec<RpcStream>>>>,
+    mtls: Option<RaftMtlsConfig>,
 }
 
 impl RpcConnPool {
+    pub(crate) fn with_mtls(mtls: Option<RaftMtlsConfig>) -> Self {
+        Self {
+            idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            mtls,
+        }
+    }
+
     pub(crate) async fn call(
         &self,
         addr: &str,
@@ -172,11 +308,7 @@ impl RpcConnPool {
             g.get_mut(addr).and_then(Vec::pop)
         };
         if let Some(mut stream) = pooled {
-            let attempt = tokio::time::timeout(timeout, async {
-                write_framed_json(&mut stream, req).await?;
-                read_framed_json(&mut stream).await
-            })
-            .await;
+            let attempt = tokio::time::timeout(timeout, stream.call(req)).await;
             if let Ok(Ok(resp)) = attempt
                 && !matches!(
                     resp,
@@ -188,18 +320,24 @@ impl RpcConnPool {
                 self.return_conn(addr, stream);
                 return Ok(resp);
             }
-            // Pooled socket closed or stale peer returned a Raft error; reconnect below.
         }
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
             .map_err(|_| anyhow::anyhow!("RPC connect timeout to {addr}"))??;
-        let _ = stream.set_nodelay(true);
-        let resp = tokio::time::timeout(timeout, async {
-            write_framed_json(&mut stream, req).await?;
-            read_framed_json(&mut stream).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("RPC timeout to {addr}"))??;
+        let _ = tcp.set_nodelay(true);
+        let mut stream = if let Some(ref mtls) = self.mtls {
+            let sni = ServerName::try_from(mtls.server_name.clone())
+                .map_err(|_| anyhow::anyhow!("invalid mTLS server name"))?;
+            let tls = tokio::time::timeout(timeout, mtls.connector.connect(sni, tcp))
+                .await
+                .map_err(|_| anyhow::anyhow!("mTLS handshake timeout to {addr}"))??;
+            RpcStream::Tls(Box::new(tls))
+        } else {
+            RpcStream::Plain(tcp)
+        };
+        let resp = tokio::time::timeout(timeout, stream.call(req))
+            .await
+            .map_err(|_| anyhow::anyhow!("RPC timeout to {addr}"))??;
         if !matches!(
             resp,
             RaftRpcResp::AppendEntries(Err(_))
@@ -211,7 +349,7 @@ impl RpcConnPool {
         Ok(resp)
     }
 
-    fn return_conn(&self, addr: &str, stream: TcpStream) {
+    fn return_conn(&self, addr: &str, stream: RpcStream) {
         let mut g = self.idle.lock().unwrap();
         let vec = g.entry(addr.to_string()).or_default();
         if vec.len() < 4 {
@@ -226,147 +364,29 @@ async fn serve_raft_rpc_inner(
     sm: Option<RedbRaftStateMachine>,
     auth_token: String,
     heartbeats: HeartbeatTracker,
+    mtls: Option<RaftMtlsConfig>,
 ) -> Result<()> {
     loop {
-        let (mut stream, peer) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let raft = raft.clone();
         let sm = sm.clone();
         let expected_token = auth_token.clone();
         let hb = heartbeats.clone();
+        let acceptor = mtls.as_ref().map(|m| m.acceptor.clone());
         tokio::spawn(async move {
-            let res: Result<()> = async {
-                // Persistent keep-alive loop: serves multiple framed RPCs per TCP connection
-                // and exits cleanly on peer EOF or 60s idle timeout.
-                loop {
-                    let req: RaftRpcReq = match tokio::time::timeout(
-                        Duration::from_secs(60),
-                        read_framed_json(&mut stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(_)) | Err(_) => break,
-                    };
-                    let resp = match req {
-                        RaftRpcReq::AppendEntries { token, req } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::AppendEntries(raft.append_entries(req).await)
-                            }
-                        }
-                        RaftRpcReq::Vote { token, req } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::Vote(raft.vote(req).await)
-                            }
-                        }
-                        RaftRpcReq::InstallSnapshot { token, req } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
-                            }
-                        }
-                        RaftRpcReq::ClientWrite { token, cmd } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                match raft.client_write(cmd).await {
-                                    Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
-                                    Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::Heartbeat {
-                            token,
-                            broker_id,
-                            incarnation_id,
-                        } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                // Verify Raft leader still holds quorum before renewing broker lease.
-                                match raft.ensure_linearizable().await {
-                                    Ok(_) => {
-                                        hb.record(broker_id, incarnation_id);
-                                        RaftRpcResp::Heartbeat(Ok(()))
-                                    }
-                                    Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::GetState { token } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else if let Some(ref sm) = sm {
-                                RaftRpcResp::State(Ok(sm.snapshot_data()))
-                            } else {
-                                RaftRpcResp::State(Err(
-                                    "state snapshots disabled on this Raft RPC listener"
-                                        .to_string(),
-                                ))
-                            }
-                        }
-                        RaftRpcReq::AddLearner {
-                            token,
-                            node_id,
-                            addr,
-                        } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                match raft.add_learner(node_id, BasicNode { addr }, true).await {
-                                    Ok(_) => RaftRpcResp::AdminOk(Ok(())),
-                                    Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::ChangeMembership {
-                            token,
-                            voters,
-                            retain,
-                        } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                match raft.change_membership(voters, retain).await {
-                                    Ok(_) => RaftRpcResp::AdminOk(Ok(())),
-                                    Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::GetMembership { token } => {
-                            if !token_matches(&token, &expected_token) {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                let voters: BTreeSet<NodeId> = raft
-                                    .metrics()
-                                    .borrow()
-                                    .membership_config
-                                    .membership()
-                                    .voter_ids()
-                                    .collect();
-                                RaftRpcResp::Membership(Ok(voters))
-                            }
-                        }
-                    };
-                    let is_fatal = matches!(
-                        resp,
-                        RaftRpcResp::AppendEntries(Err(RaftError::Fatal(_)))
-                            | RaftRpcResp::Vote(Err(RaftError::Fatal(_)))
-                            | RaftRpcResp::InstallSnapshot(Err(RaftError::Fatal(_)))
-                    );
-                    write_framed_json(&mut stream, &resp).await?;
-                    if is_fatal {
-                        break;
+            let res: Result<()> = if let Some(acceptor) = acceptor {
+                match tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream)).await {
+                    Ok(Ok(mut tls_stream)) => {
+                        handle_raft_rpc_stream(&mut tls_stream, raft, sm, expected_token, hb).await
                     }
+                    Ok(Err(e)) => Err(anyhow::anyhow!("mTLS handshake failed: {e}")),
+                    Err(_) => Err(anyhow::anyhow!("mTLS handshake timed out")),
                 }
-                Ok(())
-            }
-            .await;
+            } else {
+                let mut plain_stream = stream;
+                handle_raft_rpc_stream(&mut plain_stream, raft, sm, expected_token, hb).await
+            };
             if let Err(e) = res {
                 debug!(%peer, error = %e, "raft RPC connection error");
             }
@@ -374,7 +394,140 @@ async fn serve_raft_rpc_inner(
     }
 }
 
-/// `openraft` TCP network factory using bounded JSON frames + shared-secret auth.
+async fn handle_raft_rpc_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    raft: Raft<TypeConfig>,
+    sm: Option<RedbRaftStateMachine>,
+    expected_token: String,
+    hb: HeartbeatTracker,
+) -> Result<()> {
+    // Persistent keep-alive loop: serves multiple framed RPCs per connection
+    // and exits cleanly on peer EOF or 60s idle timeout.
+    loop {
+        let req: RaftRpcReq =
+            match tokio::time::timeout(Duration::from_secs(60), read_framed_json(stream)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) | Err(_) => break,
+            };
+        let resp = match req {
+            RaftRpcReq::AppendEntries { token, req } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    RaftRpcResp::AppendEntries(raft.append_entries(req).await)
+                }
+            }
+            RaftRpcReq::Vote { token, req } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    RaftRpcResp::Vote(raft.vote(req).await)
+                }
+            }
+            RaftRpcReq::InstallSnapshot { token, req } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
+                }
+            }
+            RaftRpcReq::ClientWrite { token, cmd } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    match raft.client_write(cmd).await {
+                        Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
+                        Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
+                    }
+                }
+            }
+            RaftRpcReq::Heartbeat {
+                token,
+                broker_id,
+                incarnation_id,
+            } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    // Verify Raft leader still holds quorum before renewing broker lease.
+                    match raft.ensure_linearizable().await {
+                        Ok(_) => {
+                            hb.record(broker_id, incarnation_id);
+                            RaftRpcResp::Heartbeat(Ok(()))
+                        }
+                        Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
+                    }
+                }
+            }
+            RaftRpcReq::GetState { token } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else if let Some(ref sm) = sm {
+                    RaftRpcResp::State(Ok(sm.snapshot_data()))
+                } else {
+                    RaftRpcResp::State(Err(
+                        "state snapshots disabled on this Raft RPC listener".to_string()
+                    ))
+                }
+            }
+            RaftRpcReq::AddLearner {
+                token,
+                node_id,
+                addr,
+            } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    match raft.add_learner(node_id, BasicNode { addr }, true).await {
+                        Ok(_) => RaftRpcResp::AdminOk(Ok(())),
+                        Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
+                    }
+                }
+            }
+            RaftRpcReq::ChangeMembership {
+                token,
+                voters,
+                retain,
+            } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    match raft.change_membership(voters, retain).await {
+                        Ok(_) => RaftRpcResp::AdminOk(Ok(())),
+                        Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
+                    }
+                }
+            }
+            RaftRpcReq::GetMembership { token } => {
+                if !token_matches(&token, &expected_token) {
+                    RaftRpcResp::Unauthorized
+                } else {
+                    let voters: BTreeSet<NodeId> = raft
+                        .metrics()
+                        .borrow()
+                        .membership_config
+                        .membership()
+                        .voter_ids()
+                        .collect();
+                    RaftRpcResp::Membership(Ok(voters))
+                }
+            }
+        };
+        let is_fatal = matches!(
+            resp,
+            RaftRpcResp::AppendEntries(Err(RaftError::Fatal(_)))
+                | RaftRpcResp::Vote(Err(RaftError::Fatal(_)))
+                | RaftRpcResp::InstallSnapshot(Err(RaftError::Fatal(_)))
+        );
+        write_framed_json(stream, &resp).await?;
+        if is_fatal {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `openraft` TCP/mTLS network factory using bounded JSON frames + shared-secret auth.
 #[derive(Clone)]
 pub struct TcpRaftNetworkFactory {
     auth_token: String,
@@ -386,6 +539,13 @@ impl TcpRaftNetworkFactory {
         Self {
             auth_token: auth_token.into(),
             pool: RpcConnPool::default(),
+        }
+    }
+
+    pub fn with_mtls(auth_token: impl Into<String>, mtls: Option<RaftMtlsConfig>) -> Self {
+        Self {
+            auth_token: auth_token.into(),
+            pool: RpcConnPool::with_mtls(mtls),
         }
     }
 }
@@ -596,4 +756,207 @@ pub async fn raft_replace_controller_rpc(
     }
     raft_change_membership_rpc(controller_addrs, auth_token, new_voters.clone(), false).await?;
     Ok(new_voters)
+}
+
+#[cfg(test)]
+mod mtls_tests {
+    use super::*;
+    use crate::raft_persistent::{RedbRaftLogStore, RedbRaftStateMachine};
+    use openraft::Config;
+    use std::process::Command;
+
+    fn run_openssl(args: &[&str]) {
+        let st = Command::new("openssl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl must be installed");
+        assert!(st.success(), "openssl failed: {args:?}");
+    }
+
+    /// Proves internal Raft/Controller RPC mTLS enforces mutual certificate verification:
+    ///   1. Plaintext client connecting to mTLS Raft port is rejected.
+    ///   2. Rogue client with a certificate signed by an untrusted CA is rejected.
+    ///   3. Valid mTLS client signed by the cluster CA succeeds on `GetMembership`.
+    #[tokio::test]
+    async fn raft_rpc_mtls_enforces_mutual_auth_and_rejects_rogue_ca() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-raft-mtls-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+
+        // Generate Cluster CA + Node cert signed by Cluster CA.
+        let ca_key = dir.join("ca.key");
+        let ca_crt = dir.join("ca.crt");
+        let node_key = dir.join("node.key");
+        let node_csr = dir.join("node.csr");
+        let node_crt = dir.join("node.crt");
+        let ext = dir.join("ext.cnf");
+        std::fs::write(
+            &ext,
+            "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+        )?;
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_crt.to_str().unwrap(),
+            "-subj",
+            "/CN=borges-ca",
+            "-days",
+            "1",
+        ]);
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            node_key.to_str().unwrap(),
+            "-out",
+            node_csr.to_str().unwrap(),
+            "-subj",
+            "/CN=localhost",
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            node_csr.to_str().unwrap(),
+            "-CA",
+            ca_crt.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            node_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().unwrap(),
+        ]);
+
+        // Generate a Rogue CA + Rogue Client cert (NOT trusted by Cluster CA).
+        let rogue_ca_key = dir.join("rogue-ca.key");
+        let rogue_ca_crt = dir.join("rogue-ca.crt");
+        let rogue_key = dir.join("rogue.key");
+        let rogue_csr = dir.join("rogue.csr");
+        let rogue_crt = dir.join("rogue.crt");
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            rogue_ca_key.to_str().unwrap(),
+            "-out",
+            rogue_ca_crt.to_str().unwrap(),
+            "-subj",
+            "/CN=rogue-ca",
+            "-days",
+            "1",
+        ]);
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            rogue_key.to_str().unwrap(),
+            "-out",
+            rogue_csr.to_str().unwrap(),
+            "-subj",
+            "/CN=localhost",
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            rogue_csr.to_str().unwrap(),
+            "-CA",
+            rogue_ca_crt.to_str().unwrap(),
+            "-CAkey",
+            rogue_ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            rogue_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().unwrap(),
+        ]);
+
+        let valid_mtls = load_raft_mtls(&node_crt, &node_key, &ca_crt, "localhost")?;
+        // Rogue client trusts Cluster CA (so server handshake passes) but presents a rogue client cert!
+        let rogue_mtls = load_raft_mtls(&rogue_crt, &rogue_key, &ca_crt, "localhost")?;
+
+        let log_store = RedbRaftLogStore::open(dir.join("log.redb"))?;
+        let sm = RedbRaftStateMachine::open(dir.join("sm.redb"))?;
+        let cfg = Arc::new(Config::default().validate()?);
+        let net = TcpRaftNetworkFactory::with_mtls("secret-tok", Some(valid_mtls.clone()));
+        let raft = Raft::new(1, cfg, net, log_store, sm.clone()).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        raft.initialize(std::collections::BTreeMap::from([(
+            1,
+            BasicNode { addr: addr.clone() },
+        )]))
+        .await?;
+
+        let srv = tokio::spawn(serve_raft_rpc_full_with_mtls(
+            listener,
+            raft.clone(),
+            sm,
+            "secret-tok".into(),
+            HeartbeatTracker::default(),
+            Some(valid_mtls.clone()),
+        ));
+
+        let req = RaftRpcReq::GetMembership {
+            token: "secret-tok".into(),
+        };
+
+        // 1. Plaintext RPC to mTLS port MUST fail.
+        let plain_pool = RpcConnPool::default();
+        assert!(
+            plain_pool
+                .call(&addr, &req, Duration::from_secs(2))
+                .await
+                .is_err(),
+            "plaintext client must be rejected by mTLS Raft RPC server"
+        );
+
+        // 2. Rogue client cert (wrong CA) MUST fail mTLS verification.
+        let rogue_pool = RpcConnPool::with_mtls(Some(rogue_mtls));
+        assert!(
+            rogue_pool
+                .call(&addr, &req, Duration::from_secs(2))
+                .await
+                .is_err(),
+            "rogue-CA client certificate must be rejected by mTLS Raft RPC server"
+        );
+
+        // 3. Valid mTLS client MUST succeed and return voter {1}!
+        let valid_pool = RpcConnPool::with_mtls(Some(valid_mtls));
+        let resp = valid_pool.call(&addr, &req, Duration::from_secs(2)).await?;
+        match resp {
+            RaftRpcResp::Membership(Ok(voters)) => assert!(voters.contains(&1)),
+            other => panic!("expected Membership(Ok({{1}})), got {other:?}"),
+        }
+
+        srv.abort();
+        let _ = raft.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -236,7 +236,10 @@ async fn flusher_loop(
     let mut has_sync_waiter = false;
     let mut flush_wanted = false;
     let sem = Arc::new(Semaphore::new(max_in_flight));
-    let mut ticker = tokio::time::interval(cfg.flush_interval);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + cfg.flush_interval,
+        cfg.flush_interval,
+    );
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sync_deadline: Option<tokio::time::Instant> = None;
 
@@ -327,6 +330,9 @@ async fn flusher_loop(
                         }
                     }
                     Some(FlusherCmd::FlushNow(reply)) => {
+                        // Drain all earlier in-flight uploads FIRST so newer pending batches
+                        // never overtake and commit ahead of older offsets.
+                        let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
                         let batches = std::mem::take(&mut pending);
                         let _guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
@@ -342,7 +348,6 @@ async fn flusher_loop(
                                 bytes_flushed: 0,
                             })
                         };
-                        let _ = sem.acquire_many(max_in_flight as u32).await;
                         let _ = reply.send(res);
                     }
                     None => {
@@ -696,6 +701,80 @@ pub async fn run_streamset_gc_once(
     })
 }
 
+/// Summary of a single fail-closed orphan S3 Streamset sweep pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanSweepStats {
+    pub scanned: usize,
+    pub skipped_too_young: usize,
+    pub orphans_found: usize,
+    pub deleted: usize,
+    pub deleted_bytes: u64,
+    pub dry_run: bool,
+}
+
+/// Safe fail-closed orphan S3 object sweeper:
+///
+/// Reclaims S3 objects under `streamsets/` that were uploaded by a broker which crashed
+/// or was fenced BEFORE committing to Raft (`MetaStateData`).
+///
+/// Safety guarantees:
+///   1. **Age guard**: skips any object younger than `min_age` (set strictly above
+///      `2 * commit_deadline + max_clock_skew`) so in-flight Mode A uploads are NEVER touched.
+///   2. **Fail-closed metadata guard**: skips any object referenced by any live partition
+///      (`is_object_referenced`) OR currently tracked in `pending_gc_objects` (`is_object_pending_gc`).
+pub async fn run_orphan_s3_sweeper_once(
+    store: &Arc<dyn ObjectStore>,
+    meta: &Arc<dyn MetaStore>,
+    min_age: Duration,
+    now_ms: u64,
+    dry_run: bool,
+) -> Result<OrphanSweepStats> {
+    use futures::TryStreamExt;
+
+    let prefix = ObjectPath::from("streamsets");
+    let objs: Vec<object_store::ObjectMeta> = store.list(Some(&prefix)).try_collect().await?;
+    let mut stats = OrphanSweepStats {
+        scanned: objs.len(),
+        dry_run,
+        ..Default::default()
+    };
+
+    let min_age_ms = u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX);
+    for obj in objs {
+        let key = obj.location.to_string();
+        let last_mod_ms = obj.last_modified.timestamp_millis().max(0) as u64;
+        if now_ms.saturating_sub(last_mod_ms) < min_age_ms {
+            stats.skipped_too_young += 1;
+            continue;
+        }
+        let meta_chk = Arc::clone(meta);
+        let key_chk = key.clone();
+        let is_known = tokio::task::spawn_blocking(move || -> Result<bool> {
+            Ok(meta_chk.is_object_referenced(&key_chk)?
+                || meta_chk.is_object_pending_gc(&key_chk)?)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("orphan check blocking task panicked: {e}"))??;
+        if is_known {
+            continue;
+        }
+        stats.orphans_found += 1;
+        if dry_run {
+            continue;
+        }
+        match store.delete(&obj.location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                stats.deleted += 1;
+                stats.deleted_bytes += obj.size;
+            }
+            Err(e) => {
+                warn!(object_key = %key, error = %e, "failed to delete orphan S3 object; will retry");
+            }
+        }
+    }
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,6 +915,88 @@ mod tests {
             .unwrap();
         ack_rx.await.unwrap().unwrap();
         assert_eq!(flusher.buffered_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn orphan_s3_sweeper_deletes_aged_orphans_and_preserves_inflight_and_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-orphan-sweep-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(FileMetaStore::open(dir.join("meta.json")).unwrap());
+        meta.create_topic("orp", 1).unwrap();
+        let pm = meta.acquire_partition_lease("orp", 0).unwrap();
+
+        let live_key = "streamsets/aa/seg-live.bst";
+        let orphan_key = "streamsets/bb/seg-orphan.bst";
+        store
+            .put(
+                &ObjectPath::from(live_key),
+                PutPayload::from_static(b"live"),
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &ObjectPath::from(orphan_key),
+                PutPayload::from_static(b"orphan-leaked"),
+            )
+            .await
+            .unwrap();
+        meta.commit_streamset(&[SegmentCommit {
+            topic: "orp".into(),
+            partition: 0,
+            expected_epoch: pm.lease_epoch,
+            entry: SegmentEntry {
+                base_offset: 0,
+                next_offset: 1,
+                object_key: live_key.into(),
+                byte_offset: 0,
+                byte_len: 4,
+            },
+            producer_updates: vec![],
+        }])
+        .unwrap();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. With min_age = 60s at `now_ms`, orphan is too young (models in-flight Mode A PUT):
+        // sweeper MUST skip it!
+        let young =
+            run_orphan_s3_sweeper_once(&store, &meta, Duration::from_secs(60), now_ms, false)
+                .await
+                .unwrap();
+        assert_eq!(young.deleted, 0);
+        assert_eq!(young.skipped_too_young, 2);
+        assert!(store.head(&ObjectPath::from(orphan_key)).await.is_ok());
+
+        // 2. After 120s elapse (`now_ms + 120_000`), sweeper deletes ONLY `orphan_key` and
+        // preserves `live_key`!
+        let aged = run_orphan_s3_sweeper_once(
+            &store,
+            &meta,
+            Duration::from_secs(60),
+            now_ms + 120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(aged.orphans_found, 1);
+        assert_eq!(aged.deleted, 1);
+        assert_eq!(aged.deleted_bytes, 13);
+        assert!(store.head(&ObjectPath::from(orphan_key)).await.is_err());
+        assert!(store.head(&ObjectPath::from(live_key)).await.is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
