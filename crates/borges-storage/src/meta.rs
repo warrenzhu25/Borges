@@ -3,9 +3,8 @@
 //! PoC implementation uses atomic write-and-rename JSON persistence (`FileMetaStore`);
 //! the trait boundary is designed to be backed by embedded `openraft` or Postgres/etcd.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -225,8 +224,10 @@ pub trait MetaStore: Send + Sync {
 
     /// Release-mode fail-closed GC guard: returns `true` if `object_key` is STILL referenced
     /// by any live partition's segment list (in which case GC MUST refuse physical deletion).
+    /// Defaults to `Ok(true)` (fail-closed) so any backend that forgets to override it can
+    /// NEVER accidentally delete live S3 objects.
     fn is_object_referenced(&self, _object_key: &str) -> Result<bool> {
-        Ok(false)
+        Ok(true)
     }
 
     /// Phase 2 completion: removes physically deleted Streamset keys from the GC tombstone map.
@@ -235,16 +236,7 @@ pub trait MetaStore: Send + Sync {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct PersistedState {
-    next_streamset_id: u64,
-    topics: HashMap<String, i32>,
-    /// Keyed by `"{topic}:{partition}"` for clean JSON serialization.
-    partitions: HashMap<String, PartitionMeta>,
-    /// Keyed by `"{group_id}:{topic}:{partition}"`.
-    #[serde(default)]
-    consumer_offsets: HashMap<String, i64>,
-}
+struct PersistedState;
 
 impl PersistedState {
     fn part_key(topic: &str, partition: i32) -> String {
@@ -256,178 +248,8 @@ impl PersistedState {
     }
 }
 
-/// File-backed `MetaStore` using atomic temp-file write + rename.
-/// Safe for single-host multi-broker failover testing.
-pub struct FileMetaStore {
-    path: PathBuf,
-    lock: Mutex<()>,
-}
-
-impl FileMetaStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let store = Self {
-            path,
-            lock: Mutex::new(()),
-        };
-        if !store.path.exists() {
-            store.save_state(&PersistedState::default())?;
-        }
-        Ok(store)
-    }
-
-    fn load_state(&self) -> Result<PersistedState> {
-        let data = std::fs::read(&self.path)
-            .with_context(|| format!("reading metadata {}", self.path.display()))?;
-        let state = serde_json::from_slice(&data)
-            .with_context(|| format!("parsing metadata {}", self.path.display()))?;
-        Ok(state)
-    }
-
-    fn save_state(&self, state: &PersistedState) -> Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(state)?;
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
-    }
-}
-
-impl MetaStore for FileMetaStore {
-    fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
-        let _guard = self.lock.lock().unwrap();
-        let mut state = self.load_state()?;
-        let count = num_partitions.max(1);
-        if let Some(existing) = state.topics.get_mut(topic) {
-            if count > *existing {
-                *existing = count;
-                self.save_state(&state)?;
-            }
-            return Ok(false);
-        }
-        state.topics.insert(topic.to_string(), count);
-        self.save_state(&state)?;
-        Ok(true)
-    }
-
-    fn list_topics(&self) -> Result<Vec<(String, i32)>> {
-        let _guard = self.lock.lock().unwrap();
-        let state = self.load_state()?;
-        Ok(state.topics.into_iter().collect())
-    }
-
-    fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let _guard = self.lock.lock().unwrap();
-        let mut state = self.load_state()?;
-        let count = state
-            .topics
-            .entry(topic.to_string())
-            .or_insert(partition + 1);
-        if partition + 1 > *count {
-            *count = partition + 1;
-        }
-        let key = PersistedState::part_key(topic, partition);
-        let meta = state.partitions.entry(key).or_default();
-        meta.lease_epoch += 1;
-        let cloned = meta.clone();
-        self.save_state(&state)?;
-        Ok(cloned)
-    }
-
-    fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let _guard = self.lock.lock().unwrap();
-        let state = self.load_state()?;
-        let key = PersistedState::part_key(topic, partition);
-        Ok(state.partitions.get(&key).cloned().unwrap_or_default())
-    }
-
-    fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        if commits.is_empty() {
-            return Ok(());
-        }
-        let _guard = self.lock.lock().unwrap();
-        let mut state = self.load_state()?;
-
-        // First pass: validate every partition's lease_epoch (fencing).
-        for c in commits {
-            let key = PersistedState::part_key(&c.topic, c.partition);
-            let actual = state.partitions.get(&key).map_or(0, |m| m.lease_epoch);
-            if actual != c.expected_epoch {
-                return Err(MetaError::StaleLeaseEpoch {
-                    topic: c.topic.clone(),
-                    partition: c.partition,
-                    expected: c.expected_epoch,
-                    actual,
-                });
-            }
-        }
-
-        // Second pass: apply all segment commits atomically.
-        for c in commits {
-            let key = PersistedState::part_key(&c.topic, c.partition);
-            let meta = state.partitions.entry(key).or_default();
-            meta.next_offset = meta.next_offset.max(c.entry.next_offset);
-            meta.segments.push(c.entry.clone());
-            // Concurrent Streamset uploads may finish out of order under S3 retries;
-            // keep segments sorted by `base_offset` so sequential Fetch never skips a range.
-            meta.segments.sort_by_key(|s| s.base_offset);
-        }
-
-        self.save_state(&state)?;
-        Ok(())
-    }
-
-    fn next_streamset_id(&self) -> Result<u64> {
-        let _guard = self.lock.lock().unwrap();
-        let mut state = self.load_state()?;
-        state.next_streamset_id += 1;
-        let id = state.next_streamset_id;
-        self.save_state(&state)?;
-        Ok(id)
-    }
-
-    fn commit_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-        offset: i64,
-    ) -> Result<()> {
-        let _guard = self.lock.lock().unwrap();
-        let mut state = self.load_state()?;
-        let key = PersistedState::offset_key(group_id, topic, partition);
-        state.consumer_offsets.insert(key, offset);
-        self.save_state(&state)?;
-        Ok(())
-    }
-
-    fn fetch_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-    ) -> Result<Option<i64>> {
-        let _guard = self.lock.lock().unwrap();
-        let state = self.load_state()?;
-        let key = PersistedState::offset_key(group_id, topic, partition);
-        Ok(state.consumer_offsets.get(&key).copied())
-    }
-
-    fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
-        let _guard = self.lock.lock().unwrap();
-        let state = self.load_state()?;
-        Ok(state
-            .partitions
-            .values()
-            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key)))
-    }
-}
-
 // ---------------------------------------------------------------------------
-// RedbMetaStore: O(log N) embedded ACID B-Tree MetaStore (eliminates JSON O(N) rewrite cliff)
+// RedbMetaStore: O(log N) embedded ACID B-Tree MetaStore
 // ---------------------------------------------------------------------------
 
 use redb::{Database, ReadableTable, TableDefinition};

@@ -1271,6 +1271,9 @@ async fn dst_scenario_7_two_phase_gc_vs_slow_cold_fetch_and_inflight_upload() {
         fn list_gc_eligible_objects(&self, now_ms: u64) -> anyhow::Result<Vec<String>> {
             Ok(self.sm.list_gc_eligible_objects(now_ms))
         }
+        fn is_object_referenced(&self, object_key: &str) -> anyhow::Result<bool> {
+            Ok(self.sm.is_object_referenced(object_key))
+        }
         fn complete_gc_objects(&self, keys: &[String]) -> anyhow::Result<()> {
             let raft = self.raft.clone();
             let ks = keys.to_vec();

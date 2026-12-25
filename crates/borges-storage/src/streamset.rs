@@ -779,7 +779,7 @@ pub async fn run_orphan_s3_sweeper_once(
 mod tests {
     use super::*;
     use crate::chaos::{ChaosConfig, ChaosObjectStore};
-    use crate::meta::FileMetaStore;
+    use crate::meta::RedbMetaStore;
     use object_store::memory::InMemory;
     use std::collections::HashSet;
 
@@ -838,7 +838,7 @@ mod tests {
         chaos.set_hung_delay_ms(5_000);
         let store: Arc<dyn ObjectStore> = chaos.clone();
         let meta: Arc<dyn MetaStore> =
-            Arc::new(FileMetaStore::open(dir.join("meta.json")).unwrap());
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
         meta.create_topic("bp", 1).unwrap();
         let pm = meta.acquire_partition_lease("bp", 0).unwrap();
 
@@ -931,7 +931,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let meta: Arc<dyn MetaStore> =
-            Arc::new(FileMetaStore::open(dir.join("meta.json")).unwrap());
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
         meta.create_topic("orp", 1).unwrap();
         let pm = meta.acquire_partition_lease("orp", 0).unwrap();
 

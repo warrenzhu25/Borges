@@ -1913,7 +1913,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use borges_storage::{FileMetaStore, MetaError, MetaStore, SegmentCommit, SegmentEntry};
+        use borges_storage::{MetaError, MetaStore, RedbMetaStore, SegmentCommit, SegmentEntry};
         use object_store::local::LocalFileSystem;
 
         let root = std::env::temp_dir().join(format!("borges-takeover-{}", std::process::id()));
@@ -1925,7 +1925,7 @@ mod tests {
         std::fs::create_dir_all(&obj_dir)?;
 
         let store_a = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta_a = Arc::new(FileMetaStore::open(&meta_path)?);
+        let meta_a = Arc::new(RedbMetaStore::open(&meta_path)?);
         let wal_a = WalBackend::open(wal_a_dir.join("broker.wal"), WalMode::Auto)?;
         let storage_a = StorageManager::with_shared_storage(
             wal_a,
@@ -1992,7 +1992,7 @@ mod tests {
         // Start brand-new stateless Broker B with an empty local WAL directory.
         let takeover_start = Instant::now();
         let store_b = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta_b = Arc::new(FileMetaStore::open(&meta_path)?);
+        let meta_b = Arc::clone(&meta_a);
         let wal_b = WalBackend::open(wal_b_dir.join("broker.wal"), WalMode::Auto)?;
         let storage_b = StorageManager::with_shared_storage(
             wal_b,
@@ -2107,7 +2107,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use borges_storage::{FileMetaStore, MetaStore};
+        use borges_storage::{MetaStore, RedbMetaStore};
         use kafka_protocol::messages::{
             GroupId,
             join_group_request::JoinGroupRequestProtocol,
@@ -2124,12 +2124,12 @@ mod tests {
         std::fs::create_dir_all(&obj_dir)?;
 
         let store_a = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta_a: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let meta_a: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(&meta_path)?);
         let wal_a = WalBackend::open(root.join("a.wal"), WalMode::Null)?;
         let storage_a = StorageManager::with_shared_storage(
             wal_a,
             store_a,
-            meta_a,
+            Arc::clone(&meta_a),
             1024 * 1024,
             Duration::from_secs(60),
         );
@@ -2220,7 +2220,7 @@ mod tests {
         task_a.abort();
 
         let store_b = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta_b: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let meta_b: Arc<dyn MetaStore> = Arc::clone(&meta_a);
         let wal_b = WalBackend::open(root.join("b.wal"), WalMode::Null)?;
         let storage_b = StorageManager::with_shared_storage(
             wal_b,
@@ -2268,7 +2268,7 @@ mod tests {
         use std::time::Duration;
 
         use borges_lakehouse::LakehouseCompactor;
-        use borges_storage::{FileMetaStore, MetaStore};
+        use borges_storage::{MetaStore, RedbMetaStore};
         use object_store::ObjectStore;
         use object_store::local::LocalFileSystem;
         use object_store::path::Path as ObjectPath;
@@ -2280,7 +2280,7 @@ mod tests {
         std::fs::create_dir_all(&obj_dir)?;
 
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(&meta_path)?);
+        let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(&meta_path)?);
         let compactor = Arc::new(LakehouseCompactor::new(
             Arc::clone(&store),
             Arc::clone(&meta),

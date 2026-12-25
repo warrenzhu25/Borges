@@ -8,9 +8,9 @@ use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_proto::build_single_record_batch;
 use borges_storage::{
-    ClusterMeta, FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId,
-    RedbMetaStore, RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore,
-    StorageManager, StreamsetConfig, TcpRaftNetworkFactory,
+    ClusterMeta, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId, RedbMetaStore,
+    RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore, StorageManager,
+    StreamsetConfig, TcpRaftNetworkFactory,
 };
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -748,19 +748,7 @@ async fn async_main() -> Result<()> {
                     let meta: Arc<dyn MetaStore> = if let Some(ref cluster) = cluster_store {
                         Arc::clone(cluster) as Arc<dyn MetaStore>
                     } else {
-                        let use_redb =
-                            meta_file
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|ext| {
-                                    ext.eq_ignore_ascii_case("redb")
-                                        || ext.eq_ignore_ascii_case("db")
-                                });
-                        if use_redb {
-                            Arc::new(RedbMetaStore::open(meta_file)?)
-                        } else {
-                            Arc::new(FileMetaStore::open(meta_file)?)
-                        }
+                        Arc::new(RedbMetaStore::open(meta_file)?)
                     };
                     let compactor = Arc::new(LakehouseCompactor::new(
                         Arc::clone(&store),
@@ -1693,7 +1681,7 @@ async fn run_adversarial_suite() -> Result<()> {
             inner: inner_store,
             put_delay: Duration::from_millis(80),
         });
-        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(dir.join("meta.json"))?);
+        let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(dir.join("meta.redb"))?);
         let flusher = borges_storage::StreamsetFlusher::spawn_with_concurrency(
             slow_store,
             Arc::clone(&meta),
@@ -1733,21 +1721,16 @@ async fn run_adversarial_suite() -> Result<()> {
     println!();
 
     // ------------------------------------------------------------------
-    // Scenario 4: Metadata Scale Storm (JSON FileMetaStore O(N) vs RedbMetaStore O(log N))
+    // Scenario 4: Metadata Scale Storm (RedbMetaStore O(log N) B-Tree)
     // ------------------------------------------------------------------
-    println!("[Scenario 4] Metadata Scale Storm: JSON FileMetaStore vs RedbMetaStore (B-Tree)");
+    println!("[Scenario 4] Metadata Scale Storm: RedbMetaStore (B-Tree)");
     {
         let dir = std::env::temp_dir().join(format!("borges-adv-s4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let json_path = dir.join("meta.json");
         let redb_path = dir.join("meta.redb");
-        let json_meta = FileMetaStore::open(&json_path)?;
         let redb_meta = borges_storage::RedbMetaStore::open(&redb_path)?;
 
-        for (label, store, path) in [
-            ("json", &json_meta as &dyn MetaStore, &json_path),
-            ("redb", &redb_meta as &dyn MetaStore, &redb_path),
-        ] {
+        for (label, store, path) in [("redb", &redb_meta as &dyn MetaStore, &redb_path)] {
             let epoch = store.acquire_partition_lease("metastorm", 0)?.lease_epoch;
             for target_n in [100usize, 1000, 3000] {
                 let current = store.get_partition_meta("metastorm", 0)?.segments.len();
@@ -2362,7 +2345,7 @@ async fn run_tcp_bench(
     std::fs::create_dir_all(&obj_dir)?;
 
     let store = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-    let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(dir.join("meta.json"))?);
+    let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(dir.join("meta.redb"))?);
     let wal = WalBackend::open(dir.join("bench.wal"), mode)?;
     let backend = wal.backend_name();
     let storage = if concurrent_compaction {

@@ -560,7 +560,7 @@ mod tests {
     use borges_proto::build_single_record_batch;
     use std::time::Duration;
 
-    use borges_storage::{FileMetaStore, StorageManager};
+    use borges_storage::{RedbMetaStore, StorageManager};
     use borges_wal::{WalBackend, WalMode};
     use object_store::local::LocalFileSystem;
 
@@ -573,7 +573,7 @@ mod tests {
         std::fs::create_dir_all(&obj_dir)?;
 
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let meta: Arc<dyn MetaStore> = Arc::new(FileMetaStore::open(root.join("meta.json"))?);
+        let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(root.join("meta.redb"))?);
         let wal = WalBackend::open(root.join("broker.wal"), WalMode::Null)?;
         let storage = StorageManager::with_shared_storage(
             wal,

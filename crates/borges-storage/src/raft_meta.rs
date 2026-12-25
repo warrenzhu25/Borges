@@ -2,32 +2,14 @@
 //! replication, and monotonic `lease_epoch` fencing across Raft nodes.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Debug;
 #[cfg(test)]
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
-use std::ops::RangeBounds;
-use std::sync::{Arc, RwLock};
 
-use anyhow::Result;
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
-};
-use openraft::storage::{
-    LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
-};
-use openraft::{
-    BasicNode, Config, Entry, EntryPayload, LogId, OptionalSend, Raft, Snapshot, SnapshotMeta,
-    StorageError, StoredMembership, Vote,
-};
+use openraft::{BasicNode, Entry, LogId, StoredMembership};
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{
-    MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentCommit,
-    SegmentEntry, TopicConfig,
-};
+use crate::meta::{PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentEntry, TopicConfig};
 
 pub type NodeId = u64;
 
@@ -817,724 +799,757 @@ impl MetaStateData {
     }
 }
 
-/// In-memory Raft log store (implements `openraft` v0.9 `RaftLogStorage`).
-#[derive(Debug, Default, Clone)]
-pub struct MemLogStore {
-    inner: Arc<RwLock<MemLogInner>>,
-}
-
-#[derive(Debug, Default)]
-struct MemLogInner {
-    vote: Option<Vote<NodeId>>,
-    last_purged: Option<LogId<NodeId>>,
-    logs: BTreeMap<u64, Entry<TypeConfig>>,
-}
-
-impl RaftLogReader<TypeConfig> for MemLogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
-        &mut self,
-        range: RB,
-    ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
-        let g = self.inner.read().unwrap();
-        Ok(g.logs.range(range).map(|(_, v)| v.clone()).collect())
-    }
-}
-
-impl RaftLogStorage<TypeConfig> for MemLogStore {
-    type LogReader = Self;
-
-    async fn get_log_state(
-        &mut self,
-    ) -> std::result::Result<LogState<TypeConfig>, StorageError<NodeId>> {
-        let g = self.inner.read().unwrap();
-        let last_log_id = g
-            .logs
-            .iter()
-            .next_back()
-            .map(|(_, e)| e.log_id)
-            .or(g.last_purged);
-        Ok(LogState {
-            last_purged_log_id: g.last_purged,
-            last_log_id,
-        })
-    }
-
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.clone()
-    }
-
-    async fn save_vote(
-        &mut self,
-        vote: &Vote<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        self.inner.write().unwrap().vote = Some(*vote);
-        Ok(())
-    }
-
-    async fn read_vote(
-        &mut self,
-    ) -> std::result::Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.read().unwrap().vote)
-    }
-
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> std::result::Result<(), StorageError<NodeId>>
-    where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
-        {
-            let mut g = self.inner.write().unwrap();
-            for entry in entries {
-                g.logs.insert(entry.log_id.index, entry);
-            }
-        }
-        callback.log_io_completed(Ok(()));
-        Ok(())
-    }
-
-    async fn truncate(
-        &mut self,
-        log_id: LogId<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        let mut g = self.inner.write().unwrap();
-        let keys: Vec<u64> = g.logs.range(log_id.index..).map(|(k, _)| *k).collect();
-        for k in keys {
-            g.logs.remove(&k);
-        }
-        Ok(())
-    }
-
-    async fn purge(
-        &mut self,
-        log_id: LogId<NodeId>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        let mut g = self.inner.write().unwrap();
-        g.last_purged = Some(log_id);
-        let keys: Vec<u64> = g.logs.range(..=log_id.index).map(|(k, _)| *k).collect();
-        for k in keys {
-            g.logs.remove(&k);
-        }
-        Ok(())
-    }
-}
-
-/// Replicated Raft state machine holding `MetaStateData`.
-#[derive(Debug, Default, Clone)]
-pub struct MetaStateMachine {
-    state: Arc<RwLock<MetaStateData>>,
-    snapshot_idx: Arc<RwLock<u64>>,
-}
+#[cfg(test)]
+pub use in_mem_raft::{LocalRaftRouter, MemLogStore, MetaStateMachine, RaftMetaStore};
 
 #[cfg(test)]
-impl MetaStateMachine {
-    pub(crate) fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
-        self.state
-            .read()
-            .unwrap()
-            .partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn list_topics(&self) -> Vec<(String, i32)> {
-        self.state
-            .read()
-            .unwrap()
-            .topics
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect()
-    }
-
-    pub(crate) fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
-        self.state
-            .read()
-            .unwrap()
-            .pending_gc_objects
-            .iter()
-            .filter(|(_, delete_after)| **delete_after <= now_ms)
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-}
-
-impl RaftSnapshotBuilder<TypeConfig> for MetaStateMachine {
-    async fn build_snapshot(
-        &mut self,
-    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let data = self.state.read().unwrap().clone();
-        let bytes = serde_json::to_vec(&data).unwrap();
-        let mut idx = self.snapshot_idx.write().unwrap();
-        *idx += 1;
-        let meta = SnapshotMeta {
-            last_log_id: data.last_applied,
-            last_membership: data.last_membership.clone(),
-            snapshot_id: format!("snap-{}", *idx),
-        };
-        Ok(Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(bytes)),
-        })
-    }
-}
-
-impl RaftStateMachine<TypeConfig> for MetaStateMachine {
-    type SnapshotBuilder = Self;
-
-    async fn applied_state(
-        &mut self,
-    ) -> std::result::Result<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>),
-        StorageError<NodeId>,
-    > {
-        let g = self.state.read().unwrap();
-        Ok((g.last_applied, g.last_membership.clone()))
-    }
-
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> std::result::Result<Vec<MetaResponse>, StorageError<NodeId>>
-    where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
-        let mut g = self.state.write().unwrap();
-        let mut resps = Vec::new();
-        for entry in entries {
-            g.last_applied = Some(entry.log_id);
-            match entry.payload {
-                EntryPayload::Blank => resps.push(MetaResponse::Unit),
-                EntryPayload::Normal(cmd) => resps.push(g.apply(cmd)),
-                EntryPayload::Membership(mem) => {
-                    g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
-                    resps.push(MetaResponse::Unit);
-                }
-            }
-        }
-        Ok(resps)
-    }
-
-    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        self.clone()
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        let mut data: MetaStateData = serde_json::from_slice(snapshot.get_ref()).unwrap();
-        data.last_applied = meta.last_log_id;
-        data.last_membership = meta.last_membership.clone();
-        *self.state.write().unwrap() = data;
-        Ok(())
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        Ok(None)
-    }
-}
-
-/// In-process Raft router for multi-node consensus clusters and tests.
-#[derive(Default, Clone)]
-pub struct LocalRaftRouter {
-    nodes: Arc<RwLock<BTreeMap<NodeId, Raft<TypeConfig>>>>,
-}
-
-impl LocalRaftRouter {
-    pub fn register(&self, id: NodeId, raft: Raft<TypeConfig>) {
-        self.nodes.write().unwrap().insert(id, raft);
-    }
-
-    pub fn disconnect(&self, id: NodeId) {
-        self.nodes.write().unwrap().remove(&id);
-    }
-
-    fn get(&self, id: NodeId) -> Option<Raft<TypeConfig>> {
-        self.nodes.read().unwrap().get(&id).cloned()
-    }
-}
-
-pub struct LocalRaftClient {
-    target: NodeId,
-    router: LocalRaftRouter,
-}
-
-impl RaftNetworkFactory<TypeConfig> for LocalRaftRouter {
-    type Network = LocalRaftClient;
-
-    async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
-        LocalRaftClient {
-            target,
-            router: self.clone(),
-        }
-    }
-}
-
-impl RaftNetwork<TypeConfig> for LocalRaftClient {
-    async fn append_entries(
-        &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> std::result::Result<
-        AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        let Some(node) = self.router.get(self.target) else {
-            return Err(openraft::error::RPCError::Unreachable(
-                openraft::error::Unreachable::new(&std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "node disconnected",
-                )),
-            ));
-        };
-        node.append_entries(rpc).await.map_err(|e| {
-            openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
-                self.target,
-                e,
-            ))
-        })
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> std::result::Result<
-        InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        let Some(node) = self.router.get(self.target) else {
-            return Err(openraft::error::RPCError::Unreachable(
-                openraft::error::Unreachable::new(&std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "node disconnected",
-                )),
-            ));
-        };
-        node.install_snapshot(rpc).await.map_err(|e| {
-            openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
-                self.target,
-                e,
-            ))
-        })
-    }
-
-    async fn vote(
-        &mut self,
-        rpc: VoteRequest<NodeId>,
-        _option: RPCOption,
-    ) -> std::result::Result<
-        VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        let Some(node) = self.router.get(self.target) else {
-            return Err(openraft::error::RPCError::Unreachable(
-                openraft::error::Unreachable::new(&std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "node disconnected",
-                )),
-            ));
-        };
-        node.vote(rpc).await.map_err(|e| {
-            openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
-                self.target,
-                e,
-            ))
-        })
-    }
-}
-
-/// `MetaStore` backed by an `openraft` Raft consensus group.
-#[derive(Clone)]
-pub struct RaftMetaStore {
-    raft: Raft<TypeConfig>,
-    sm: MetaStateMachine,
-    handle: tokio::runtime::Handle,
-}
-
-impl RaftMetaStore {
-    pub async fn start_node(id: NodeId, router: LocalRaftRouter) -> Result<Self> {
-        let config = Arc::new(
-            Config {
-                heartbeat_interval: 50,
-                election_timeout_min: 150,
-                election_timeout_max: 300,
-                ..Default::default()
-            }
-            .validate()?,
-        );
-        let log_store = MemLogStore::default();
-        let sm = MetaStateMachine::default();
-        let raft = Raft::new(id, config, router.clone(), log_store, sm.clone()).await?;
-        router.register(id, raft.clone());
-        Ok(Self {
-            raft,
-            sm,
-            handle: tokio::runtime::Handle::current(),
-        })
-    }
-
-    pub fn raft(&self) -> &Raft<TypeConfig> {
-        &self.raft
-    }
-
-    fn write_blocking(&self, cmd: MetaCommand) -> Result<MetaResponse> {
-        let raft = self.raft.clone();
-        let handle = self.handle.clone();
-        tokio::task::block_in_place(|| {
-            handle.block_on(async move {
-                let res = raft
-                    .client_write(cmd)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("raft client_write failed: {e}"))?;
-                Ok(res.data)
-            })
-        })
-    }
-}
-
-impl MetaStore for RaftMetaStore {
-    fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
-        match self.write_blocking(MetaCommand::CreateTopic {
-            topic: topic.to_string(),
-            num_partitions,
-        })? {
-            MetaResponse::Bool(b) => Ok(b),
-            _ => anyhow::bail!("unexpected raft response for create_topic"),
-        }
-    }
-
-    fn list_topics(&self) -> Result<Vec<(String, i32)>> {
-        let g = self.sm.state.read().unwrap();
-        Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
-    }
-
-    fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        match self.write_blocking(MetaCommand::AcquirePartitionLease {
-            topic: topic.to_string(),
-            partition,
-        })? {
-            MetaResponse::PartitionMeta(m) => Ok(m),
-            _ => anyhow::bail!("unexpected raft response for acquire_partition_lease"),
-        }
-    }
-
-    fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let g = self.sm.state.read().unwrap();
-        Ok(g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        let raft_commits: Vec<RaftSegmentCommit> = commits
-            .iter()
-            .map(|c| RaftSegmentCommit {
-                topic: c.topic.clone(),
-                partition: c.partition,
-                expected_epoch: c.expected_epoch,
-                entry: c.entry.clone(),
-                producer_updates: c.producer_updates.clone(),
-            })
-            .collect();
-        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
-        match self
-            .write_blocking(MetaCommand::CommitStreamset {
-                commit_id,
-                commits: raft_commits,
-            })
-            .map_err(MetaError::Io)?
-        {
-            MetaResponse::CommitResult(Ok(())) => Ok(()),
-            MetaResponse::CommitResult(Err(msg)) => {
-                let parts: Vec<&str> = msg.split(':').collect();
-                if parts.len() == 5 && parts[0] == "stale" {
-                    return Err(MetaError::StaleLeaseEpoch {
-                        topic: parts[1].to_string(),
-                        partition: parts[2].parse().unwrap_or(0),
-                        expected: parts[3].parse().unwrap_or(0),
-                        actual: parts[4].parse().unwrap_or(0),
-                    });
-                }
-                Err(MetaError::Io(anyhow::anyhow!(msg)))
-            }
-            _ => Err(MetaError::Io(anyhow::anyhow!(
-                "unexpected raft response for commit_streamset"
-            ))),
-        }
-    }
-
-    fn next_streamset_id(&self) -> Result<u64> {
-        match self.write_blocking(MetaCommand::NextStreamsetId)? {
-            MetaResponse::StreamsetId(id) => Ok(id),
-            _ => anyhow::bail!("unexpected raft response for next_streamset_id"),
-        }
-    }
-
-    fn commit_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-        offset: i64,
-    ) -> Result<()> {
-        self.write_blocking(MetaCommand::CommitConsumerOffset {
-            group_id: group_id.to_string(),
-            topic: topic.to_string(),
-            partition,
-            offset,
-        })?;
-        Ok(())
-    }
-
-    fn fetch_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-    ) -> Result<Option<i64>> {
-        let g = self.sm.state.read().unwrap();
-        Ok(g.consumer_offsets
-            .get(&MetaStateData::offset_key(group_id, topic, partition))
-            .copied())
-    }
-}
-
-#[cfg(test)]
-mod tests {
+mod in_mem_raft {
     use super::*;
-    use std::collections::BTreeSet;
-    use std::time::Duration;
+    use std::fmt::Debug;
+    use std::ops::RangeBounds;
+    use std::sync::{Arc, RwLock};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn three_node_raft_metastore_replicates_fences_and_survives_node_failure() {
-        let router = LocalRaftRouter::default();
-        let n1 = RaftMetaStore::start_node(1, router.clone()).await.unwrap();
-        let n2 = RaftMetaStore::start_node(2, router.clone()).await.unwrap();
-        let n3 = RaftMetaStore::start_node(3, router.clone()).await.unwrap();
+    use anyhow::Result;
+    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    use openraft::raft::{
+        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
+        InstallSnapshotResponse, VoteRequest, VoteResponse,
+    };
+    use openraft::storage::{
+        LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+    };
+    use openraft::{
+        Config, EntryPayload, OptionalSend, Raft, Snapshot, SnapshotMeta, StorageError, Vote,
+    };
 
-        let mut members = BTreeMap::new();
-        members.insert(1, BasicNode::default());
-        members.insert(2, BasicNode::default());
-        members.insert(3, BasicNode::default());
-        n1.raft().initialize(members).await.unwrap();
+    use crate::meta::{MetaError, MetaStore, SegmentCommit};
 
-        // Wait until a leader is elected across the 3-node cluster.
-        let leader = loop {
-            for node in [&n1, &n2, &n3] {
-                if node.raft().metrics().borrow().current_leader == Some(1) {
-                    break;
+    /// In-memory Raft log store (test-only; implements `openraft` v0.9 `RaftLogStorage`).
+    #[derive(Debug, Default, Clone)]
+    pub struct MemLogStore {
+        inner: Arc<RwLock<MemLogInner>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MemLogInner {
+        vote: Option<Vote<NodeId>>,
+        last_purged: Option<LogId<NodeId>>,
+        logs: BTreeMap<u64, Entry<TypeConfig>>,
+    }
+
+    impl RaftLogReader<TypeConfig> for MemLogStore {
+        async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+            &mut self,
+            range: RB,
+        ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+            let g = self.inner.read().unwrap();
+            Ok(g.logs.range(range).map(|(_, v)| v.clone()).collect())
+        }
+    }
+
+    impl RaftLogStorage<TypeConfig> for MemLogStore {
+        type LogReader = Self;
+
+        async fn get_log_state(
+            &mut self,
+        ) -> std::result::Result<LogState<TypeConfig>, StorageError<NodeId>> {
+            let g = self.inner.read().unwrap();
+            let last_log_id = g
+                .logs
+                .iter()
+                .next_back()
+                .map(|(_, e)| e.log_id)
+                .or(g.last_purged);
+            Ok(LogState {
+                last_purged_log_id: g.last_purged,
+                last_log_id,
+            })
+        }
+
+        async fn get_log_reader(&mut self) -> Self::LogReader {
+            self.clone()
+        }
+
+        async fn save_vote(
+            &mut self,
+            vote: &Vote<NodeId>,
+        ) -> std::result::Result<(), StorageError<NodeId>> {
+            self.inner.write().unwrap().vote = Some(*vote);
+            Ok(())
+        }
+
+        async fn read_vote(
+            &mut self,
+        ) -> std::result::Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
+            Ok(self.inner.read().unwrap().vote)
+        }
+
+        async fn append<I>(
+            &mut self,
+            entries: I,
+            callback: LogFlushed<TypeConfig>,
+        ) -> std::result::Result<(), StorageError<NodeId>>
+        where
+            I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+            I::IntoIter: OptionalSend,
+        {
+            {
+                let mut g = self.inner.write().unwrap();
+                for entry in entries {
+                    g.logs.insert(entry.log_id.index, entry);
                 }
             }
-            if let Some(lid) = n1.raft().metrics().borrow().current_leader {
-                break match lid {
-                    1 => n1.clone(),
-                    2 => n2.clone(),
-                    _ => n3.clone(),
-                };
+            callback.log_io_completed(Ok(()));
+            Ok(())
+        }
+
+        async fn truncate(
+            &mut self,
+            log_id: LogId<NodeId>,
+        ) -> std::result::Result<(), StorageError<NodeId>> {
+            let mut g = self.inner.write().unwrap();
+            let keys: Vec<u64> = g.logs.range(log_id.index..).map(|(k, _)| *k).collect();
+            for k in keys {
+                g.logs.remove(&k);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
+            Ok(())
+        }
 
-        assert!(leader.create_topic("orders", 4).unwrap());
-        let lease1 = leader.acquire_partition_lease("orders", 0).unwrap();
-        assert_eq!(lease1.lease_epoch, 1);
+        async fn purge(
+            &mut self,
+            log_id: LogId<NodeId>,
+        ) -> std::result::Result<(), StorageError<NodeId>> {
+            let mut g = self.inner.write().unwrap();
+            g.last_purged = Some(log_id);
+            let keys: Vec<u64> = g.logs.range(..=log_id.index).map(|(k, _)| *k).collect();
+            for k in keys {
+                g.logs.remove(&k);
+            }
+            Ok(())
+        }
+    }
 
-        // Commit a Streamset under lease_epoch=1.
-        leader
-            .commit_streamset(&[SegmentCommit {
+    /// Replicated Raft state machine holding `MetaStateData`.
+    #[derive(Debug, Default, Clone)]
+    pub struct MetaStateMachine {
+        state: Arc<RwLock<MetaStateData>>,
+        snapshot_idx: Arc<RwLock<u64>>,
+    }
+
+    #[cfg(test)]
+    impl MetaStateMachine {
+        pub(crate) fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+            self.state
+                .read()
+                .unwrap()
+                .partitions
+                .get(&MetaStateData::part_key(topic, partition))
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        pub(crate) fn list_topics(&self) -> Vec<(String, i32)> {
+            self.state
+                .read()
+                .unwrap()
+                .topics
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect()
+        }
+
+        pub(crate) fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
+            self.state
+                .read()
+                .unwrap()
+                .pending_gc_objects
+                .iter()
+                .filter(|(_, delete_after)| **delete_after <= now_ms)
+                .map(|(k, _)| k.clone())
+                .collect()
+        }
+
+        pub(crate) fn is_object_referenced(&self, object_key: &str) -> bool {
+            self.state.read().unwrap().is_object_referenced(object_key)
+        }
+    }
+
+    impl RaftSnapshotBuilder<TypeConfig> for MetaStateMachine {
+        async fn build_snapshot(
+            &mut self,
+        ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
+            let data = self.state.read().unwrap().clone();
+            let bytes = serde_json::to_vec(&data).unwrap();
+            let mut idx = self.snapshot_idx.write().unwrap();
+            *idx += 1;
+            let meta = SnapshotMeta {
+                last_log_id: data.last_applied,
+                last_membership: data.last_membership.clone(),
+                snapshot_id: format!("snap-{}", *idx),
+            };
+            Ok(Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(bytes)),
+            })
+        }
+    }
+
+    impl RaftStateMachine<TypeConfig> for MetaStateMachine {
+        type SnapshotBuilder = Self;
+
+        async fn applied_state(
+            &mut self,
+        ) -> std::result::Result<
+            (Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>),
+            StorageError<NodeId>,
+        > {
+            let g = self.state.read().unwrap();
+            Ok((g.last_applied, g.last_membership.clone()))
+        }
+
+        async fn apply<I>(
+            &mut self,
+            entries: I,
+        ) -> std::result::Result<Vec<MetaResponse>, StorageError<NodeId>>
+        where
+            I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+            I::IntoIter: OptionalSend,
+        {
+            let mut g = self.state.write().unwrap();
+            let mut resps = Vec::new();
+            for entry in entries {
+                g.last_applied = Some(entry.log_id);
+                match entry.payload {
+                    EntryPayload::Blank => resps.push(MetaResponse::Unit),
+                    EntryPayload::Normal(cmd) => resps.push(g.apply(cmd)),
+                    EntryPayload::Membership(mem) => {
+                        g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                        resps.push(MetaResponse::Unit);
+                    }
+                }
+            }
+            Ok(resps)
+        }
+
+        async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+            self.clone()
+        }
+
+        async fn begin_receiving_snapshot(
+            &mut self,
+        ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
+            Ok(Box::new(Cursor::new(Vec::new())))
+        }
+
+        async fn install_snapshot(
+            &mut self,
+            meta: &SnapshotMeta<NodeId, BasicNode>,
+            snapshot: Box<Cursor<Vec<u8>>>,
+        ) -> std::result::Result<(), StorageError<NodeId>> {
+            let mut data: MetaStateData = serde_json::from_slice(snapshot.get_ref()).unwrap();
+            data.last_applied = meta.last_log_id;
+            data.last_membership = meta.last_membership.clone();
+            *self.state.write().unwrap() = data;
+            Ok(())
+        }
+
+        async fn get_current_snapshot(
+            &mut self,
+        ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+            Ok(None)
+        }
+    }
+
+    /// In-process Raft router for multi-node consensus clusters and tests.
+    #[derive(Default, Clone)]
+    pub struct LocalRaftRouter {
+        nodes: Arc<RwLock<BTreeMap<NodeId, Raft<TypeConfig>>>>,
+    }
+
+    impl LocalRaftRouter {
+        pub fn register(&self, id: NodeId, raft: Raft<TypeConfig>) {
+            self.nodes.write().unwrap().insert(id, raft);
+        }
+
+        pub fn disconnect(&self, id: NodeId) {
+            self.nodes.write().unwrap().remove(&id);
+        }
+
+        fn get(&self, id: NodeId) -> Option<Raft<TypeConfig>> {
+            self.nodes.read().unwrap().get(&id).cloned()
+        }
+    }
+
+    pub struct LocalRaftClient {
+        target: NodeId,
+        router: LocalRaftRouter,
+    }
+
+    impl RaftNetworkFactory<TypeConfig> for LocalRaftRouter {
+        type Network = LocalRaftClient;
+
+        async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+            LocalRaftClient {
+                target,
+                router: self.clone(),
+            }
+        }
+    }
+
+    impl RaftNetwork<TypeConfig> for LocalRaftClient {
+        async fn append_entries(
+            &mut self,
+            rpc: AppendEntriesRequest<TypeConfig>,
+            _option: RPCOption,
+        ) -> std::result::Result<
+            AppendEntriesResponse<NodeId>,
+            openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
+        > {
+            let Some(node) = self.router.get(self.target) else {
+                return Err(openraft::error::RPCError::Unreachable(
+                    openraft::error::Unreachable::new(&std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "node disconnected",
+                    )),
+                ));
+            };
+            node.append_entries(rpc).await.map_err(|e| {
+                openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
+            })
+        }
+
+        async fn install_snapshot(
+            &mut self,
+            rpc: InstallSnapshotRequest<TypeConfig>,
+            _option: RPCOption,
+        ) -> std::result::Result<
+            InstallSnapshotResponse<NodeId>,
+            openraft::error::RPCError<
+                NodeId,
+                BasicNode,
+                openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
+            >,
+        > {
+            let Some(node) = self.router.get(self.target) else {
+                return Err(openraft::error::RPCError::Unreachable(
+                    openraft::error::Unreachable::new(&std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "node disconnected",
+                    )),
+                ));
+            };
+            node.install_snapshot(rpc).await.map_err(|e| {
+                openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
+            })
+        }
+
+        async fn vote(
+            &mut self,
+            rpc: VoteRequest<NodeId>,
+            _option: RPCOption,
+        ) -> std::result::Result<
+            VoteResponse<NodeId>,
+            openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>,
+        > {
+            let Some(node) = self.router.get(self.target) else {
+                return Err(openraft::error::RPCError::Unreachable(
+                    openraft::error::Unreachable::new(&std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "node disconnected",
+                    )),
+                ));
+            };
+            node.vote(rpc).await.map_err(|e| {
+                openraft::error::RPCError::RemoteError(openraft::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
+            })
+        }
+    }
+
+    /// `MetaStore` backed by an `openraft` Raft consensus group.
+    #[derive(Clone)]
+    pub struct RaftMetaStore {
+        raft: Raft<TypeConfig>,
+        sm: MetaStateMachine,
+        handle: tokio::runtime::Handle,
+    }
+
+    impl RaftMetaStore {
+        pub async fn start_node(id: NodeId, router: LocalRaftRouter) -> Result<Self> {
+            let config = Arc::new(
+                Config {
+                    heartbeat_interval: 50,
+                    election_timeout_min: 150,
+                    election_timeout_max: 300,
+                    ..Default::default()
+                }
+                .validate()?,
+            );
+            let log_store = MemLogStore::default();
+            let sm = MetaStateMachine::default();
+            let raft = Raft::new(id, config, router.clone(), log_store, sm.clone()).await?;
+            router.register(id, raft.clone());
+            Ok(Self {
+                raft,
+                sm,
+                handle: tokio::runtime::Handle::current(),
+            })
+        }
+
+        pub fn raft(&self) -> &Raft<TypeConfig> {
+            &self.raft
+        }
+
+        fn write_blocking(&self, cmd: MetaCommand) -> Result<MetaResponse> {
+            let raft = self.raft.clone();
+            let handle = self.handle.clone();
+            tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    let res = raft
+                        .client_write(cmd)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("raft client_write failed: {e}"))?;
+                    Ok(res.data)
+                })
+            })
+        }
+    }
+
+    impl MetaStore for RaftMetaStore {
+        fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
+            match self.write_blocking(MetaCommand::CreateTopic {
+                topic: topic.to_string(),
+                num_partitions,
+            })? {
+                MetaResponse::Bool(b) => Ok(b),
+                _ => anyhow::bail!("unexpected raft response for create_topic"),
+            }
+        }
+
+        fn list_topics(&self) -> Result<Vec<(String, i32)>> {
+            let g = self.sm.state.read().unwrap();
+            Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        }
+
+        fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+            match self.write_blocking(MetaCommand::AcquirePartitionLease {
+                topic: topic.to_string(),
+                partition,
+            })? {
+                MetaResponse::PartitionMeta(m) => Ok(m),
+                _ => anyhow::bail!("unexpected raft response for acquire_partition_lease"),
+            }
+        }
+
+        fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+            let g = self.sm.state.read().unwrap();
+            Ok(g.partitions
+                .get(&MetaStateData::part_key(topic, partition))
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn commit_streamset(
+            &self,
+            commits: &[SegmentCommit],
+        ) -> std::result::Result<(), MetaError> {
+            let raft_commits: Vec<RaftSegmentCommit> = commits
+                .iter()
+                .map(|c| RaftSegmentCommit {
+                    topic: c.topic.clone(),
+                    partition: c.partition,
+                    expected_epoch: c.expected_epoch,
+                    entry: c.entry.clone(),
+                    producer_updates: c.producer_updates.clone(),
+                })
+                .collect();
+            let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
+            match self
+                .write_blocking(MetaCommand::CommitStreamset {
+                    commit_id,
+                    commits: raft_commits,
+                })
+                .map_err(MetaError::Io)?
+            {
+                MetaResponse::CommitResult(Ok(())) => Ok(()),
+                MetaResponse::CommitResult(Err(msg)) => {
+                    let parts: Vec<&str> = msg.split(':').collect();
+                    if parts.len() == 5 && parts[0] == "stale" {
+                        return Err(MetaError::StaleLeaseEpoch {
+                            topic: parts[1].to_string(),
+                            partition: parts[2].parse().unwrap_or(0),
+                            expected: parts[3].parse().unwrap_or(0),
+                            actual: parts[4].parse().unwrap_or(0),
+                        });
+                    }
+                    Err(MetaError::Io(anyhow::anyhow!(msg)))
+                }
+                _ => Err(MetaError::Io(anyhow::anyhow!(
+                    "unexpected raft response for commit_streamset"
+                ))),
+            }
+        }
+
+        fn next_streamset_id(&self) -> Result<u64> {
+            match self.write_blocking(MetaCommand::NextStreamsetId)? {
+                MetaResponse::StreamsetId(id) => Ok(id),
+                _ => anyhow::bail!("unexpected raft response for next_streamset_id"),
+            }
+        }
+
+        fn commit_consumer_offset(
+            &self,
+            group_id: &str,
+            topic: &str,
+            partition: i32,
+            offset: i64,
+        ) -> Result<()> {
+            self.write_blocking(MetaCommand::CommitConsumerOffset {
+                group_id: group_id.to_string(),
+                topic: topic.to_string(),
+                partition,
+                offset,
+            })?;
+            Ok(())
+        }
+
+        fn fetch_consumer_offset(
+            &self,
+            group_id: &str,
+            topic: &str,
+            partition: i32,
+        ) -> Result<Option<i64>> {
+            let g = self.sm.state.read().unwrap();
+            Ok(g.consumer_offsets
+                .get(&MetaStateData::offset_key(group_id, topic, partition))
+                .copied())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn three_node_raft_metastore_replicates_fences_and_survives_node_failure() {
+            let router = LocalRaftRouter::default();
+            let n1 = RaftMetaStore::start_node(1, router.clone()).await.unwrap();
+            let n2 = RaftMetaStore::start_node(2, router.clone()).await.unwrap();
+            let n3 = RaftMetaStore::start_node(3, router.clone()).await.unwrap();
+
+            let mut members = BTreeMap::new();
+            members.insert(1, BasicNode::default());
+            members.insert(2, BasicNode::default());
+            members.insert(3, BasicNode::default());
+            n1.raft().initialize(members).await.unwrap();
+
+            // Wait until a leader is elected across the 3-node cluster.
+            let leader = loop {
+                for node in [&n1, &n2, &n3] {
+                    if node.raft().metrics().borrow().current_leader == Some(1) {
+                        break;
+                    }
+                }
+                if let Some(lid) = n1.raft().metrics().borrow().current_leader {
+                    break match lid {
+                        1 => n1.clone(),
+                        2 => n2.clone(),
+                        _ => n3.clone(),
+                    };
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+
+            assert!(leader.create_topic("orders", 4).unwrap());
+            let lease1 = leader.acquire_partition_lease("orders", 0).unwrap();
+            assert_eq!(lease1.lease_epoch, 1);
+
+            // Commit a Streamset under lease_epoch=1.
+            leader
+                .commit_streamset(&[SegmentCommit {
+                    topic: "orders".into(),
+                    partition: 0,
+                    expected_epoch: 1,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 50,
+                        object_key: "streamsets/000001.sst".into(),
+                        byte_offset: 0,
+                        byte_len: 4096,
+                    },
+                    producer_updates: vec![],
+                }])
+                .unwrap();
+
+            // Acquire a new lease (epoch=2) and verify stale epoch=1 commit is fenced!
+            let lease2 = leader.acquire_partition_lease("orders", 0).unwrap();
+            assert_eq!(lease2.lease_epoch, 2);
+            let stale = leader.commit_streamset(&[SegmentCommit {
                 topic: "orders".into(),
                 partition: 0,
                 expected_epoch: 1,
                 entry: SegmentEntry {
-                    base_offset: 0,
-                    next_offset: 50,
-                    object_key: "streamsets/000001.sst".into(),
+                    base_offset: 50,
+                    next_offset: 60,
+                    object_key: "streamsets/000002.sst".into(),
                     byte_offset: 0,
-                    byte_len: 4096,
+                    byte_len: 1024,
                 },
                 producer_updates: vec![],
-            }])
-            .unwrap();
+            }]);
+            assert!(matches!(stale, Err(MetaError::StaleLeaseEpoch { .. })));
 
-        // Acquire a new lease (epoch=2) and verify stale epoch=1 commit is fenced!
-        let lease2 = leader.acquire_partition_lease("orders", 0).unwrap();
-        assert_eq!(lease2.lease_epoch, 2);
-        let stale = leader.commit_streamset(&[SegmentCommit {
-            topic: "orders".into(),
-            partition: 0,
-            expected_epoch: 1,
-            entry: SegmentEntry {
-                base_offset: 50,
-                next_offset: 60,
-                object_key: "streamsets/000002.sst".into(),
-                byte_offset: 0,
-                byte_len: 1024,
-            },
-            producer_updates: vec![],
-        }]);
-        assert!(matches!(stale, Err(MetaError::StaleLeaseEpoch { .. })));
+            // Wait briefly for replication to followers and verify all 3 nodes agree.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            for node in [&n1, &n2, &n3] {
+                let meta = node.get_partition_meta("orders", 0).unwrap();
+                assert_eq!(meta.lease_epoch, 2);
+                assert_eq!(meta.next_offset, 50);
+                assert_eq!(meta.segments.len(), 1);
+            }
 
-        // Wait briefly for replication to followers and verify all 3 nodes agree.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        for node in [&n1, &n2, &n3] {
-            let meta = node.get_partition_meta("orders", 0).unwrap();
-            assert_eq!(meta.lease_epoch, 2);
-            assert_eq!(meta.next_offset, 50);
-            assert_eq!(meta.segments.len(), 1);
+            // Disconnect follower node 3 and verify the remaining 2-of-3 quorum still commits!
+            let non_leader_id = [1u64, 2, 3]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .find(|&id| Some(id) != n1.raft().metrics().borrow().current_leader)
+                .unwrap();
+            router.disconnect(non_leader_id);
+
+            leader
+                .commit_consumer_offset("analytics-grp", "orders", 0, 50)
+                .unwrap();
+            assert_eq!(
+                leader
+                    .fetch_consumer_offset("analytics-grp", "orders", 0)
+                    .unwrap(),
+                Some(50)
+            );
         }
 
-        // Disconnect follower node 3 and verify the remaining 2-of-3 quorum still commits!
-        let non_leader_id = [1u64, 2, 3]
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .find(|&id| Some(id) != n1.raft().metrics().borrow().current_leader)
-            .unwrap();
-        router.disconnect(non_leader_id);
-
-        leader
-            .commit_consumer_offset("analytics-grp", "orders", 0, 50)
-            .unwrap();
-        assert_eq!(
-            leader
-                .fetch_consumer_offset("analytics-grp", "orders", 0)
-                .unwrap(),
-            Some(50)
-        );
-    }
-
-    #[test]
-    fn retention_ms_bytes_log_start_offset_and_idle_pid_eviction() {
-        let mut st = MetaStateData::default();
-        st.apply(MetaCommand::CreateTopic {
-            topic: "ret".into(),
-            num_partitions: 2,
-        });
-        // Reject unsupported cleanup.policy=compact.
-        let bad_cfg = TopicConfig {
-            cleanup_policy: "compact".into(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            st.apply(MetaCommand::AlterTopicConfig {
+        #[test]
+        fn retention_ms_bytes_log_start_offset_and_idle_pid_eviction() {
+            let mut st = MetaStateData::default();
+            st.apply(MetaCommand::CreateTopic {
                 topic: "ret".into(),
-                config: bad_cfg,
-            }),
-            MetaResponse::Bool(false)
-        ));
+                num_partitions: 2,
+            });
+            // Reject unsupported cleanup.policy=compact.
+            let bad_cfg = TopicConfig {
+                cleanup_policy: "compact".into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                st.apply(MetaCommand::AlterTopicConfig {
+                    topic: "ret".into(),
+                    config: bad_cfg,
+                }),
+                MetaResponse::Bool(false)
+            ));
 
-        // Persist valid retention.ms = 1_000ms and retention.bytes = 100 bytes.
-        let cfg = TopicConfig {
-            retention_ms: 1_000,
-            retention_bytes: 100,
-            max_message_bytes: 1024 * 1024,
-            cleanup_policy: "delete".into(),
-        };
-        assert!(matches!(
-            st.apply(MetaCommand::AlterTopicConfig {
-                topic: "ret".into(),
-                config: cfg.clone(),
-            }),
-            MetaResponse::Bool(true)
-        ));
-        assert_eq!(st.topic_configs.get("ret"), Some(&cfg));
+            // Persist valid retention.ms = 1_000ms and retention.bytes = 100 bytes.
+            let cfg = TopicConfig {
+                retention_ms: 1_000,
+                retention_bytes: 100,
+                max_message_bytes: 1024 * 1024,
+                cleanup_policy: "delete".into(),
+            };
+            assert!(matches!(
+                st.apply(MetaCommand::AlterTopicConfig {
+                    topic: "ret".into(),
+                    config: cfg.clone(),
+                }),
+                MetaResponse::Bool(true)
+            ));
+            assert_eq!(st.topic_configs.get("ret"), Some(&cfg));
 
-        // Commit 3 segments on p0 with timestamps 1000, 5000, 9000 (each 80 bytes).
-        for (idx, ts) in [(0i64, 1_000i64), (1, 5_000), (2, 9_000)] {
-            let key = format!("streamsets/ret-{idx}.bst");
-            let resp = st.apply(MetaCommand::CommitStreamset {
-                commit_id: Some(format!("ret-{idx}")),
+            // Commit 3 segments on p0 with timestamps 1000, 5000, 9000 (each 80 bytes).
+            for (idx, ts) in [(0i64, 1_000i64), (1, 5_000), (2, 9_000)] {
+                let key = format!("streamsets/ret-{idx}.bst");
+                let resp = st.apply(MetaCommand::CommitStreamset {
+                    commit_id: Some(format!("ret-{idx}")),
+                    commits: vec![RaftSegmentCommit {
+                        topic: "ret".into(),
+                        partition: 0,
+                        expected_epoch: 0,
+                        entry: SegmentEntry {
+                            base_offset: idx * 10,
+                            next_offset: (idx + 1) * 10,
+                            object_key: key,
+                            byte_offset: 0,
+                            byte_len: 80,
+                        },
+                        producer_updates: vec![],
+                    }],
+                });
+                assert!(matches!(resp, MetaResponse::CommitResult(Ok(()))));
+                st.partitions
+                    .get_mut(&MetaStateData::part_key("ret", 0))
+                    .unwrap()
+                    .segment_max_timestamps
+                    .insert(idx * 10, ts);
+            }
+
+            // Enforce retention at now_ms = 6_500:
+            //   - seg 0 (ts=1000 <= 5500) expires by retention.ms
+            //   - seg 1 (ts=5000 <= 5500) expires by retention.ms
+            //   - seg 2 (ts=9000, 80 bytes <= 100) stays live!
+            let resp = st.apply(MetaCommand::EnforceRetention {
+                now_ms: 6_500,
+                delete_after_ms: 10_000,
+            });
+            assert!(matches!(resp, MetaResponse::StreamsetId(2)));
+            let pm = &st.partitions[&MetaStateData::part_key("ret", 0)];
+            assert_eq!(pm.log_start_offset, 20);
+            assert_eq!(pm.segments.len(), 1);
+            assert_eq!(pm.segments[0].base_offset, 20);
+            assert!(st.pending_gc_objects.contains_key("streamsets/ret-0.bst"));
+            assert!(st.pending_gc_objects.contains_key("streamsets/ret-1.bst"));
+            assert!(!st.pending_gc_objects.contains_key("streamsets/ret-2.bst"));
+
+            // Verify idle producer_states eviction cap (MAX_PRODUCER_STATES_PER_PARTITION = 4096).
+            let mut updates = Vec::new();
+            for pid in 1..=4110i64 {
+                updates.push((
+                    pid,
+                    ProducerSeqState {
+                        producer_epoch: 0,
+                        last_sequence: 0,
+                        last_base_offset: pid,
+                    },
+                ));
+            }
+            st.apply(MetaCommand::CommitStreamset {
+                commit_id: Some("pid-cap".into()),
                 commits: vec![RaftSegmentCommit {
                     topic: "ret".into(),
-                    partition: 0,
+                    partition: 1,
                     expected_epoch: 0,
                     entry: SegmentEntry {
-                        base_offset: idx * 10,
-                        next_offset: (idx + 1) * 10,
-                        object_key: key,
+                        base_offset: 0,
+                        next_offset: 1,
+                        object_key: "streamsets/pid-cap.bst".into(),
                         byte_offset: 0,
-                        byte_len: 80,
+                        byte_len: 10,
                     },
-                    producer_updates: vec![],
+                    producer_updates: updates,
                 }],
             });
-            assert!(matches!(resp, MetaResponse::CommitResult(Ok(()))));
-            st.partitions
-                .get_mut(&MetaStateData::part_key("ret", 0))
-                .unwrap()
-                .segment_max_timestamps
-                .insert(idx * 10, ts);
+            let p1 = &st.partitions[&MetaStateData::part_key("ret", 1)];
+            assert_eq!(p1.producer_states.len(), MAX_PRODUCER_STATES_PER_PARTITION);
+            assert!(!p1.producer_states.contains_key(&1));
+            assert!(p1.producer_states.contains_key(&4110));
         }
-
-        // Enforce retention at now_ms = 6_500:
-        //   - seg 0 (ts=1000 <= 5500) expires by retention.ms
-        //   - seg 1 (ts=5000 <= 5500) expires by retention.ms
-        //   - seg 2 (ts=9000, 80 bytes <= 100) stays live!
-        let resp = st.apply(MetaCommand::EnforceRetention {
-            now_ms: 6_500,
-            delete_after_ms: 10_000,
-        });
-        assert!(matches!(resp, MetaResponse::StreamsetId(2)));
-        let pm = &st.partitions[&MetaStateData::part_key("ret", 0)];
-        assert_eq!(pm.log_start_offset, 20);
-        assert_eq!(pm.segments.len(), 1);
-        assert_eq!(pm.segments[0].base_offset, 20);
-        assert!(st.pending_gc_objects.contains_key("streamsets/ret-0.bst"));
-        assert!(st.pending_gc_objects.contains_key("streamsets/ret-1.bst"));
-        assert!(!st.pending_gc_objects.contains_key("streamsets/ret-2.bst"));
-
-        // Verify idle producer_states eviction cap (MAX_PRODUCER_STATES_PER_PARTITION = 4096).
-        let mut updates = Vec::new();
-        for pid in 1..=4110i64 {
-            updates.push((
-                pid,
-                ProducerSeqState {
-                    producer_epoch: 0,
-                    last_sequence: 0,
-                    last_base_offset: pid,
-                },
-            ));
-        }
-        st.apply(MetaCommand::CommitStreamset {
-            commit_id: Some("pid-cap".into()),
-            commits: vec![RaftSegmentCommit {
-                topic: "ret".into(),
-                partition: 1,
-                expected_epoch: 0,
-                entry: SegmentEntry {
-                    base_offset: 0,
-                    next_offset: 1,
-                    object_key: "streamsets/pid-cap.bst".into(),
-                    byte_offset: 0,
-                    byte_len: 10,
-                },
-                producer_updates: updates,
-            }],
-        });
-        let p1 = &st.partitions[&MetaStateData::part_key("ret", 1)];
-        assert_eq!(p1.producer_states.len(), MAX_PRODUCER_STATES_PER_PARTITION);
-        assert!(!p1.producer_states.contains_key(&1));
-        assert!(p1.producer_states.contains_key(&4110));
     }
 }

@@ -206,7 +206,7 @@ impl ObjectStore for ChaosObjectStore {
 mod tests {
     use super::*;
     use crate::raft_meta::{LocalRaftRouter, RaftMetaStore};
-    use crate::{FileMetaStore, MetaError, MetaStore, SegmentCommit, SegmentEntry, StorageManager};
+    use crate::{MetaError, MetaStore, RedbMetaStore, SegmentCommit, SegmentEntry, StorageManager};
     use borges_proto::{build_single_record_batch, decode_record_batches};
     use borges_wal::{WalBackend, WalMode};
     use object_store::local::LocalFileSystem;
@@ -232,7 +232,7 @@ mod tests {
             },
         ));
         let meta: Arc<dyn MetaStore> =
-            Arc::new(FileMetaStore::open(dir.join("meta.json")).unwrap());
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
 
         let wal_a = WalBackend::open(dir.join("wal-a/broker.wal"), WalMode::Null).unwrap();
         let broker_a = StorageManager::with_shared_storage(
