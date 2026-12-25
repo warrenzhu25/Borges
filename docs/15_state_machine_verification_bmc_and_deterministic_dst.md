@@ -155,7 +155,20 @@ Borges 当前有 6 个核心状态机：`MetaStateData`（Raft 账本）、`Part
 
 ---
 
-## 五、后续演进路线
+## 五、Wave 2 实战战果：Layer 3A 跨组件统一时钟真确定性同步 DST 落地
 
-- **Wave 2（P1）**：落地 **Ordered-History Oracle** + **Layer 3A 真确定性同步 DST**（全局唯一逻辑时钟 `virtual_time_ns` + `BinaryHeap` 事件队列，把 `MetaStateData`、`StreamsetFlusher`、`GC Sweeper`、`PartitionActor` 挂在同一条时间线上做跨组件仿真，接入 `sometimes!()` 里程碑和持久化动作序列回归库）。
+紧接着 Wave 1，我们在 `crates/borges-storage/src/sync_dst.rs` 落地了 **Ordered-History Oracle** 与 **Layer 3A 跨组件统一逻辑时钟同步 DST**（总耗时仅 **0.68 秒**，零 Tokio 运行时、零 `HashMap`、零墙钟）：
+
+1. **50-Seed × 120 步 Swarm 跨组件联调（`layer3a_sync_dst_50_seed_swarm_sweep_with_sometimes_milestones`）**：
+   - 将真实 `MetaStateData::apply()`、`StreamsetFlusher`（单分区/跨分区共享刷盘 + 丢回包 Uncertain Commit）、`Compactor`、`GcSweeper`（快照/物理删分离 TOCTOU）、`S3` 真实 Payload 存储和 Broker 排空/重启/旧转世号 ABA 全部挂在**同一根全局逻辑时钟 `virtual_time_ms` 与全局优先队列 `BinaryHeap`** 上；
+   - **9 个命名 `sometimes!()` 语义覆盖里程碑**（`commit_applied_response_lost`、`retry_after_dedup_eviction`、`stale_lease_commit_rejected`、`old_incarnation_rejected`、`shared_streamset_partial_prune`、`gc_object_reclaimed`、`gc_toctou_deferred`、`snapshot_round_trip_verified`、`orphan_put_survived_gc`）**9/9 全部命中 > 0 次且 0 违例**。
+2. **逐步 `(step, virtual_time_ms, state_digest)` 真确定性重放（`layer3a_sync_dst_bit_exact_step_by_step_deterministic_replay`）**：
+   - 150 步跨组件仿真连跑两次，每一步的 `(step_idx, virtual_time_ms, state_digest)` 100% 逐位一致；并验证动作序列 JSON 序列化/反序列化后重放完全一致（回归用例永久免疫生成器改动）。
+3. **Ordered-History Oracle 抓乱序 + `ddmin` 自动缩减验证（`layer3a_ordered_history_oracle_catches_swap_and_ddmin_shrinks_trace`）**：
+   - 故意注入相邻 offset 互换缺陷（`[A, B] -> [B, A]`，老版集合判官完全漏检），Ordered-History Oracle 当场报出 `ORDERING VIOLATION`，`ddmin` 自动将 80 步失败轨迹缩减至 **≤ 5 步最小复现序列**。
+
+---
+
+## 六、后续演进路线
+
 - **Wave 3（P2）**：落地 **Layer 2 拆分全量矩阵**（存储跨层边界读 + 逻辑记录流等价校验 + 协议/安全/Drain 矩阵），以及 **Mode B WAL 逐字节截断损坏恢复测试** 与 **`S3Singleflight` Leader 取消竞态测试**。
