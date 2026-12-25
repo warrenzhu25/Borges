@@ -3,7 +3,7 @@
 //! Bounded length-prefixed JSON-over-TCP RPC transport, persistent keep-alive
 //! connection pool, and `openraft::RaftNetwork` implementation with shared-secret auth.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +53,19 @@ pub(crate) enum RaftRpcReq {
     GetState {
         token: String,
     },
+    AddLearner {
+        token: String,
+        node_id: NodeId,
+        addr: String,
+    },
+    ChangeMembership {
+        token: String,
+        voters: BTreeSet<NodeId>,
+        retain: bool,
+    },
+    GetMembership {
+        token: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +81,8 @@ pub(crate) enum RaftRpcResp {
     ClientWrite(std::result::Result<MetaResponse, String>),
     Heartbeat(std::result::Result<(), String>),
     State(std::result::Result<MetaStateData, String>),
+    AdminOk(std::result::Result<(), String>),
+    Membership(std::result::Result<BTreeSet<NodeId>, String>),
     Unauthorized,
 }
 
@@ -281,6 +296,48 @@ async fn serve_raft_rpc_inner(
                                 ))
                             }
                         }
+                        RaftRpcReq::AddLearner {
+                            token,
+                            node_id,
+                            addr,
+                        } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                match raft.add_learner(node_id, BasicNode { addr }, true).await {
+                                    Ok(_) => RaftRpcResp::AdminOk(Ok(())),
+                                    Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
+                                }
+                            }
+                        }
+                        RaftRpcReq::ChangeMembership {
+                            token,
+                            voters,
+                            retain,
+                        } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                match raft.change_membership(voters, retain).await {
+                                    Ok(_) => RaftRpcResp::AdminOk(Ok(())),
+                                    Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
+                                }
+                            }
+                        }
+                        RaftRpcReq::GetMembership { token } => {
+                            if token != expected_token {
+                                RaftRpcResp::Unauthorized
+                            } else {
+                                let voters: BTreeSet<NodeId> = raft
+                                    .metrics()
+                                    .borrow()
+                                    .membership_config
+                                    .membership()
+                                    .voter_ids()
+                                    .collect();
+                                RaftRpcResp::Membership(Ok(voters))
+                            }
+                        }
                     };
                     let is_fatal = matches!(
                         resp,
@@ -419,4 +476,110 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             ))),
         }
     }
+}
+
+/// Calls `openraft::Raft::add_learner` (blocking until the learner catches up via
+/// log/snapshot replication) against the current Raft leader among `controller_addrs`.
+pub async fn raft_add_learner_rpc(
+    controller_addrs: &[String],
+    auth_token: &str,
+    node_id: NodeId,
+    addr: String,
+) -> Result<()> {
+    let pool = RpcConnPool::default();
+    let req = RaftRpcReq::AddLearner {
+        token: auth_token.to_string(),
+        node_id,
+        addr,
+    };
+    let mut last_err = anyhow::anyhow!("no Raft leader accepted add_learner");
+    for caddr in controller_addrs {
+        match pool.call(caddr, &req, Duration::from_secs(30)).await {
+            Ok(RaftRpcResp::AdminOk(Ok(()))) => return Ok(()),
+            Ok(RaftRpcResp::AdminOk(Err(e))) => {
+                last_err = anyhow::anyhow!("controller {caddr} add_learner error: {e}");
+            }
+            Ok(RaftRpcResp::Unauthorized) => {
+                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
+            }
+            Ok(_) => {
+                last_err = anyhow::anyhow!("unexpected response from {caddr}");
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Calls `openraft::Raft::change_membership` against the current Raft leader among `controller_addrs`.
+pub async fn raft_change_membership_rpc(
+    controller_addrs: &[String],
+    auth_token: &str,
+    voters: BTreeSet<NodeId>,
+    retain: bool,
+) -> Result<()> {
+    let pool = RpcConnPool::default();
+    let req = RaftRpcReq::ChangeMembership {
+        token: auth_token.to_string(),
+        voters,
+        retain,
+    };
+    let mut last_err = anyhow::anyhow!("no Raft leader accepted change_membership");
+    for caddr in controller_addrs {
+        match pool.call(caddr, &req, Duration::from_secs(30)).await {
+            Ok(RaftRpcResp::AdminOk(Ok(()))) => return Ok(()),
+            Ok(RaftRpcResp::AdminOk(Err(e))) => {
+                last_err = anyhow::anyhow!("controller {caddr} change_membership error: {e}");
+            }
+            Ok(RaftRpcResp::Unauthorized) => {
+                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
+            }
+            Ok(_) => {
+                last_err = anyhow::anyhow!("unexpected response from {caddr}");
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Safely replaces a dead Raft controller online:
+/// 1. Queries the current voter set from a healthy controller;
+/// 2. Adds `add_id` (`add_addr`) as a learner and waits for log/snapshot catch-up;
+/// 3. Atomically updates Raft voting membership to `(voters - {remove_id}) U {add_id}` with `retain=false`.
+pub async fn raft_replace_controller_rpc(
+    controller_addrs: &[String],
+    auth_token: &str,
+    add_id: NodeId,
+    add_addr: String,
+    remove_id: Option<NodeId>,
+) -> Result<BTreeSet<NodeId>> {
+    let pool = RpcConnPool::default();
+    let mut voters: Option<BTreeSet<NodeId>> = None;
+    let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetMembership");
+    for caddr in controller_addrs {
+        let req = RaftRpcReq::GetMembership {
+            token: auth_token.to_string(),
+        };
+        match pool.call(caddr, &req, Duration::from_secs(5)).await {
+            Ok(RaftRpcResp::Membership(Ok(v))) => {
+                voters = Some(v);
+                break;
+            }
+            Ok(RaftRpcResp::Unauthorized) => {
+                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
+            }
+            Ok(RaftRpcResp::Membership(Err(e))) => last_err = anyhow::anyhow!("{e}"),
+            Ok(_) => last_err = anyhow::anyhow!("unexpected membership response from {caddr}"),
+            Err(e) => last_err = e,
+        }
+    }
+    let mut new_voters = voters.ok_or(last_err)?;
+    raft_add_learner_rpc(controller_addrs, auth_token, add_id, add_addr).await?;
+    new_voters.insert(add_id);
+    if let Some(rem) = remove_id {
+        new_voters.remove(&rem);
+    }
+    raft_change_membership_rpc(controller_addrs, auth_token, new_voters.clone(), false).await?;
+    Ok(new_voters)
 }

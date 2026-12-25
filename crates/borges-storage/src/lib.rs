@@ -37,7 +37,8 @@ pub use meta::{
 pub use raft_meta::{BrokerInfo, LocalRaftRouter, NodeId, RaftMetaStore, TypeConfig};
 pub use raft_persistent::{
     ClusterMeta, HeartbeatTracker, NetworkRaftMetaStore, RedbRaftLogStore, RedbRaftStateMachine,
-    StatelessClusterMetaStore, TcpRaftNetworkFactory, serve_raft_rpc_full,
+    StatelessClusterMetaStore, TcpRaftNetworkFactory, raft_add_learner_rpc,
+    raft_change_membership_rpc, raft_replace_controller_rpc, serve_raft_rpc_full,
     serve_raft_rpc_with_heartbeats,
 };
 pub use streamset::{
@@ -749,12 +750,9 @@ async fn partition_actor_loop(
                                         tail_bytes.sub(evicted.payload.len());
                                     }
                                 }
-                                let _ = reply.send(Ok(ProduceResult {
-                                    base_offset,
-                                    next_offset: end_offset,
-                                    lease_epoch,
-                                    wal: wal_res,
-                                }));
+                                // Enqueue into StreamsetFlusher BEFORE replying to the caller so
+                                // any subsequent `flush_streamsets()` (e.g. graceful SIGTERM drain)
+                                // is guaranteed to observe every previously ACKed Mode-B batch.
                                 if let Some(flusher) = &flusher {
                                     let _ = flusher
                                         .enqueue(PendingBatch {
@@ -770,6 +768,12 @@ async fn partition_actor_loop(
                                         })
                                         .await;
                                 }
+                                let _ = reply.send(Ok(ProduceResult {
+                                    base_offset,
+                                    next_offset: end_offset,
+                                    lease_epoch,
+                                    wal: wal_res,
+                                }));
                             }
                             let _ = hwm_tx.send(next_offset);
                         }

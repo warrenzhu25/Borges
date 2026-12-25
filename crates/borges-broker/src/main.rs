@@ -10,7 +10,8 @@ use borges_proto::build_single_record_batch;
 use borges_storage::{
     ClusterMeta, FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId,
     RedbMetaStore, RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore,
-    StorageManager, StreamsetConfig, TcpRaftNetworkFactory, serve_raft_rpc_full,
+    StorageManager, StreamsetConfig, TcpRaftNetworkFactory, raft_replace_controller_rpc,
+    serve_raft_rpc_full,
 };
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -261,6 +262,25 @@ enum Command {
         /// Max bytes per Fetch partition request.
         #[arg(long, default_value_t = 1_048_576)]
         fetch_max_bytes: i32,
+    },
+    /// Online Raft controller replacement: adds a fresh node as learner (waiting for log/snapshot
+    /// catch-up) and atomically updates Raft voting membership via `change_membership`.
+    RaftReplace {
+        /// Comma-separated healthy Raft controller RPC addresses (e.g. `127.0.0.1:19701,127.0.0.1:19702`).
+        #[arg(long)]
+        controllers: String,
+        /// New controller Raft node ID to add as a voting member.
+        #[arg(long)]
+        add_id: u64,
+        /// New controller Raft RPC address (`host:port`).
+        #[arg(long)]
+        add_addr: String,
+        /// Optional failed controller Raft node ID to remove from voting membership.
+        #[arg(long)]
+        remove_id: Option<u64>,
+        /// Shared-secret token authenticating internal Raft RPC traffic.
+        #[arg(long, default_value = "borges-raft-dev-token")]
+        raft_token: String,
     },
 }
 
@@ -640,6 +660,24 @@ async fn async_main() -> Result<()> {
         }
         Command::BenchAdversarial => {
             run_adversarial_suite().await?;
+        }
+        Command::RaftReplace {
+            controllers,
+            add_id,
+            add_addr,
+            remove_id,
+            raft_token,
+        } => {
+            let addrs: Vec<String> = controllers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let voters =
+                raft_replace_controller_rpc(&addrs, &raft_token, add_id, add_addr, remove_id)
+                    .await?;
+            println!("Raft controller membership updated cleanly: voters={voters:?}");
         }
         Command::BenchS3Rtt {
             s3_rtt_ms,

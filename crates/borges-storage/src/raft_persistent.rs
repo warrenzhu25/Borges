@@ -39,8 +39,9 @@ use crate::raft_meta::{
 use crate::raft_rpc::{RaftRpcReq, RaftRpcResp, RpcConnPool};
 
 pub use crate::raft_rpc::{
-    MAX_RAFT_FRAME_BYTES, TcpRaftNetwork, TcpRaftNetworkFactory, serve_raft_rpc,
-    serve_raft_rpc_full, serve_raft_rpc_with_heartbeats,
+    MAX_RAFT_FRAME_BYTES, TcpRaftNetwork, TcpRaftNetworkFactory, raft_add_learner_rpc,
+    raft_change_membership_rpc, raft_replace_controller_rpc, serve_raft_rpc, serve_raft_rpc_full,
+    serve_raft_rpc_with_heartbeats,
 };
 pub use crate::stateless_meta::StatelessClusterMetaStore;
 
@@ -1166,16 +1167,28 @@ impl NetworkRaftMetaStore {
         self.sm.get_partition_meta(topic, partition)
     }
 
+    fn resolve_peer_addr(&self, node_id: NodeId) -> Option<String> {
+        let metrics = self.raft.metrics();
+        if let Some(node) = metrics
+            .borrow()
+            .membership_config
+            .membership()
+            .get_node(&node_id)
+        {
+            return Some(node.addr.clone());
+        }
+        self.peers.get(&node_id).cloned()
+    }
+
     async fn forward_write(&self, leader_id: NodeId, cmd: MetaCommand) -> Result<MetaResponse> {
         let addr = self
-            .peers
-            .get(&leader_id)
+            .resolve_peer_addr(leader_id)
             .ok_or_else(|| anyhow::anyhow!("unknown raft leader node {leader_id}"))?;
         let req = RaftRpcReq::ClientWrite {
             token: self.auth_token.clone(),
             cmd,
         };
-        let resp: RaftRpcResp = self.pool.call(addr, &req, Duration::from_secs(5)).await?;
+        let resp: RaftRpcResp = self.pool.call(&addr, &req, Duration::from_secs(5)).await?;
         match resp {
             RaftRpcResp::ClientWrite(Ok(r)) => Ok(r),
             RaftRpcResp::ClientWrite(Err(e)) => anyhow::bail!("forwarded raft write failed: {e}"),
@@ -1259,15 +1272,14 @@ impl NetworkRaftMetaStore {
             self.heartbeats.record(self.broker_id, self.incarnation_id);
         } else {
             let addr = self
-                .peers
-                .get(&leader)
+                .resolve_peer_addr(leader)
                 .ok_or_else(|| anyhow::anyhow!("unknown raft leader {leader}"))?;
             let req = RaftRpcReq::Heartbeat {
                 token: self.auth_token.clone(),
                 broker_id: self.broker_id,
                 incarnation_id: self.incarnation_id,
             };
-            let resp: RaftRpcResp = self.pool.call(addr, &req, Duration::from_secs(2)).await?;
+            let resp: RaftRpcResp = self.pool.call(&addr, &req, Duration::from_secs(2)).await?;
             match resp {
                 RaftRpcResp::Heartbeat(Ok(())) => {}
                 RaftRpcResp::Heartbeat(Err(e)) => anyhow::bail!("heartbeat rejected: {e}"),
@@ -2020,5 +2032,229 @@ mod tests {
     fn openraft_official_storage_suite() {
         openraft::testing::Suite::test_all(RedbStoreBuilder)
             .expect("RedbRaftLogStore + RedbRaftStateMachine must pass official openraft Suite");
+    }
+
+    #[tokio::test]
+    async fn three_node_raft_online_controller_replacement_with_snapshot_catchup() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("borges-raft-replace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let token = "replace-cluster-secret";
+
+        // Bind 4 TCP listeners: {1, 2, 3} initial cluster, {4} fresh replacement controller.
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            addrs.push(l.local_addr()?.to_string());
+            listeners.push(l);
+        }
+        let l4 = listeners.pop().unwrap();
+        let addr4 = addrs[3].clone();
+
+        let mut initial_nodes = BTreeMap::new();
+        for (i, addr) in addrs.iter().take(3).enumerate() {
+            initial_nodes.insert((i + 1) as NodeId, BasicNode { addr: addr.clone() });
+        }
+
+        let cfg = Arc::new(
+            Config {
+                heartbeat_interval: 80,
+                election_timeout_min: 250,
+                election_timeout_max: 500,
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(20),
+                ..Default::default()
+            }
+            .validate()?,
+        );
+
+        let mut rafts = Vec::new();
+        let mut sms = Vec::new();
+        let mut rpcs = Vec::new();
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let id = (idx + 1) as NodeId;
+            let ndir = root.join(format!("node-{id}"));
+            let log = RedbRaftLogStore::open(ndir.join("raft-log.redb"))?;
+            let sm = RedbRaftStateMachine::open(ndir.join("raft-sm.redb"))?;
+            let raft = Raft::new(
+                id,
+                Arc::clone(&cfg),
+                TcpRaftNetworkFactory::new(token),
+                log,
+                sm.clone(),
+            )
+            .await?;
+            let rpc = tokio::spawn(serve_raft_rpc_full(
+                listener,
+                raft.clone(),
+                sm.clone(),
+                token.to_string(),
+                HeartbeatTracker::default(),
+            ));
+            rafts.push(raft);
+            sms.push(sm);
+            rpcs.push(rpc);
+        }
+
+        rafts[0].initialize(initial_nodes).await?;
+        let mut leader_idx = None;
+        for _ in 0..40 {
+            if let Some(lid) = rafts[0].metrics().borrow().current_leader {
+                leader_idx = Some((lid - 1) as usize);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lid = leader_idx.expect("initial 3-node cluster must elect a leader");
+
+        // Commit initial topic + segment metadata and trigger a snapshot on the leader.
+        rafts[lid]
+            .client_write(MetaCommand::CreateTopic {
+                topic: "orders".into(),
+                num_partitions: 4,
+            })
+            .await?;
+        let lease_resp = rafts[lid]
+            .client_write(MetaCommand::AcquirePartitionLease {
+                topic: "orders".into(),
+                partition: 0,
+            })
+            .await?;
+        let epoch = match lease_resp.data {
+            MetaResponse::PartitionMeta(m) => m.lease_epoch,
+            _ => unreachable!(),
+        };
+        rafts[lid]
+            .client_write(MetaCommand::CommitStreamset {
+                commit_id: Some("pre-replace-seg".into()),
+                commits: vec![RaftSegmentCommit {
+                    topic: "orders".into(),
+                    partition: 0,
+                    expected_epoch: epoch,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 500,
+                        object_key: "streamsets/pre-replace.bst".into(),
+                        byte_offset: 0,
+                        byte_len: 8192,
+                    },
+                    producer_updates: Vec::new(),
+                }],
+            })
+            .await?;
+        rafts[lid].trigger().snapshot().await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Permanently destroy Node 3 (shutdown + wipe its entire redb disk!).
+        rpcs[2].abort();
+        let _ = rafts[2].shutdown().await;
+        let _ = std::fs::remove_dir_all(root.join("node-3"));
+
+        // Ensure surviving {1, 2} still has a leader.
+        let mut surviving_leader = None;
+        for _ in 0..40 {
+            if let Some(l) = rafts[0].metrics().borrow().current_leader
+                && l != 3
+            {
+                surviving_leader = Some(l);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            surviving_leader.is_some(),
+            "surviving {{1, 2}} must hold quorum after Node 3 disk loss"
+        );
+
+        // Start brand-new empty Controller Node 4.
+        let ndir4 = root.join("node-4");
+        let log4 = RedbRaftLogStore::open(ndir4.join("raft-log.redb"))?;
+        let sm4 = RedbRaftStateMachine::open(ndir4.join("raft-sm.redb"))?;
+        let raft4 = Raft::new(
+            4,
+            Arc::clone(&cfg),
+            TcpRaftNetworkFactory::new(token),
+            log4,
+            sm4.clone(),
+        )
+        .await?;
+        let rpc4 = tokio::spawn(serve_raft_rpc_full(
+            l4,
+            raft4.clone(),
+            sm4.clone(),
+            token.to_string(),
+            HeartbeatTracker::default(),
+        ));
+
+        // Online controller replacement: add Node 4 (learner catch-up) + remove dead Node 3.
+        let voters = raft_replace_controller_rpc(
+            &[addrs[0].clone(), addrs[1].clone()],
+            token,
+            4,
+            addr4.clone(),
+            Some(3),
+        )
+        .await?;
+        assert_eq!(voters, std::collections::BTreeSet::from([1, 2, 4]));
+
+        // Verify Node 4 caught up all pre-replacement metadata via snapshot/log replication!
+        let mut caught_up = false;
+        for _ in 0..40 {
+            if sm4.get_partition_meta("orders", 0).next_offset == 500 {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(caught_up, "Node 4 must catch up orders/0 next_offset=500");
+
+        // Now kill Node 1! Only {2, 4} remain — proving Node 4 is a real voting member.
+        rpcs[0].abort();
+        let _ = rafts[0].shutdown().await;
+
+        let mut new_leader = None;
+        for _ in 0..60 {
+            if let Some(l) = raft4.metrics().borrow().current_leader
+                && (l == 2 || l == 4)
+            {
+                new_leader = Some(l);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let nl = new_leader.expect("{2, 4} must elect a leader after Node 1 shutdown");
+
+        // Commit a brand-new topic via whichever of {2, 4} is leader and verify both apply it.
+        let leader_raft = if nl == 2 { &rafts[1] } else { &raft4 };
+        leader_raft
+            .client_write(MetaCommand::CreateTopic {
+                topic: "post-replacement".into(),
+                num_partitions: 2,
+            })
+            .await?;
+
+        let mut replicated = false;
+        for _ in 0..40 {
+            let t2 = sms[1].list_topics();
+            let t4 = sm4.list_topics();
+            if t2.iter().any(|(t, _)| t == "post-replacement")
+                && t4.iter().any(|(t, _)| t == "post-replacement")
+            {
+                replicated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            replicated,
+            "post-replacement topic must replicate across surviving {{2, 4}}"
+        );
+
+        rpcs[1].abort();
+        rpc4.abort();
+        let _ = rafts[1].shutdown().await;
+        let _ = raft4.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }
