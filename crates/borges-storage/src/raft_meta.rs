@@ -312,10 +312,53 @@ impl MetaStateData {
         }
     }
 
+    /// Schedules any `candidate_keys` no longer referenced by any live partition segment
+    /// into `pending_gc_objects` with the given grace deadline.
+    fn enqueue_unreferenced_for_gc(
+        &mut self,
+        candidate_keys: std::collections::BTreeSet<String>,
+        delete_after_ms: u64,
+    ) {
+        if candidate_keys.is_empty() {
+            return;
+        }
+        let mut live_keys = std::collections::BTreeSet::<&str>::new();
+        for meta in self.partitions.values() {
+            for seg in &meta.segments {
+                live_keys.insert(seg.object_key.as_str());
+            }
+        }
+        for obj_key in candidate_keys {
+            if !live_keys.contains(obj_key.as_str()) {
+                self.pending_gc_objects
+                    .entry(obj_key)
+                    .or_insert(delete_after_ms);
+            }
+        }
+    }
+
     fn apply_inner(&mut self, cmd: MetaCommand) -> MetaResponse {
         match cmd {
             MetaCommand::RegisterBroker(info) => {
+                let mut reincarnated_broker: Option<i32> = None;
+                if let Some(existing) = self.brokers.get(&info.broker_id) {
+                    if info.incarnation_id < existing.incarnation_id {
+                        // Ignore stale registration replay from an older broker incarnation.
+                        return MetaResponse::Unit;
+                    }
+                    if info.incarnation_id > existing.incarnation_id {
+                        reincarnated_broker = Some(info.broker_id);
+                    }
+                }
                 self.brokers.insert(info.broker_id, info);
+                // Fence any zombie old incarnation still holding leases for this broker_id.
+                if let Some(bid) = reincarnated_broker {
+                    for meta in self.partitions.values_mut() {
+                        if meta.leader_id == Some(bid) {
+                            meta.lease_epoch += 1;
+                        }
+                    }
+                }
                 // If any existing partitions currently have no leader (e.g. after full outage),
                 // assign them to alive brokers with bumped epoch.
                 let alive = self.alive_broker_ids();
@@ -356,12 +399,8 @@ impl MetaStateData {
                         *c += 1;
                     }
                 }
-                let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
-                keys.sort();
-                for k in keys {
-                    if let Some(meta) = self.partitions.get_mut(&k)
-                        && meta.leader_id == Some(broker_id)
-                    {
+                for meta in self.partitions.values_mut() {
+                    if meta.leader_id == Some(broker_id) {
                         meta.leader_id = if let Some((&chosen, _)) =
                             counts.iter().min_by_key(|&(&id, &c)| (c, id))
                         {
@@ -380,7 +419,7 @@ impl MetaStateData {
                 incarnation_id,
             } => {
                 // Reuse the same conditional incarnation check & partition handoff as MarkBrokerDead.
-                self.apply(MetaCommand::MarkBrokerDead {
+                self.apply_inner(MetaCommand::MarkBrokerDead {
                     broker_id,
                     incarnation_id,
                 })
@@ -392,8 +431,7 @@ impl MetaStateData {
                 }
 
                 let mut counts: BTreeMap<i32, usize> = alive.iter().map(|&id| (id, 0)).collect();
-                let mut keys: Vec<String> = self.partitions.keys().cloned().collect();
-                keys.sort();
+                let keys: Vec<String> = self.partitions.keys().cloned().collect();
                 let mut moved = false;
 
                 // First assign any orphaned partitions (dead or missing leader).
@@ -449,6 +487,9 @@ impl MetaStateData {
                 topic,
                 num_partitions,
             } => {
+                if num_partitions <= 0 {
+                    return MetaResponse::Bool(false);
+                }
                 if let std::collections::btree_map::Entry::Vacant(e) =
                     self.topics.entry(topic.clone())
                 {
@@ -457,7 +498,7 @@ impl MetaStateData {
                     let tid = self.next_topic_id;
                     self.topic_ids.insert(topic.clone(), tid);
                     let alive = self.alive_broker_ids();
-                    for pid in 0..num_partitions.max(1) {
+                    for pid in 0..num_partitions {
                         let key = Self::part_key(&topic, pid);
                         let leader_id = if alive.is_empty() {
                             None
@@ -500,19 +541,16 @@ impl MetaStateData {
                     } else {
                         Some(alive[(pid as usize) % alive.len()])
                     };
-                    self.partitions.insert(
-                        key,
-                        PartitionMeta {
-                            topic_id: tid,
-                            lease_epoch: if leader_id.is_some() { 1 } else { 0 },
-                            next_offset: 0,
-                            log_start_offset: 0,
-                            leader_id,
-                            segments: Vec::new(),
-                            segment_max_timestamps: BTreeMap::new(),
-                            producer_states: BTreeMap::new(),
-                        },
-                    );
+                    self.partitions.entry(key).or_insert_with(|| PartitionMeta {
+                        topic_id: tid,
+                        lease_epoch: if leader_id.is_some() { 1 } else { 0 },
+                        next_offset: 0,
+                        log_start_offset: 0,
+                        leader_id,
+                        segments: Vec::new(),
+                        segment_max_timestamps: BTreeMap::new(),
+                        producer_states: BTreeMap::new(),
+                    });
                 }
                 MetaResponse::Bool(true)
             }
@@ -520,38 +558,30 @@ impl MetaStateData {
                 topic,
                 delete_after_ms,
             } => {
-                if self.topics.remove(&topic).is_none() {
+                let Some(num_partitions) = self.topics.remove(&topic) else {
                     return MetaResponse::Bool(false);
-                }
+                };
                 self.topic_ids.remove(&topic);
                 self.topic_configs.remove(&topic);
-                let prefix = format!("{topic}:");
-                let mut candidate_keys = std::collections::HashSet::<String>::new();
-                self.partitions.retain(|k, meta| {
-                    if k.starts_with(&prefix) {
-                        for seg in &meta.segments {
-                            candidate_keys.insert(seg.object_key.clone());
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if !candidate_keys.is_empty() {
-                    let mut live_keys = std::collections::HashSet::<&str>::new();
-                    for meta in self.partitions.values() {
-                        for seg in &meta.segments {
-                            live_keys.insert(seg.object_key.as_str());
-                        }
-                    }
-                    for obj_key in candidate_keys {
-                        if !live_keys.contains(obj_key.as_str()) {
-                            self.pending_gc_objects
-                                .entry(obj_key)
-                                .or_insert(delete_after_ms);
+                let mut candidate_keys = std::collections::BTreeSet::<String>::new();
+                for pid in 0..num_partitions {
+                    let key = Self::part_key(&topic, pid);
+                    if let Some(meta) = self.partitions.remove(&key) {
+                        for seg in meta.segments {
+                            candidate_keys.insert(seg.object_key);
                         }
                     }
                 }
+                // Purge consumer group offsets for the deleted topic so a recreated topic
+                // with the same name never inherits stale committed offsets.
+                let topic_mid = format!(":{topic}:");
+                self.consumer_offsets.retain(|k, _| {
+                    !k.contains(&topic_mid)
+                        || k.rsplit_once(':')
+                            .and_then(|(prefix, _)| prefix.split_once(':'))
+                            .is_none_or(|(_, t)| t != topic)
+                });
+                self.enqueue_unreferenced_for_gc(candidate_keys, delete_after_ms);
                 MetaResponse::Bool(true)
             }
             MetaCommand::AcquirePartitionLease { topic, partition } => {
@@ -566,7 +596,14 @@ impl MetaStateData {
                 {
                     return MetaResponse::CommitResult(Ok(()));
                 }
+                let mut staged_ranges: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
                 for c in &commits {
+                    if c.entry.base_offset >= c.entry.next_offset {
+                        return MetaResponse::CommitResult(Err(format!(
+                            "invalid_range:{}:{}:{}:{}",
+                            c.topic, c.partition, c.entry.base_offset, c.entry.next_offset
+                        )));
+                    }
                     let key = Self::part_key(&c.topic, c.partition);
                     let actual = self.partitions.get(&key).map_or(0, |m| m.lease_epoch);
                     if actual != c.expected_epoch {
@@ -575,10 +612,9 @@ impl MetaStateData {
                             c.topic, c.partition, c.expected_epoch, actual
                         )));
                     }
-                    // Pre-validate monotonicity atomically before mutating any partition.
-                    // Exact duplicate segments (e.g. retried after `recent_commit_ids`
-                    // eviction) or already-applied idempotent producer sequences are allowed
-                    // and skipped idempotently below; genuinely overlapping ranges are rejected.
+                    // Pre-validate monotonicity atomically before mutating any partition,
+                    // checking both existing segments and earlier commits in the same batch.
+                    let mut is_noop = false;
                     if let Some(meta) = self.partitions.get(&key) {
                         let is_idempotent_dup = !c.producer_updates.is_empty()
                             && c.producer_updates.iter().all(|(pid, incoming)| {
@@ -592,24 +628,36 @@ impl MetaStateData {
                                 && s.next_offset == c.entry.next_offset
                                 && s.object_key == c.entry.object_key
                         });
+                        let is_already_pruned = c.entry.next_offset <= meta.log_start_offset;
+                        is_noop = is_idempotent_dup || is_exact_seg_dup || is_already_pruned;
                         let overlaps_existing = meta.segments.iter().any(|s| {
                             c.entry.base_offset < s.next_offset
                                 && s.base_offset < c.entry.next_offset
                         });
-                        if !is_idempotent_dup && !is_exact_seg_dup && overlaps_existing {
+                        if !is_noop && overlaps_existing {
                             return MetaResponse::CommitResult(Err(format!(
                                 "overlap:{}:{}:{}:{}",
                                 c.topic, c.partition, c.entry.base_offset, meta.next_offset
                             )));
                         }
                     }
+                    if !is_noop {
+                        let part_staged = staged_ranges.entry(key).or_default();
+                        let overlaps_staged = part_staged
+                            .iter()
+                            .any(|&(sb, sn)| c.entry.base_offset < sn && sb < c.entry.next_offset);
+                        if overlaps_staged {
+                            return MetaResponse::CommitResult(Err(format!(
+                                "intra_batch_overlap:{}:{}:{}:{}",
+                                c.topic, c.partition, c.entry.base_offset, c.entry.next_offset
+                            )));
+                        }
+                        part_staged.push((c.entry.base_offset, c.entry.next_offset));
+                    }
                 }
                 for c in commits {
                     let key = Self::part_key(&c.topic, c.partition);
                     let meta = self.partitions.entry(key).or_default();
-                    // Linearizable Raft-level idempotent producer dedup: if an uncertain
-                    // commit retry arrives after a Raft leader crash, skip re-appending any
-                    // segment whose producer sequence range is already committed.
                     let is_idempotent_dup = !c.producer_updates.is_empty()
                         && c.producer_updates.iter().all(|(pid, incoming)| {
                             meta.producer_states.get(pid).is_some_and(|existing| {
@@ -622,7 +670,8 @@ impl MetaStateData {
                             && s.next_offset == c.entry.next_offset
                             && s.object_key == c.entry.object_key
                     });
-                    if is_idempotent_dup || is_exact_seg_dup {
+                    let is_already_pruned = c.entry.next_offset <= meta.log_start_offset;
+                    if is_idempotent_dup || is_exact_seg_dup || is_already_pruned {
                         continue;
                     }
                     // Guard against tombstone resurrection: if an object key is being
@@ -632,7 +681,14 @@ impl MetaStateData {
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
                     for (pid, pstate) in c.producer_updates {
-                        meta.producer_states.insert(pid, pstate);
+                        let should_update = meta.producer_states.get(&pid).is_none_or(|cur| {
+                            pstate.producer_epoch > cur.producer_epoch
+                                || (pstate.producer_epoch == cur.producer_epoch
+                                    && pstate.last_sequence >= cur.last_sequence)
+                        });
+                        if should_update {
+                            meta.producer_states.insert(pid, pstate);
+                        }
                     }
                     // Bound per-partition producer_states to prevent unbounded controller RAM
                     // growth from ephemeral/serverless producers: evict oldest idle PIDs.
@@ -675,40 +731,29 @@ impl MetaStateData {
                 entries,
                 delete_after_ms,
             } => {
-                let mut candidate_keys = std::collections::HashSet::<String>::new();
+                let mut candidate_keys = std::collections::BTreeSet::<String>::new();
                 let mut pruned = 0u64;
                 for e in entries {
                     let key = Self::part_key(&e.topic, e.partition);
                     if let Some(meta) = self.partitions.get_mut(&key) {
                         let before = meta.segments.len();
+                        let mut pruned_bases = Vec::new();
                         meta.segments.retain(|seg| {
                             if seg.next_offset <= e.up_to_offset {
                                 candidate_keys.insert(seg.object_key.clone());
+                                pruned_bases.push(seg.base_offset);
                                 false
                             } else {
                                 true
                             }
                         });
+                        for base in pruned_bases {
+                            meta.segment_max_timestamps.remove(&base);
+                        }
                         pruned += (before - meta.segments.len()) as u64;
                     }
                 }
-                if !candidate_keys.is_empty() {
-                    // Cross-partition refcount check: a shared multi-partition Streamset is ONLY
-                    // eligible for GC once ZERO partitions still reference it.
-                    let mut live_keys = std::collections::HashSet::<&str>::new();
-                    for meta in self.partitions.values() {
-                        for seg in &meta.segments {
-                            live_keys.insert(seg.object_key.as_str());
-                        }
-                    }
-                    for obj_key in candidate_keys {
-                        if !live_keys.contains(obj_key.as_str()) {
-                            self.pending_gc_objects
-                                .entry(obj_key)
-                                .or_insert(delete_after_ms);
-                        }
-                    }
-                }
+                self.enqueue_unreferenced_for_gc(candidate_keys, delete_after_ms);
                 MetaResponse::StreamsetId(pruned)
             }
             MetaCommand::CompleteGcObjects { object_keys } => {
@@ -728,7 +773,7 @@ impl MetaStateData {
                 now_ms,
                 delete_after_ms,
             } => {
-                let mut candidate_keys = std::collections::HashSet::<String>::new();
+                let mut candidate_keys = std::collections::BTreeSet::<String>::new();
                 let mut expired_segments = 0u64;
                 let now_i64 = now_ms as i64;
                 let part_keys: Vec<String> = self.partitions.keys().cloned().collect();
@@ -778,21 +823,7 @@ impl MetaStateData {
                         }
                     }
                 }
-                if !candidate_keys.is_empty() {
-                    let mut live_keys = std::collections::HashSet::<&str>::new();
-                    for meta in self.partitions.values() {
-                        for seg in &meta.segments {
-                            live_keys.insert(seg.object_key.as_str());
-                        }
-                    }
-                    for obj_key in candidate_keys {
-                        if !live_keys.contains(obj_key.as_str()) {
-                            self.pending_gc_objects
-                                .entry(obj_key)
-                                .or_insert(delete_after_ms);
-                        }
-                    }
-                }
+                self.enqueue_unreferenced_for_gc(candidate_keys, delete_after_ms);
                 MetaResponse::StreamsetId(expired_segments)
             }
         }

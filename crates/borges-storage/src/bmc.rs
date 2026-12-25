@@ -1133,3 +1133,230 @@ async fn controller_s3_backup_and_full_wipe_restore_preserves_state_digest() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn raft_meta_deep_review_invariants_and_fencing() {
+    let mut s = MetaStateData::default();
+    s.apply(MetaCommand::RegisterBroker(BrokerInfo {
+        broker_id: 1,
+        advertised_host: "127.0.0.1".into(),
+        advertised_port: 9092,
+        raft_addr: String::new(),
+        incarnation_id: 10,
+        alive: true,
+    }));
+
+    // 1. CreateTopic with num_partitions <= 0 MUST be rejected.
+    assert!(matches!(
+        s.apply(MetaCommand::CreateTopic {
+            topic: "bad".into(),
+            num_partitions: 0,
+        }),
+        MetaResponse::Bool(false)
+    ));
+    assert!(!s.topics.contains_key("bad"));
+
+    assert!(matches!(
+        s.apply(MetaCommand::CreateTopic {
+            topic: "t1".into(),
+            num_partitions: 1,
+        }),
+        MetaResponse::Bool(true)
+    ));
+
+    // 2. Intra-batch overlapping commits on the same partition MUST be rejected atomically.
+    let resp = s.apply(MetaCommand::CommitStreamset {
+        commit_id: Some("intra-overlap".into()),
+        commits: vec![
+            RaftSegmentCommit {
+                topic: "t1".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 10,
+                    object_key: "streamsets/00/seg-1.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 100,
+                },
+                producer_updates: vec![],
+            },
+            RaftSegmentCommit {
+                topic: "t1".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 5,
+                    next_offset: 15,
+                    object_key: "streamsets/00/seg-2.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 100,
+                },
+                producer_updates: vec![],
+            },
+        ],
+    });
+    assert!(
+        matches!(resp, MetaResponse::CommitResult(Err(ref e)) if e.starts_with("intra_batch_overlap:")),
+        "expected intra_batch_overlap error, got {resp:?}"
+    );
+    assert!(
+        s.partitions[&MetaStateData::part_key("t1", 0)]
+            .segments
+            .is_empty()
+    );
+
+    // 3. Valid commit with producer_epoch=2 followed by stale producer_epoch=1 MUST NOT regress.
+    assert!(matches!(
+        s.apply(MetaCommand::CommitStreamset {
+            commit_id: Some("c1".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "t1".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 5,
+                    object_key: "streamsets/01/seg-1.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 50,
+                },
+                producer_updates: vec![(
+                    7,
+                    crate::meta::ProducerSeqState {
+                        producer_epoch: 2,
+                        last_sequence: 4,
+                        last_base_offset: 0,
+                    }
+                )],
+            }],
+        }),
+        MetaResponse::CommitResult(Ok(()))
+    ));
+    assert!(matches!(
+        s.apply(MetaCommand::CommitStreamset {
+            commit_id: Some("c2".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "t1".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 5,
+                    next_offset: 10,
+                    object_key: "streamsets/02/seg-2.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 50,
+                },
+                producer_updates: vec![(
+                    7,
+                    crate::meta::ProducerSeqState {
+                        producer_epoch: 1,
+                        last_sequence: 99,
+                        last_base_offset: 5,
+                    }
+                )],
+            }],
+        }),
+        MetaResponse::CommitResult(Ok(()))
+    ));
+    assert_eq!(
+        s.partitions[&MetaStateData::part_key("t1", 0)].producer_states[&7].producer_epoch,
+        2,
+        "producer_epoch must never regress from 2 to 1"
+    );
+
+    // 4. Broker reincarnation (higher incarnation_id) MUST bump lease_epoch on led partitions;
+    // stale registration replay (lower incarnation_id) MUST be ignored.
+    s.apply(MetaCommand::RegisterBroker(BrokerInfo {
+        broker_id: 1,
+        advertised_host: "127.0.0.1".into(),
+        advertised_port: 9092,
+        raft_addr: String::new(),
+        incarnation_id: 20,
+        alive: true,
+    }));
+    assert_eq!(
+        s.partitions[&MetaStateData::part_key("t1", 0)].lease_epoch,
+        2,
+        "broker reincarnation must bump lease_epoch to fence zombie incarnation"
+    );
+    s.apply(MetaCommand::RegisterBroker(BrokerInfo {
+        broker_id: 1,
+        advertised_host: "127.0.0.1".into(),
+        advertised_port: 9092,
+        raft_addr: String::new(),
+        incarnation_id: 5,
+        alive: true,
+    }));
+    assert_eq!(s.brokers[&1].incarnation_id, 20);
+
+    // 5. Pruned/expired segment retry after commit_id eviction MUST NOT resurrect below log_start_offset.
+    s.partitions
+        .get_mut(&MetaStateData::part_key("t1", 0))
+        .unwrap()
+        .log_start_offset = 5;
+    s.apply(MetaCommand::PruneSegments {
+        entries: vec![crate::meta::PruneSegmentEntry {
+            topic: "t1".into(),
+            partition: 0,
+            up_to_offset: 5,
+        }],
+        delete_after_ms: 1000,
+    });
+    assert!(matches!(
+        s.apply(MetaCommand::CommitStreamset {
+            commit_id: Some("evicted-retry".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "t1".into(),
+                partition: 0,
+                expected_epoch: 2,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 5,
+                    object_key: "streamsets/01/seg-1.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 50,
+                },
+                producer_updates: vec![],
+            }],
+        }),
+        MetaResponse::CommitResult(Ok(()))
+    ));
+    assert_eq!(
+        s.partitions[&MetaStateData::part_key("t1", 0)]
+            .segments
+            .len(),
+        1,
+        "expired segment [0..5) must NOT be resurrected below log_start_offset=5"
+    );
+
+    // 6. DeleteTopic MUST purge consumer_offsets for the deleted topic (leaving other topics intact).
+    s.apply(MetaCommand::CommitConsumerOffset {
+        group_id: "g1".into(),
+        topic: "t1".into(),
+        partition: 0,
+        offset: 7,
+    });
+    s.apply(MetaCommand::CommitConsumerOffset {
+        group_id: "g1".into(),
+        topic: "other".into(),
+        partition: 0,
+        offset: 3,
+    });
+    assert!(matches!(
+        s.apply(MetaCommand::DeleteTopic {
+            topic: "t1".into(),
+            delete_after_ms: 2000,
+        }),
+        MetaResponse::Bool(true)
+    ));
+    assert!(
+        !s.consumer_offsets
+            .contains_key(&MetaStateData::offset_key("g1", "t1", 0))
+    );
+    assert_eq!(
+        s.consumer_offsets
+            .get(&MetaStateData::offset_key("g1", "other", 0)),
+        Some(&3)
+    );
+}
