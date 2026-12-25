@@ -228,6 +228,20 @@ impl GroupCoordinator {
             g.members.values().cloned().collect(),
         ))
     }
+
+    /// Deletes an empty consumer group (`DeleteGroups`).
+    /// Returns Kafka error code: `0` (NONE), `68` (NON_EMPTY_GROUP), or `69` (GROUP_ID_NOT_FOUND).
+    pub async fn delete_group(&self, group_id: &str) -> i16 {
+        let mut groups = self.groups.write().await;
+        match groups.get(group_id) {
+            None => 69,                             // GROUP_ID_NOT_FOUND
+            Some(g) if !g.members.is_empty() => 68, // NON_EMPTY_GROUP
+            Some(_) => {
+                groups.remove(group_id);
+                0
+            }
+        }
+    }
 }
 
 #[cfg(test)]

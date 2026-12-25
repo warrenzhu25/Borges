@@ -16,16 +16,18 @@ use coordinator::{GroupCoordinator, select_group_coordinator};
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
-    CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest,
-    DescribeConfigsResponse, DescribeGroupsRequest, DescribeGroupsResponse, FetchRequest,
-    FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, GroupId, HeartbeatRequest,
-    HeartbeatResponse, InitProducerIdRequest, InitProducerIdResponse, JoinGroupRequest,
-    JoinGroupResponse, LeaveGroupRequest, LeaveGroupResponse, ListGroupsRequest,
-    ListGroupsResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
-    OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse,
-    ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
+    CreateTopicsResponse, DeleteGroupsRequest, DeleteGroupsResponse, DeleteTopicsRequest,
+    DeleteTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse, DescribeGroupsRequest,
+    DescribeGroupsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
+    FindCoordinatorResponse, GroupId, HeartbeatRequest, HeartbeatResponse, InitProducerIdRequest,
+    InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest,
+    LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
+    ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_topics_response::CreatableTopicResult,
+    delete_groups_response::DeletableGroupResult,
     delete_topics_response::DeletableTopicResult,
     describe_configs_response::DescribeConfigsResult,
     describe_groups_response::{DescribedGroup, DescribedGroupMember},
@@ -293,6 +295,10 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::ListGroups as i16)
                     .with_min_version(0)
                     .with_max_version(5),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::DeleteGroups as i16)
+                    .with_min_version(0)
+                    .with_max_version(2),
                 ApiVersion::default()
                     .with_api_key(ApiKey::OffsetCommit as i16)
                     .with_min_version(0)
@@ -576,6 +582,30 @@ async fn dispatch_request(
                 }
             }
             let resp = DescribeGroupsResponse::default().with_groups(described);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::DeleteGroups => {
+            let req = DeleteGroupsRequest::decode(body, api_version)?;
+            let mut results = Vec::with_capacity(req.groups_names.len());
+            for gid in req.groups_names {
+                let gid_str = gid.as_str();
+                if !is_group_coordinator(cluster, gid_str) {
+                    coordinator.evict_group(gid_str).await;
+                    results.push(
+                        DeletableGroupResult::default()
+                            .with_group_id(gid)
+                            .with_error_code(16), // NOT_COORDINATOR
+                    );
+                    continue;
+                }
+                let error_code = coordinator.delete_group(gid_str).await;
+                results.push(
+                    DeletableGroupResult::default()
+                        .with_group_id(gid)
+                        .with_error_code(error_code),
+                );
+            }
+            let resp = DeleteGroupsResponse::default().with_results(results);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Produce => {
@@ -1051,9 +1081,9 @@ async fn dispatch_request(
             let code = coordinator
                 .leave_group(req.group_id.as_str(), &member_ids)
                 .await;
-            let resp = LeaveGroupResponse::default()
-                .with_error_code(code)
-                .with_members(
+            let mut resp = LeaveGroupResponse::default().with_error_code(code);
+            if api_version >= 3 {
+                resp = resp.with_members(
                     member_ids
                         .into_iter()
                         .map(|m| {
@@ -1063,6 +1093,7 @@ async fn dispatch_request(
                         })
                         .collect(),
                 );
+            }
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::OffsetCommit => {
@@ -2366,6 +2397,29 @@ mod tests {
         assert_eq!(dg.groups[0].error_code, 0);
         assert_eq!(dg.groups[0].group_state.as_str(), "Stable");
         assert_eq!(dg.groups[0].members.len(), 1);
+
+        // DeleteGroups while member is active -> NON_EMPTY_GROUP (68).
+        let del_g_req = DeleteGroupsRequest::default()
+            .with_groups_names(vec![GroupId(StrBytes::from_static_str("analytics-cg"))]);
+        let del_g_busy: DeleteGroupsResponse =
+            round_trip(&mut s, ApiKey::DeleteGroups, 2, 7, &del_g_req).await?;
+        assert_eq!(del_g_busy.results[0].error_code, 68);
+
+        // LeaveGroup -> DeleteGroups succeeds (0), second delete -> GROUP_ID_NOT_FOUND (69).
+        let leave_req = LeaveGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("analytics-cg")))
+            .with_member_id(dg.groups[0].members[0].member_id.clone());
+        let leave_resp: LeaveGroupResponse =
+            round_trip(&mut s, ApiKey::LeaveGroup, 2, 8, &leave_req).await?;
+        assert_eq!(leave_resp.error_code, 0);
+
+        let del_g_ok: DeleteGroupsResponse =
+            round_trip(&mut s, ApiKey::DeleteGroups, 2, 9, &del_g_req).await?;
+        assert_eq!(del_g_ok.results[0].error_code, 0);
+
+        let del_g_missing: DeleteGroupsResponse =
+            round_trip(&mut s, ApiKey::DeleteGroups, 2, 10, &del_g_req).await?;
+        assert_eq!(del_g_missing.results[0].error_code, 69);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);

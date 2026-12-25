@@ -1,29 +1,25 @@
 #![allow(clippy::result_large_err)]
 
-//! Persistent `openraft v0.9` storage (`raft-log.redb` + `raft-sm.redb`) and
-//! bounded length-prefixed JSON-over-TCP `RaftNetwork` with shared-secret auth.
+//! Persistent `openraft v0.9` storage (`raft-log.redb` + `raft-sm.redb`),
+//! `ClusterMeta` trait, and Raft-embedded `NetworkRaftMetaStore`.
 //!
 //! Splitting log storage and state-machine storage into two independent `redb`
 //! files ensures snapshot installation never contends with `vote` /
 //! `append_entries` write locks, and every `redb` write transaction runs on
 //! `tokio::task::spawn_blocking` with `Durability::Immediate`.
+//!
+//! The TCP RPC transport and stateless broker client live in [`crate::raft_rpc`]
+//! and [`crate::stateless_meta`] and are re-exported here for convenience.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::io::{Cursor, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
-};
 use openraft::storage::{
     LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
@@ -33,8 +29,6 @@ use openraft::{
 };
 use redb::{Database, Durability, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -42,9 +36,13 @@ use crate::meta::{MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, Segmen
 use crate::raft_meta::{
     BrokerInfo, MetaCommand, MetaResponse, MetaStateData, NodeId, RaftSegmentCommit, TypeConfig,
 };
+use crate::raft_rpc::{RaftRpcReq, RaftRpcResp, RpcConnPool};
 
-/// Hard cap on any single internal Raft RPC frame (16 MiB) to prevent OOM on bogus prefixes.
-pub const MAX_RAFT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub use crate::raft_rpc::{
+    MAX_RAFT_FRAME_BYTES, TcpRaftNetwork, TcpRaftNetworkFactory, serve_raft_rpc,
+    serve_raft_rpc_full, serve_raft_rpc_with_heartbeats,
+};
+pub use crate::stateless_meta::StatelessClusterMetaStore;
 
 const LOG_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_log_meta");
 const LOG_ENTRIES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_entries");
@@ -1091,278 +1089,6 @@ impl HeartbeatTracker {
     }
 }
 
-/// Authenticated JSON-over-TCP wire envelope for internal Raft RPCs & 1-hop leader forwarding.
-#[derive(Debug, Serialize, Deserialize)]
-enum RaftRpcReq {
-    AppendEntries {
-        token: String,
-        req: AppendEntriesRequest<TypeConfig>,
-    },
-    Vote {
-        token: String,
-        req: VoteRequest<NodeId>,
-    },
-    InstallSnapshot {
-        token: String,
-        req: InstallSnapshotRequest<TypeConfig>,
-    },
-    ClientWrite {
-        token: String,
-        cmd: MetaCommand,
-    },
-    Heartbeat {
-        token: String,
-        broker_id: i32,
-        incarnation_id: u64,
-    },
-    GetState {
-        token: String,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-enum RaftRpcResp {
-    AppendEntries(std::result::Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
-    Vote(std::result::Result<VoteResponse<NodeId>, RaftError<NodeId>>),
-    InstallSnapshot(
-        std::result::Result<
-            InstallSnapshotResponse<NodeId>,
-            RaftError<NodeId, InstallSnapshotError>,
-        >,
-    ),
-    ClientWrite(std::result::Result<MetaResponse, String>),
-    Heartbeat(std::result::Result<(), String>),
-    State(std::result::Result<MetaStateData, String>),
-    Unauthorized,
-}
-
-async fn write_framed_json<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<()> {
-    let payload = serde_json::to_vec(msg)?;
-    if payload.len() > MAX_RAFT_FRAME_BYTES {
-        anyhow::bail!("raft RPC frame {} exceeds 16 MiB cap", payload.len());
-    }
-    let len = payload.len() as u32;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
-    Ok(())
-}
-
-async fn read_framed_json<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_RAFT_FRAME_BYTES {
-        anyhow::bail!("invalid raft RPC frame length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
-    Ok(serde_json::from_slice(&buf)?)
-}
-
-/// Serves incoming `openraft` TCP RPCs + 1-hop metadata write forwarding + linearizable heartbeats.
-pub async fn serve_raft_rpc(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    auth_token: String,
-) -> Result<()> {
-    serve_raft_rpc_with_heartbeats(listener, raft, auth_token, HeartbeatTracker::default()).await
-}
-
-pub async fn serve_raft_rpc_with_heartbeats(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    auth_token: String,
-    heartbeats: HeartbeatTracker,
-) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, None, auth_token, heartbeats).await
-}
-
-/// Serves full internal Raft RPCs including read-only state snapshots for stateless Data Brokers.
-pub async fn serve_raft_rpc_full(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    sm: RedbRaftStateMachine,
-    auth_token: String,
-    heartbeats: HeartbeatTracker,
-) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats).await
-}
-
-/// Lightweight persistent TCP keep-alive pool for internal Raft & controller RPCs.
-/// Eliminates per-RPC TCP 3-way handshake overhead while transparently reconnecting
-/// on stale/reset sockets.
-#[derive(Clone, Default)]
-struct RpcConnPool {
-    idle: Arc<std::sync::Mutex<HashMap<String, Vec<TcpStream>>>>,
-}
-
-impl RpcConnPool {
-    async fn call(&self, addr: &str, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
-        let pooled = {
-            let mut g = self.idle.lock().unwrap();
-            g.get_mut(addr).and_then(Vec::pop)
-        };
-        if let Some(mut stream) = pooled {
-            let attempt = tokio::time::timeout(timeout, async {
-                write_framed_json(&mut stream, req).await?;
-                read_framed_json(&mut stream).await
-            })
-            .await;
-            if let Ok(Ok(resp)) = attempt
-                && !matches!(
-                    resp,
-                    RaftRpcResp::AppendEntries(Err(_))
-                        | RaftRpcResp::Vote(Err(_))
-                        | RaftRpcResp::InstallSnapshot(Err(_))
-                )
-            {
-                self.return_conn(addr, stream);
-                return Ok(resp);
-            }
-            // Pooled socket closed or stale peer returned a Raft error; reconnect below.
-        }
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| anyhow::anyhow!("RPC connect timeout to {addr}"))??;
-        let _ = stream.set_nodelay(true);
-        let resp = tokio::time::timeout(timeout, async {
-            write_framed_json(&mut stream, req).await?;
-            read_framed_json(&mut stream).await
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("RPC timeout to {addr}"))??;
-        if !matches!(
-            resp,
-            RaftRpcResp::AppendEntries(Err(_))
-                | RaftRpcResp::Vote(Err(_))
-                | RaftRpcResp::InstallSnapshot(Err(_))
-        ) {
-            self.return_conn(addr, stream);
-        }
-        Ok(resp)
-    }
-
-    fn return_conn(&self, addr: &str, stream: TcpStream) {
-        let mut g = self.idle.lock().unwrap();
-        let vec = g.entry(addr.to_string()).or_default();
-        if vec.len() < 4 {
-            vec.push(stream);
-        }
-    }
-}
-
-async fn serve_raft_rpc_inner(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    sm: Option<RedbRaftStateMachine>,
-    auth_token: String,
-    heartbeats: HeartbeatTracker,
-) -> Result<()> {
-    loop {
-        let (mut stream, peer) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let raft = raft.clone();
-        let sm = sm.clone();
-        let expected_token = auth_token.clone();
-        let hb = heartbeats.clone();
-        tokio::spawn(async move {
-            let res: Result<()> = async {
-                // Persistent keep-alive loop: serves multiple framed RPCs per TCP connection
-                // and exits cleanly on peer EOF or 60s idle timeout.
-                loop {
-                    let req: RaftRpcReq = match tokio::time::timeout(
-                        Duration::from_secs(60),
-                        read_framed_json(&mut stream),
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(_)) | Err(_) => break,
-                    };
-                    let resp = match req {
-                        RaftRpcReq::AppendEntries { token, req } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::AppendEntries(raft.append_entries(req).await)
-                            }
-                        }
-                        RaftRpcReq::Vote { token, req } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::Vote(raft.vote(req).await)
-                            }
-                        }
-                        RaftRpcReq::InstallSnapshot { token, req } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
-                            }
-                        }
-                        RaftRpcReq::ClientWrite { token, cmd } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                match raft.client_write(cmd).await {
-                                    Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
-                                    Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::Heartbeat {
-                            token,
-                            broker_id,
-                            incarnation_id,
-                        } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else {
-                                // Verify Raft leader still holds quorum before renewing broker lease.
-                                match raft.ensure_linearizable().await {
-                                    Ok(_) => {
-                                        hb.record(broker_id, incarnation_id);
-                                        RaftRpcResp::Heartbeat(Ok(()))
-                                    }
-                                    Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
-                                }
-                            }
-                        }
-                        RaftRpcReq::GetState { token } => {
-                            if token != expected_token {
-                                RaftRpcResp::Unauthorized
-                            } else if let Some(ref sm) = sm {
-                                RaftRpcResp::State(Ok(sm.snapshot_data()))
-                            } else {
-                                RaftRpcResp::State(Err(
-                                    "state snapshots disabled on this Raft RPC listener"
-                                        .to_string(),
-                                ))
-                            }
-                        }
-                    };
-                    let is_fatal = matches!(
-                        resp,
-                        RaftRpcResp::AppendEntries(Err(RaftError::Fatal(_)))
-                            | RaftRpcResp::Vote(Err(RaftError::Fatal(_)))
-                            | RaftRpcResp::InstallSnapshot(Err(RaftError::Fatal(_)))
-                    );
-                    write_framed_json(&mut stream, &resp).await?;
-                    if is_fatal {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(e) = res {
-                debug!(%peer, error = %e, "raft RPC connection error");
-            }
-        });
-    }
-}
-
 /// Common cluster metadata & lease interface shared by both Raft-embedded Controller
 /// brokers (`NetworkRaftMetaStore`) and pure stateless Data Brokers (`StatelessClusterMetaStore`).
 pub trait ClusterMeta: MetaStore + Send + Sync {
@@ -1756,515 +1482,6 @@ impl ClusterMeta for NetworkRaftMetaStore {
     }
 }
 
-/// Pure stateless Data Broker `ClusterMeta` client that talks to a fixed 3-node Raft
-/// Metadata Controller over authenticated TCP without running Raft or holding any
-/// local `redb` state. Supports instant elastic scale-out (`RegisterBroker` +
-/// `RebalancePartitions`) and graceful scale-in (`DrainBroker`).
-#[derive(Clone)]
-pub struct StatelessClusterMetaStore {
-    broker_id: i32,
-    incarnation_id: u64,
-    controllers: Arc<Vec<String>>,
-    leader_idx: Arc<AtomicUsize>,
-    auth_token: String,
-    cache: Arc<RwLock<MetaStateData>>,
-    local_lease_until: Arc<RwLock<Instant>>,
-    local_lease_ttl: Duration,
-    pool: RpcConnPool,
-}
-
-impl StatelessClusterMetaStore {
-    pub fn new(
-        broker_id: i32,
-        incarnation_id: u64,
-        controllers: Vec<String>,
-        auth_token: String,
-        local_lease_ttl: Duration,
-    ) -> Result<Self> {
-        if controllers.is_empty() {
-            anyhow::bail!("--controller-addrs must specify at least one Raft controller address");
-        }
-        Ok(Self {
-            broker_id,
-            incarnation_id,
-            controllers: Arc::new(controllers),
-            leader_idx: Arc::new(AtomicUsize::new(0)),
-            auth_token,
-            cache: Arc::new(RwLock::new(MetaStateData::default())),
-            local_lease_until: Arc::new(RwLock::new(Instant::now())),
-            local_lease_ttl,
-            pool: RpcConnPool::default(),
-        })
-    }
-
-    async fn rpc_call(
-        &self,
-        addr: &str,
-        req: &RaftRpcReq,
-        timeout: Duration,
-    ) -> Result<RaftRpcResp> {
-        self.pool.call(addr, req, timeout).await
-    }
-
-    /// Sends a Raft metadata write to the cached leader, transparently failing over
-    /// across all configured controller addresses if leadership moved or a node is down.
-    pub async fn write_async(&self, cmd: MetaCommand) -> Result<MetaResponse> {
-        let n = self.controllers.len();
-        let mut last_err = anyhow::anyhow!("no Raft controller available");
-        for round in 0..3 {
-            let start = self.leader_idx.load(Ordering::Relaxed) % n;
-            for offset in 0..n {
-                let idx = (start + offset) % n;
-                let addr = &self.controllers[idx];
-                let req = RaftRpcReq::ClientWrite {
-                    token: self.auth_token.clone(),
-                    cmd: cmd.clone(),
-                };
-                match self.rpc_call(addr, &req, Duration::from_secs(5)).await {
-                    Ok(RaftRpcResp::ClientWrite(Ok(resp))) => {
-                        self.leader_idx.store(idx, Ordering::Relaxed);
-                        return Ok(resp);
-                    }
-                    Ok(RaftRpcResp::ClientWrite(Err(e))) => {
-                        last_err = anyhow::anyhow!("controller {addr} rejected write: {e}");
-                    }
-                    Ok(RaftRpcResp::Unauthorized) => {
-                        anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
-                    }
-                    Ok(_) => {
-                        last_err = anyhow::anyhow!("unexpected response from controller {addr}");
-                    }
-                    Err(e) => {
-                        last_err = e;
-                    }
-                }
-            }
-            if round < 2 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-        Err(last_err)
-    }
-
-    /// Fetches the latest replicated `MetaStateData` snapshot from a controller.
-    pub async fn refresh_state_async(&self) -> Result<()> {
-        let n = self.controllers.len();
-        let start = self.leader_idx.load(Ordering::Relaxed) % n;
-        let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetState");
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let addr = &self.controllers[idx];
-            let req = RaftRpcReq::GetState {
-                token: self.auth_token.clone(),
-            };
-            match self.rpc_call(addr, &req, Duration::from_secs(3)).await {
-                Ok(RaftRpcResp::State(Ok(state))) => {
-                    *self.cache.write().unwrap() = state;
-                    return Ok(());
-                }
-                Ok(RaftRpcResp::State(Err(e))) => {
-                    last_err = anyhow::anyhow!("controller {addr} GetState error: {e}");
-                }
-                Ok(RaftRpcResp::Unauthorized) => {
-                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
-                }
-                Ok(_) => {
-                    last_err = anyhow::anyhow!("unexpected GetState response from {addr}");
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
-        }
-        Err(last_err)
-    }
-
-    fn write_blocking(&self, cmd: MetaCommand) -> Result<MetaResponse> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.write_async(cmd))
-        })
-    }
-
-    fn refresh_state_blocking(&self) {
-        let _ = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.refresh_state_async())
-        });
-    }
-
-    /// Registers this stateless broker with the Raft Controller, optionally triggering
-    /// minimal-disruption partition rebalancing, and primes the local metadata cache.
-    pub async fn register_self(
-        &self,
-        advertised_host: String,
-        advertised_port: i32,
-        rebalance_on_join: bool,
-    ) -> Result<()> {
-        self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
-            broker_id: self.broker_id,
-            incarnation_id: self.incarnation_id,
-            advertised_host,
-            advertised_port,
-            raft_addr: String::new(),
-            alive: true,
-        }))
-        .await?;
-        if rebalance_on_join {
-            let _ = self.write_async(MetaCommand::RebalancePartitions).await?;
-        }
-        self.refresh_state_async().await?;
-        *self.local_lease_until.write().unwrap() = Instant::now() + self.local_lease_ttl;
-        Ok(())
-    }
-
-    /// Gracefully drains this stateless broker on shutdown, immediately handing off
-    /// its partitions to the least-loaded surviving brokers and fencing local writes.
-    pub async fn drain_self(&self) -> Result<()> {
-        *self.local_lease_until.write().unwrap() = Instant::now();
-        self.write_async(MetaCommand::DrainBroker {
-            broker_id: self.broker_id,
-            incarnation_id: self.incarnation_id,
-        })
-        .await?;
-        Ok(())
-    }
-
-    /// Sends a linearizable heartbeat to the Raft leader (renewing the local lease
-    /// anchored at send time) and refreshes the in-memory metadata cache.
-    pub async fn send_heartbeat_once(&self) -> Result<()> {
-        let t_send = Instant::now();
-        let n = self.controllers.len();
-        let start = self.leader_idx.load(Ordering::Relaxed) % n;
-        let mut last_err = anyhow::anyhow!("no Raft leader for stateless heartbeat");
-        let mut renewed = false;
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let addr = &self.controllers[idx];
-            let req = RaftRpcReq::Heartbeat {
-                token: self.auth_token.clone(),
-                broker_id: self.broker_id,
-                incarnation_id: self.incarnation_id,
-            };
-            match self.rpc_call(addr, &req, Duration::from_secs(2)).await {
-                Ok(RaftRpcResp::Heartbeat(Ok(()))) => {
-                    self.leader_idx.store(idx, Ordering::Relaxed);
-                    renewed = true;
-                    break;
-                }
-                Ok(RaftRpcResp::Heartbeat(Err(e))) => {
-                    last_err = anyhow::anyhow!("controller {addr} rejected heartbeat: {e}");
-                }
-                Ok(RaftRpcResp::Unauthorized) => {
-                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
-                }
-                Ok(_) => {
-                    last_err = anyhow::anyhow!("unexpected heartbeat response from {addr}");
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
-        }
-        if !renewed {
-            return Err(last_err);
-        }
-        *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
-        let _ = self.refresh_state_async().await;
-        Ok(())
-    }
-
-    /// Spawns background heartbeat + metadata-cache sync loop (every 500ms).
-    pub fn spawn_background_loops(&self) {
-        let store = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                ticker.tick().await;
-                if let Err(e) = store.send_heartbeat_once().await {
-                    debug!(
-                        broker_id = store.broker_id,
-                        error = %e,
-                        "stateless broker heartbeat failed"
-                    );
-                }
-            }
-        });
-    }
-}
-
-impl MetaStore for StatelessClusterMetaStore {
-    fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
-        let res = match self.write_blocking(MetaCommand::CreateTopic {
-            topic: topic.to_string(),
-            num_partitions,
-        })? {
-            MetaResponse::Bool(b) => b,
-            _ => anyhow::bail!("unexpected controller response for create_topic"),
-        };
-        self.refresh_state_blocking();
-        Ok(res)
-    }
-
-    fn delete_topic(&self, topic: &str, delete_after_ms: u64) -> Result<bool> {
-        let res = match self.write_blocking(MetaCommand::DeleteTopic {
-            topic: topic.to_string(),
-            delete_after_ms,
-        })? {
-            MetaResponse::Bool(b) => b,
-            _ => anyhow::bail!("unexpected controller response for delete_topic"),
-        };
-        self.refresh_state_blocking();
-        Ok(res)
-    }
-
-    fn list_topics(&self) -> Result<Vec<(String, i32)>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
-    }
-
-    fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let res = match self.write_blocking(MetaCommand::AcquirePartitionLease {
-            topic: topic.to_string(),
-            partition,
-        })? {
-            MetaResponse::PartitionMeta(m) => m,
-            _ => anyhow::bail!("unexpected controller response for acquire_partition_lease"),
-        };
-        self.refresh_state_blocking();
-        Ok(res)
-    }
-
-    fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let g = self.cache.read().unwrap();
-        Ok(g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        let raft_commits: Vec<RaftSegmentCommit> = commits
-            .iter()
-            .map(|c| RaftSegmentCommit {
-                topic: c.topic.clone(),
-                partition: c.partition,
-                expected_epoch: c.expected_epoch,
-                entry: c.entry.clone(),
-                producer_updates: c.producer_updates.clone(),
-            })
-            .collect();
-        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
-        let out = match self
-            .write_blocking(MetaCommand::CommitStreamset {
-                commit_id,
-                commits: raft_commits,
-            })
-            .map_err(MetaError::Io)?
-        {
-            MetaResponse::CommitResult(Ok(())) => Ok(()),
-            MetaResponse::CommitResult(Err(msg)) => {
-                let parts: Vec<&str> = msg.split(':').collect();
-                if parts.len() == 5 && parts[0] == "stale" {
-                    return Err(MetaError::StaleLeaseEpoch {
-                        topic: parts[1].to_string(),
-                        partition: parts[2].parse().unwrap_or(0),
-                        expected: parts[3].parse().unwrap_or(0),
-                        actual: parts[4].parse().unwrap_or(0),
-                    });
-                }
-                Err(MetaError::Io(anyhow::anyhow!(msg)))
-            }
-            _ => Err(MetaError::Io(anyhow::anyhow!(
-                "unexpected controller response for commit_streamset"
-            ))),
-        };
-        if out.is_ok() {
-            self.refresh_state_blocking();
-        }
-        out
-    }
-
-    fn next_streamset_id(&self) -> Result<u64> {
-        match self.write_blocking(MetaCommand::NextStreamsetId)? {
-            MetaResponse::StreamsetId(id) => Ok(id),
-            _ => anyhow::bail!("unexpected controller response for next_streamset_id"),
-        }
-    }
-
-    fn commit_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-        offset: i64,
-    ) -> Result<()> {
-        self.write_blocking(MetaCommand::CommitConsumerOffset {
-            group_id: group_id.to_string(),
-            topic: topic.to_string(),
-            partition,
-            offset,
-        })?;
-        self.refresh_state_blocking();
-        Ok(())
-    }
-
-    fn fetch_consumer_offset(
-        &self,
-        group_id: &str,
-        topic: &str,
-        partition: i32,
-    ) -> Result<Option<i64>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.consumer_offsets
-            .get(&MetaStateData::offset_key(group_id, topic, partition))
-            .copied())
-    }
-}
-
-impl ClusterMeta for StatelessClusterMetaStore {
-    fn broker_id(&self) -> i32 {
-        self.broker_id
-    }
-
-    fn is_local_lease_valid(&self) -> bool {
-        Instant::now() < *self.local_lease_until.read().unwrap()
-    }
-
-    fn is_raft_leader(&self) -> bool {
-        false
-    }
-
-    fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
-        let g = self.cache.read().unwrap();
-        g.brokers.values().filter(|b| b.alive).cloned().collect()
-    }
-
-    fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
-        let g = self.cache.read().unwrap();
-        g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default()
-    }
-}
-
-/// `openraft` TCP network factory using bounded JSON frames + shared-secret auth.
-#[derive(Clone)]
-pub struct TcpRaftNetworkFactory {
-    auth_token: String,
-    pool: RpcConnPool,
-}
-
-impl TcpRaftNetworkFactory {
-    pub fn new(auth_token: impl Into<String>) -> Self {
-        Self {
-            auth_token: auth_token.into(),
-            pool: RpcConnPool::default(),
-        }
-    }
-}
-
-pub struct TcpRaftNetwork {
-    addr: String,
-    auth_token: String,
-    pool: RpcConnPool,
-}
-
-impl TcpRaftNetwork {
-    async fn call(&self, req: &RaftRpcReq, timeout: Duration) -> Result<RaftRpcResp> {
-        self.pool.call(&self.addr, req, timeout).await
-    }
-}
-
-impl RaftNetworkFactory<TypeConfig> for TcpRaftNetworkFactory {
-    type Network = TcpRaftNetwork;
-
-    async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
-        TcpRaftNetwork {
-            addr: node.addr.clone(),
-            auth_token: self.auth_token.clone(),
-            pool: self.pool.clone(),
-        }
-    }
-}
-
-impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
-    async fn append_entries(
-        &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> std::result::Result<
-        AppendEntriesResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId>>,
-    > {
-        let req = RaftRpcReq::AppendEntries {
-            token: self.auth_token.clone(),
-            req: rpc,
-        };
-        match self.call(&req, Duration::from_secs(2)).await {
-            Ok(RaftRpcResp::AppendEntries(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::AppendEntries(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected raft response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> std::result::Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        let req = RaftRpcReq::InstallSnapshot {
-            token: self.auth_token.clone(),
-            req: rpc,
-        };
-        match self.call(&req, Duration::from_secs(15)).await {
-            Ok(RaftRpcResp::InstallSnapshot(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::InstallSnapshot(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected snapshot response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
-    }
-
-    async fn vote(
-        &mut self,
-        rpc: VoteRequest<NodeId>,
-        _option: RPCOption,
-    ) -> std::result::Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>>
-    {
-        let req = RaftRpcReq::Vote {
-            token: self.auth_token.clone(),
-            req: rpc,
-        };
-        match self.call(&req, Duration::from_secs(2)).await {
-            Ok(RaftRpcResp::Vote(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::Vote(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected vote response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2272,6 +1489,8 @@ mod tests {
     use crate::raft_meta::{MetaCommand, RaftSegmentCommit};
     use openraft::Config;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn three_node_tcp_persistent_raft_survives_node_restart_from_redb() -> Result<()> {
@@ -2756,5 +1975,50 @@ mod tests {
         let _ = raft.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    struct RedbStoreBuilder;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl
+        openraft::testing::StoreBuilder<
+            TypeConfig,
+            RedbRaftLogStore,
+            RedbRaftStateMachine,
+            TempDirGuard,
+        > for RedbStoreBuilder
+    {
+        async fn build(
+            &self,
+        ) -> std::result::Result<
+            (TempDirGuard, RedbRaftLogStore, RedbRaftStateMachine),
+            StorageError<NodeId>,
+        > {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "borges-openraft-suite-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let log_store = RedbRaftLogStore::open(dir.join("raft-log.redb"))
+                .map_err(|e| io_err(ErrorSubject::Store, ErrorVerb::Read, e))?;
+            let sm = RedbRaftStateMachine::open(dir.join("raft-sm.redb"))
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
+            Ok((TempDirGuard(dir), log_store, sm))
+        }
+    }
+
+    #[test]
+    fn openraft_official_storage_suite() {
+        openraft::testing::Suite::test_all(RedbStoreBuilder)
+            .expect("RedbRaftLogStore + RedbRaftStateMachine must pass official openraft Suite");
     }
 }

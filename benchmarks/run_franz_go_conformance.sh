@@ -29,5 +29,5 @@ for _ in $(seq 1 50); do ss -ltn "sport = :19492" | grep -q ":19492" && break; s
 
 cd "$FRANZ_DIR"
 KGO_SEEDS=127.0.0.1:19492 KGO_TEST_RF=1 KGO_TEST_RECORDS=200 \
-  go test -v -timeout 45s ./pkg/kgo \
+  go test -count=1 -v -timeout 45s ./pkg/kgo \
   -run "^(TestPing|TestUnknownGroupOffsetFetchPinned|TestGroupSimple|TestConsumeTopicRetrieval|TestDirectPartitionPurge|TestPooling|TestAddRemovePartitions)$"
