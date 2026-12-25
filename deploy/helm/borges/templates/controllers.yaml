@@ -57,6 +57,7 @@ spec:
             - serve
             - --listen=0.0.0.0:9092
             - --metrics-listen=0.0.0.0:9100
+            - --broker-id-from-hostname-offset=1
             - --raft-listen=0.0.0.0:19100
             - --raft-dir=/var/lib/borges/raft
             - --raft-peers=1=borges-controller-0.borges-controllers-headless:19100,2=borges-controller-1.borges-controllers-headless:19100,3=borges-controller-2.borges-controllers-headless:19100

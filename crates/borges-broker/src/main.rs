@@ -164,6 +164,11 @@ enum Command {
         /// Broker ID in a multi-broker cluster (must be unique per broker; >= 1 for Raft nodes).
         #[arg(long, default_value_t = 0)]
         broker_id: i32,
+        /// Optional StatefulSet ordinal offset (for Distroless K8s pods without `/bin/sh`):
+        /// parses the trailing `-<ordinal>` from `$HOSTNAME` and sets `broker_id = offset + ordinal`.
+        /// When `--raft-listen` is also set and ordinal == 0, enables idempotent cluster bootstrap.
+        #[arg(long)]
+        broker_id_from_hostname_offset: Option<i32>,
         /// Optional internal Raft RPC listen address (enables persistent 3-node openraft cluster mode).
         #[arg(long)]
         raft_listen: Option<SocketAddr>,
@@ -515,6 +520,7 @@ async fn async_main() -> Result<()> {
             s3_secret_key,
             meta_path,
             broker_id,
+            broker_id_from_hostname_offset,
             raft_listen,
             raft_peers,
             raft_dir,
@@ -540,6 +546,22 @@ async fn async_main() -> Result<()> {
             max_connections,
             max_request_bytes,
         } => {
+            let (broker_id, raft_bootstrap) = if let Some(offset) = broker_id_from_hostname_offset {
+                let host = std::env::var("HOSTNAME").unwrap_or_default();
+                let ord: i32 = host
+                    .rsplit_once('-')
+                    .and_then(|(_, s)| s.parse::<i32>().ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed to parse StatefulSet ordinal from HOSTNAME='{host}'"
+                        )
+                    })?;
+                let derived_id = offset + ord;
+                let auto_boot = raft_bootstrap || (raft_listen.is_some() && ord == 0);
+                (derived_id, auto_boot)
+            } else {
+                (broker_id, raft_bootstrap)
+            };
             let raft_token = raft_token
                 .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
                 .unwrap_or_else(|| "borges-raft-dev-token".to_string());

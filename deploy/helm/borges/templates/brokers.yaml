@@ -1,6 +1,23 @@
 apiVersion: v1
 kind: Service
 metadata:
+  name: borges-brokers-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app.kubernetes.io/name: borges-broker
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+    - name: metrics
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: v1
+kind: Service
+metadata:
   name: borges-broker
 spec:
   selector:
@@ -14,10 +31,12 @@ spec:
       targetPort: 9100
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: borges-broker
 spec:
+  serviceName: borges-brokers-headless
+  podManagementPolicy: Parallel
   replicas: {{ .Values.brokers.replicas }}
   selector:
     matchLabels:
@@ -35,7 +54,10 @@ spec:
           args:
             - serve
             - --listen=0.0.0.0:9092
+            - --advertised-host=$(POD_NAME).borges-brokers-headless
+            - --advertised-port=9092
             - --metrics-listen=0.0.0.0:9100
+            - --broker-id-from-hostname-offset=1001
             - --controller-addrs=borges-controller-0.borges-controllers-headless:19100,borges-controller-1.borges-controllers-headless:19100,borges-controller-2.borges-controllers-headless:19100
             - --raft-tls-cert=/etc/borges/raft-mtls/tls.crt
             - --raft-tls-key=/etc/borges/raft-mtls/tls.key
@@ -54,6 +76,10 @@ spec:
             - --s3-max-buffered-bytes={{ .Values.s3.maxBufferedBytes }}
             - --drain-timeout-secs={{ .Values.brokers.drainTimeoutSecs }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: BORGES_RAFT_TOKEN
               valueFrom:
                 secretKeyRef:
