@@ -24,7 +24,13 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
       - name: Run all workspace tests (debug_assertions invariants + DST + openraft Suite)
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace | tee /tmp/cargo_test.log
+          for suite in bmc:: sync_dst:: dst:: wal_ layer2b_protocol_admin_acl; do
+            cnt="$(grep -c "test .*${suite}.* \.\.\. ok" /tmp/cargo_test.log || true)"
+            echo "Positive evidence: suite '${suite}' passed=${cnt}"
+            test "$cnt" -ge 1 || { echo "ERROR: critical test suite '${suite}' ran 0 tests!" >&2; exit 1; }
+          done
 
   franz-go-and-librdkafka:
     name: Multi-Client Conformance (twmb/franz-go 140+ & librdkafka kcat)

@@ -33,16 +33,29 @@ for _ in $(seq 1 50); do ss -ltn "sport = :19495" | grep -q ":19495" && break; s
 
 AUTH_FLAGS=(-X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN -X sasl.username=alice -X sasl.password=s3cr3t)
 
-echo "=== [1/3] kcat (librdkafka) Metadata & SASL/PLAIN check ==="
-"$KCAT" -b 127.0.0.1:19495 "${AUTH_FLAGS[@]}" -L
+echo "=== [1/4] kcat (librdkafka) Metadata & SASL/PLAIN positive check ==="
+meta_out=$("$KCAT" -b 127.0.0.1:19495 "${AUTH_FLAGS[@]}" -L)
+echo "$meta_out"
+echo "$meta_out" | grep -q "1 brokers:" || { echo "ERROR: unexpected kcat metadata output" >&2; exit 1; }
 
-echo "=== [2/3] kcat (librdkafka) Produce across all 5 codecs ==="
+echo "=== [2/4] kcat (librdkafka) SASL/PLAIN bad-password negative check ==="
+BAD_AUTH_FLAGS=(-X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=PLAIN -X sasl.username=alice -X sasl.password=wrong-pw)
+if bad_out=$("$KCAT" -b 127.0.0.1:19495 "${BAD_AUTH_FLAGS[@]}" -L 2>&1); then
+  echo "ERROR: kcat with wrong SASL password unexpectedly succeeded" >&2
+  exit 1
+fi
+if ! echo "$bad_out" | grep -qiE "auth|sasl|failed"; then
+  echo "ERROR: kcat bad-password failed for unexpected reason: $bad_out" >&2
+  exit 1
+fi
+
+echo "=== [3/4] kcat (librdkafka) Produce across all 5 codecs ==="
 for codec in none gzip snappy lz4 zstd; do
   printf "msg-%s-1\nmsg-%s-2\n" "$codec" "$codec" | \
     "$KCAT" -b 127.0.0.1:19495 "${AUTH_FLAGS[@]}" -t "kcat-$codec" -P -X "compression.codec=$codec"
 done
 
-echo "=== [3/3] kcat (librdkafka) Consume exact round-trip verification ==="
+echo "=== [4/4] kcat (librdkafka) Consume exact round-trip verification ==="
 for codec in none gzip snappy lz4 zstd; do
   got=$("$KCAT" -b 127.0.0.1:19495 "${AUTH_FLAGS[@]}" -t "kcat-$codec" -C -o beginning -c 2 -e)
   expected=$(printf "msg-%s-1\nmsg-%s-2" "$codec" "$codec")

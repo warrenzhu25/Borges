@@ -11,8 +11,8 @@ WORK_DIR="$(mktemp -d /tmp/borges-java-smoke.XXXXXX)"
 trap 'kill "${BROKER_PID:-}" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
 
 if [[ ! -x "$KAFKA_BIN/kafka-verifiable-producer.sh" ]]; then
-  echo "SKIP: Java kafka-clients CLI not found at $KAFKA_BIN (set KAFKA_BIN to run)"
-  exit 0
+  echo "ERROR: Java kafka-clients CLI not found at $KAFKA_BIN (set KAFKA_BIN to a valid Apache Kafka bin dir)" >&2
+  exit 1
 fi
 
 if [[ ! -x "$BORGES_BIN" ]]; then
