@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -225,8 +225,9 @@ async fn flusher_loop(
 ) {
     let max_bytes = cfg.max_bytes.max(1);
     let max_in_flight = cfg.max_in_flight.max(1);
+    let flush_interval = cfg.flush_interval.max(Duration::from_millis(1));
     let sync_coalesce_window = cfg.sync_coalesce_window;
-    let sync_flush_bytes = cfg.sync_flush_bytes.max(1);
+    let sync_flush_bytes = cfg.sync_flush_bytes.max(1).min(max_bytes);
     let put_attempt_timeout = cfg.put_attempt_timeout;
     let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
 
@@ -236,12 +237,36 @@ async fn flusher_loop(
     let mut has_sync_waiter = false;
     let mut flush_wanted = false;
     let sem = Arc::new(Semaphore::new(max_in_flight));
-    let mut ticker = tokio::time::interval_at(
-        tokio::time::Instant::now() + cfg.flush_interval,
-        cfg.flush_interval,
-    );
+    // Chained commit barrier: S3 PUTs run concurrently up to `max_in_flight`, while
+    // `MetaStore::commit_streamset` and watermark updates execute strictly in submission order.
+    let mut prev_commit_done: Option<oneshot::Receiver<()>> = None;
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + flush_interval, flush_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sync_deadline: Option<tokio::time::Instant> = None;
+
+    macro_rules! dispatch_pending {
+        ($permit:expr) => {{
+            let batches = std::mem::take(&mut pending);
+            let guards = std::mem::take(&mut pending_guards);
+            pending_bytes = 0;
+            has_sync_waiter = false;
+            flush_wanted = false;
+            sync_deadline = None;
+            let (done_tx, done_rx) = oneshot::channel();
+            let prev = prev_commit_done.replace(done_rx);
+            spawn_upload_with_permit(
+                Arc::clone(&store),
+                Arc::clone(&meta),
+                $permit,
+                batches,
+                guards,
+                put_attempt_timeout,
+                prev,
+                done_tx,
+            );
+        }};
+    }
 
     loop {
         let sync_sleep = async {
@@ -266,20 +291,7 @@ async fn flusher_loop(
         tokio::select! {
             Some(permit) = wait_permit => {
                 if !pending.is_empty() {
-                    let batches = std::mem::take(&mut pending);
-                    let guards = std::mem::take(&mut pending_guards);
-                    pending_bytes = 0;
-                    has_sync_waiter = false;
-                    flush_wanted = false;
-                    sync_deadline = None;
-                    spawn_upload_with_permit(
-                        Arc::clone(&store),
-                        Arc::clone(&meta),
-                        permit,
-                        batches,
-                        guards,
-                        put_attempt_timeout,
-                    );
+                    dispatch_pending!(permit);
                 } else {
                     flush_wanted = false;
                     drop(permit);
@@ -309,20 +321,7 @@ async fn flusher_loop(
                         };
                         if pending_bytes >= trigger_bytes || flush_wanted {
                             if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                                let batches = std::mem::take(&mut pending);
-                                let guards = std::mem::take(&mut pending_guards);
-                                pending_bytes = 0;
-                                has_sync_waiter = false;
-                                flush_wanted = false;
-                                sync_deadline = None;
-                                spawn_upload_with_permit(
-                                    Arc::clone(&store),
-                                    Arc::clone(&meta),
-                                    permit,
-                                    batches,
-                                    guards,
-                                    put_attempt_timeout,
-                                );
+                                dispatch_pending!(permit);
                             } else {
                                 flush_wanted = true;
                                 sync_deadline = None;
@@ -333,6 +332,7 @@ async fn flusher_loop(
                         // Drain all earlier in-flight uploads FIRST so newer pending batches
                         // never overtake and commit ahead of older offsets.
                         let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
+                        prev_commit_done = None;
                         let batches = std::mem::take(&mut pending);
                         let _guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
@@ -340,7 +340,7 @@ async fn flusher_loop(
                         flush_wanted = false;
                         sync_deadline = None;
                         let res = if !batches.is_empty() {
-                            flush_batches(&store, &meta, batches, put_attempt_timeout).await
+                            flush_batches(&store, &meta, batches, put_attempt_timeout, None).await
                         } else {
                             Ok(FlushStats {
                                 object_key: None,
@@ -351,12 +351,14 @@ async fn flusher_loop(
                         let _ = reply.send(res);
                     }
                     None => {
+                        // Drain earlier in-flight uploads BEFORE flushing final pending batches
+                        // to preserve strict per-partition offset commit order on shutdown.
+                        let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
                         if !pending.is_empty() {
                             let batches = std::mem::take(&mut pending);
                             let _guards = std::mem::take(&mut pending_guards);
-                            let _ = flush_batches(&store, &meta, batches, put_attempt_timeout).await;
+                            let _ = flush_batches(&store, &meta, batches, put_attempt_timeout, None).await;
                         }
-                        let _ = sem.acquire_many(max_in_flight as u32).await;
                         break;
                     }
                 }
@@ -365,19 +367,7 @@ async fn flusher_loop(
                 sync_deadline = None;
                 if !pending.is_empty() {
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                        let batches = std::mem::take(&mut pending);
-                        let guards = std::mem::take(&mut pending_guards);
-                        pending_bytes = 0;
-                        has_sync_waiter = false;
-                        flush_wanted = false;
-                        spawn_upload_with_permit(
-                            Arc::clone(&store),
-                            Arc::clone(&meta),
-                            permit,
-                            batches,
-                            guards,
-                            put_attempt_timeout,
-                        );
+                        dispatch_pending!(permit);
                     } else {
                         flush_wanted = true;
                     }
@@ -386,20 +376,7 @@ async fn flusher_loop(
             _ = ticker.tick() => {
                 if !pending.is_empty() {
                     if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                        let batches = std::mem::take(&mut pending);
-                        let guards = std::mem::take(&mut pending_guards);
-                        pending_bytes = 0;
-                        has_sync_waiter = false;
-                        flush_wanted = false;
-                        sync_deadline = None;
-                        spawn_upload_with_permit(
-                            Arc::clone(&store),
-                            Arc::clone(&meta),
-                            permit,
-                            batches,
-                            guards,
-                            put_attempt_timeout,
-                        );
+                        dispatch_pending!(permit);
                     } else {
                         flush_wanted = true;
                         sync_deadline = None;
@@ -410,6 +387,7 @@ async fn flusher_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_upload_with_permit(
     store: Arc<dyn ObjectStore>,
     meta: Arc<dyn MetaStore>,
@@ -417,13 +395,24 @@ fn spawn_upload_with_permit(
     batches: Vec<PendingBatch>,
     _byte_guards: Vec<ByteBudgetPermit>,
     put_attempt_timeout: Duration,
+    prev_commit_done: Option<oneshot::Receiver<()>>,
+    commit_done_tx: oneshot::Sender<()>,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
         let _guards = _byte_guards;
-        if let Err(e) = flush_batches(&store, &meta, batches, put_attempt_timeout).await {
+        if let Err(e) = flush_batches(
+            &store,
+            &meta,
+            batches,
+            put_attempt_timeout,
+            prev_commit_done,
+        )
+        .await
+        {
             warn!(error = %e, "concurrent Streamset flush failed");
         }
+        let _ = commit_done_tx.send(());
     });
 }
 
@@ -448,14 +437,16 @@ fn next_local_streamset_key() -> String {
     format!("streamsets/{shard:02x}/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst")
 }
 
-/// Groups pending batches by `(topic, partition)` so each partition's records
-/// are contiguous inside the immutable Streamset object, writes ONE object to
-/// `ObjectStore`, and commits all segment entries atomically to `MetaStore`.
+/// Groups pending batches by `(topic, partition, lease_epoch)` and contiguous offset runs
+/// so each segment preserves exact lease fencing and offset contiguity inside the immutable
+/// Streamset object, writes ONE zero-copy object to `ObjectStore`, and commits all segment
+/// entries atomically to `MetaStore` in submission order.
 async fn flush_batches(
     store: &Arc<dyn ObjectStore>,
     meta: &Arc<dyn MetaStore>,
     batches: Vec<PendingBatch>,
     put_attempt_timeout: Duration,
+    prev_commit_done: Option<oneshot::Receiver<()>>,
 ) -> Result<FlushStats> {
     if batches.is_empty() {
         return Ok(FlushStats {
@@ -465,11 +456,10 @@ async fn flush_batches(
         });
     }
 
-    let total_expected_bytes: usize = batches.iter().map(|b| b.payload.len()).sum();
-    let mut grouped: BTreeMap<(String, i32), Vec<PendingBatch>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, i32, u64), Vec<PendingBatch>> = BTreeMap::new();
     for b in batches {
         grouped
-            .entry((b.topic.clone(), b.partition))
+            .entry((b.topic.clone(), b.partition, b.lease_epoch))
             .or_default()
             .push(b);
     }
@@ -477,50 +467,69 @@ async fn flush_batches(
     // Globally unique locally generated object key eliminates an entire Raft consensus
     // round-trip (`NextStreamsetId`) on every flush while preventing zombie overwrites.
     let object_key = next_local_streamset_key();
-    let mut buf = BytesMut::with_capacity(total_expected_bytes);
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut cursor_bytes = 0u64;
     let mut commits = Vec::with_capacity(grouped.len());
     let mut acks: Vec<oneshot::Sender<Result<()>>> = Vec::new();
     let mut watermarks: Vec<(Arc<AtomicI64>, i64)> = Vec::new();
 
-    for ((topic, partition), mut part_batches) in grouped {
+    for ((topic, partition, lease_epoch), mut part_batches) in grouped {
         part_batches.sort_by_key(|b| b.base_offset);
-        let lease_epoch = part_batches.last().unwrap().lease_epoch;
-        let base_offset = part_batches.first().unwrap().base_offset;
-        let next_offset = part_batches.last().unwrap().next_offset;
-        let byte_offset = buf.len() as u64;
-        let mut producer_updates = Vec::new();
+        // Split into strictly contiguous offset runs so a gap never produces a single
+        // misleading SegmentEntry spanning missing offsets.
+        let mut runs: Vec<Vec<PendingBatch>> = Vec::new();
         for b in part_batches {
-            buf.extend_from_slice(&b.payload);
-            if let Some(pu) = b.producer_update {
-                producer_updates.push(pu);
-            }
-            if let Some(wm) = b.flushed_watermark {
-                watermarks.push((wm, next_offset));
-            }
-            if let Some(tx) = b.ack {
-                acks.push(tx);
+            let contiguous = runs
+                .last()
+                .and_then(|r| r.last())
+                .is_some_and(|prev| prev.next_offset == b.base_offset);
+            if contiguous {
+                runs.last_mut().unwrap().push(b);
+            } else {
+                runs.push(vec![b]);
             }
         }
-        let byte_len = buf.len() as u64 - byte_offset;
-        commits.push(SegmentCommit {
-            topic,
-            partition,
-            expected_epoch: lease_epoch,
-            entry: SegmentEntry {
-                base_offset,
-                next_offset,
-                object_key: object_key.clone(),
-                byte_offset,
-                byte_len,
-            },
-            producer_updates,
-        });
+        for run in runs {
+            let base_offset = run.first().unwrap().base_offset;
+            let next_offset = run.last().unwrap().next_offset;
+            let byte_offset = cursor_bytes;
+            let mut producer_updates = Vec::new();
+            for b in run {
+                cursor_bytes += b.payload.len() as u64;
+                chunks.push(b.payload);
+                if let Some(pu) = b.producer_update {
+                    producer_updates.push(pu);
+                }
+                if let Some(wm) = b.flushed_watermark {
+                    watermarks.push((wm, next_offset));
+                }
+                if let Some(tx) = b.ack {
+                    acks.push(tx);
+                }
+            }
+            let byte_len = cursor_bytes - byte_offset;
+            commits.push(SegmentCommit {
+                topic: topic.clone(),
+                partition,
+                expected_epoch: lease_epoch,
+                entry: SegmentEntry {
+                    base_offset,
+                    next_offset,
+                    object_key: object_key.clone(),
+                    byte_offset,
+                    byte_len,
+                },
+                producer_updates,
+            });
+        }
     }
 
-    let total_bytes = buf.len();
+    let total_bytes = cursor_bytes as usize;
     let partitions_flushed = commits.len();
     let path = ObjectPath::from(object_key.as_str());
-    let payload_bytes = buf.freeze();
+    // Zero-copy PutPayload built directly from existing `Bytes` chunks avoids duplicating
+    // the entire Streamset payload in RAM.
+    let payload = PutPayload::from_iter(chunks);
 
     // Retry transient ObjectStore PUT failures with per-attempt timeout and full-jitter
     // exponential backoff (extra backoff on S3 `503 SlowDown`) so brief brownouts never
@@ -529,11 +538,8 @@ async fn flush_batches(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let put_res = tokio::time::timeout(
-            put_attempt_timeout,
-            store.put(&path, PutPayload::from_bytes(payload_bytes.clone())),
-        )
-        .await;
+        let put_res =
+            tokio::time::timeout(put_attempt_timeout, store.put(&path, payload.clone())).await;
         match put_res {
             Ok(Ok(_)) => break,
             Ok(Err(e)) if attempt < MAX_PUT_ATTEMPTS => {
@@ -583,10 +589,23 @@ async fn flush_batches(
             }
         }
     }
+    // Wait for any earlier upload's metadata commit to finish before committing ours,
+    // guaranteeing strictly monotonic per-partition segment commits and watermark updates.
+    if let Some(prev) = prev_commit_done {
+        let _ = prev.await;
+    }
     let meta_commit = Arc::clone(meta);
-    let commit_res = tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits))
-        .await
-        .map_err(|e| anyhow::anyhow!("commit_streamset blocking task panicked: {e}"))?;
+    let commit_res =
+        match tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits)).await {
+            Ok(res) => res,
+            Err(e) => {
+                let msg = format!("commit_streamset blocking task panicked: {e}");
+                for tx in acks {
+                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                }
+                return Err(anyhow::anyhow!("{msg}"));
+            }
+        };
     if let Err(e) = commit_res {
         let msg = e.to_string();
         for tx in acks {
@@ -732,16 +751,19 @@ pub async fn run_orphan_s3_sweeper_once(
     use futures::TryStreamExt;
 
     let prefix = ObjectPath::from("streamsets");
-    let objs: Vec<object_store::ObjectMeta> = store.list(Some(&prefix)).try_collect().await?;
+    let mut list_stream = store.list(Some(&prefix));
     let mut stats = OrphanSweepStats {
-        scanned: objs.len(),
         dry_run,
         ..Default::default()
     };
 
     let min_age_ms = u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX);
-    for obj in objs {
+    while let Some(obj) = list_stream.try_next().await? {
         let key = obj.location.to_string();
+        if !key.ends_with(".bst") {
+            continue;
+        }
+        stats.scanned += 1;
         let last_mod_ms = obj.last_modified.timestamp_millis().max(0) as u64;
         if now_ms.saturating_sub(last_mod_ms) < min_age_ms {
             stats.skipped_too_young += 1;
@@ -1097,6 +1119,146 @@ mod tests {
             store.head(&ObjectPath::from(key)).await.is_ok(),
             "S3 object MUST survive metadata error during orphan sweep"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streamset_flush_rejects_cross_epoch_bypass_and_splits_gaps() {
+        let dir =
+            std::env::temp_dir().join(format!("borges-streamset-epoch-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+        meta.create_topic("ep", 1).unwrap();
+        let _ = meta.acquire_partition_lease("ep", 0).unwrap();
+        let pm = meta.acquire_partition_lease("ep", 0).unwrap();
+        assert_eq!(pm.lease_epoch, 2);
+
+        // 1. Stale-epoch (1) + current-epoch (2) batch MUST NOT coalesce under epoch 2;
+        // MetaStore MUST fence the stale batch!
+        let cross_epoch_res = flush_batches(
+            &store,
+            &meta,
+            vec![
+                PendingBatch {
+                    topic: "ep".into(),
+                    partition: 0,
+                    lease_epoch: 1,
+                    base_offset: 0,
+                    next_offset: 1,
+                    payload: Bytes::from_static(b"stale"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                },
+                PendingBatch {
+                    topic: "ep".into(),
+                    partition: 0,
+                    lease_epoch: 2,
+                    base_offset: 1,
+                    next_offset: 2,
+                    payload: Bytes::from_static(b"fresh"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                },
+            ],
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(
+            cross_epoch_res.is_err(),
+            "stale epoch=1 batch must be fenced instead of coalesced under epoch=2"
+        );
+
+        // 2. Non-contiguous offsets [0..1) and [5..6) on the same epoch MUST split into
+        // two distinct SegmentEntries instead of one misleading [0..6) entry.
+        let stats = flush_batches(
+            &store,
+            &meta,
+            vec![
+                PendingBatch {
+                    topic: "ep".into(),
+                    partition: 0,
+                    lease_epoch: 2,
+                    base_offset: 0,
+                    next_offset: 1,
+                    payload: Bytes::from_static(b"aaaa"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                },
+                PendingBatch {
+                    topic: "ep".into(),
+                    partition: 0,
+                    lease_epoch: 2,
+                    base_offset: 5,
+                    next_offset: 6,
+                    payload: Bytes::from_static(b"bbbb"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                },
+            ],
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.partitions_flushed, 2);
+        let updated = meta.get_partition_meta("ep", 0).unwrap();
+        assert_eq!(updated.segments.len(), 2);
+        assert_eq!(
+            (
+                updated.segments[0].base_offset,
+                updated.segments[0].next_offset
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            (
+                updated.segments[1].base_offset,
+                updated.segments[1].next_offset
+            ),
+            (5, 6)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn orphan_s3_sweeper_ignores_non_bst_objects() {
+        let dir =
+            std::env::temp_dir().join(format!("borges-orphan-non-bst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+
+        let non_bst = "streamsets/README.txt";
+        store
+            .put(&ObjectPath::from(non_bst), PutPayload::from_static(b"keep"))
+            .await
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let stats = run_orphan_s3_sweeper_once(
+            &store,
+            &meta,
+            Duration::from_secs(60),
+            now_ms + 3_600_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.scanned, 0);
+        assert_eq!(stats.deleted, 0);
+        assert!(store.head(&ObjectPath::from(non_bst)).await.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
