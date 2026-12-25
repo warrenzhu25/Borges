@@ -1054,13 +1054,8 @@ async fn controller_s3_backup_and_full_wipe_restore_preserves_state_digest() {
     use std::sync::Arc;
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dir = std::env::temp_dir().join(format!(
-        "borges-dr-backup-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(format!("borges-dr-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let orig_db = dir.join("controller-orig.redb");
     let backup_key = "backups/meta-snap-001.json";

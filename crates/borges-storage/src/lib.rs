@@ -5,18 +5,23 @@
 //! tail cache; cold reads (and freshly taken-over stateless brokers) perform byte-range
 //! reads directly from `ObjectStore` using `MetaStore` segment pointers.
 
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
+
 #[cfg(test)]
+#[deny(clippy::disallowed_types, clippy::disallowed_methods)]
 mod bmc;
 pub mod chaos;
 #[cfg(test)]
 mod dst;
 pub mod meta;
+#[deny(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod raft_meta;
 pub mod raft_persistent;
 pub mod raft_rpc;
 pub mod stateless_meta;
 pub mod streamset;
 #[cfg(test)]
+#[deny(clippy::disallowed_types, clippy::disallowed_methods)]
 mod sync_dst;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

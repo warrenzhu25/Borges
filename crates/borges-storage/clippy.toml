@@ -1,0 +1,8 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap in deterministic FSM and Sync DST modules" },
+]
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+    { path = "std::time::Instant::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+    { path = "tokio::time::Instant::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+]

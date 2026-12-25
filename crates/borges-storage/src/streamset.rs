@@ -1000,4 +1000,103 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn orphan_s3_sweeper_fails_closed_on_metadata_error() {
+        struct FailingRefCheckMeta(Arc<dyn MetaStore>);
+
+        impl MetaStore for FailingRefCheckMeta {
+            fn create_topic(&self, topic: &str, num_partitions: i32) -> anyhow::Result<bool> {
+                self.0.create_topic(topic, num_partitions)
+            }
+            fn list_topics(&self) -> anyhow::Result<Vec<(String, i32)>> {
+                self.0.list_topics()
+            }
+            fn acquire_partition_lease(
+                &self,
+                topic: &str,
+                partition: i32,
+            ) -> anyhow::Result<crate::meta::PartitionMeta> {
+                self.0.acquire_partition_lease(topic, partition)
+            }
+            fn get_partition_meta(
+                &self,
+                topic: &str,
+                partition: i32,
+            ) -> anyhow::Result<crate::meta::PartitionMeta> {
+                self.0.get_partition_meta(topic, partition)
+            }
+            fn commit_streamset(
+                &self,
+                commits: &[SegmentCommit],
+            ) -> std::result::Result<(), crate::meta::MetaError> {
+                self.0.commit_streamset(commits)
+            }
+            fn next_streamset_id(&self) -> anyhow::Result<u64> {
+                self.0.next_streamset_id()
+            }
+            fn commit_consumer_offset(
+                &self,
+                group_id: &str,
+                topic: &str,
+                partition: i32,
+                offset: i64,
+            ) -> anyhow::Result<()> {
+                self.0
+                    .commit_consumer_offset(group_id, topic, partition, offset)
+            }
+            fn fetch_consumer_offset(
+                &self,
+                group_id: &str,
+                topic: &str,
+                partition: i32,
+            ) -> anyhow::Result<Option<i64>> {
+                self.0.fetch_consumer_offset(group_id, topic, partition)
+            }
+            fn is_object_referenced(&self, _object_key: &str) -> anyhow::Result<bool> {
+                anyhow::bail!("injected metadata lookup failure")
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("borges-orphan-fail-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let inner: Arc<dyn MetaStore> =
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+        let meta: Arc<dyn MetaStore> = Arc::new(FailingRefCheckMeta(inner));
+
+        let key = "streamsets/cc/seg-must-survive.bst";
+        store
+            .put(
+                &ObjectPath::from(key),
+                PutPayload::from_static(b"important"),
+            )
+            .await
+            .unwrap();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let res = run_orphan_s3_sweeper_once(
+            &store,
+            &meta,
+            Duration::from_secs(60),
+            now_ms + 3_600_000,
+            false,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "GC sweeper MUST propagate error and fail closed when metadata lookup returns Err"
+        );
+        assert!(
+            store.head(&ObjectPath::from(key)).await.is_ok(),
+            "S3 object MUST survive metadata error during orphan sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
