@@ -40,7 +40,9 @@ pub use raft_persistent::{
     StatelessClusterMetaStore, TcpRaftNetworkFactory, serve_raft_rpc_full,
     serve_raft_rpc_with_heartbeats,
 };
-pub use streamset::{FlushStats, GcStats, PendingBatch, StreamsetFlusher, run_streamset_gc_once};
+pub use streamset::{
+    FlushStats, GcStats, PendingBatch, StreamsetConfig, StreamsetFlusher, run_streamset_gc_once,
+};
 
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
 /// can transparently replay historical records from Parquet after raw Streamset
@@ -471,6 +473,7 @@ async fn partition_actor_loop(
                 const MAX_PART_COALESCE: usize = 32;
                 batch_cmds.clear();
                 batch_cmds.push((raw_records, reply));
+                let mut saw_non_produce = false;
                 while batch_cmds.len() < MAX_PART_COALESCE {
                     match rx.try_recv() {
                         Ok(PartitionCmd::Produce { raw_records, reply }) => {
@@ -478,9 +481,32 @@ async fn partition_actor_loop(
                         }
                         Ok(other) => {
                             deferred_cmds.push_back(other);
+                            saw_non_produce = true;
                             break;
                         }
                         Err(_) => break,
+                    }
+                }
+                // In Mode A (sync S3), allow a brief 1ms micro-coalesce window when a single
+                // Produce arrives so concurrent clients on the same partition catch the same
+                // S3 PUT instead of suffering lock-step phase-slip (2x S3 RTT + 2x PUTs).
+                if sync_s3_durability
+                    && flusher.is_some()
+                    && !saw_non_produce
+                    && batch_cmds.len() < MAX_PART_COALESCE
+                {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+                    while batch_cmds.len() < MAX_PART_COALESCE {
+                        match tokio::time::timeout_at(deadline, rx.recv()).await {
+                            Ok(Some(PartitionCmd::Produce { raw_records, reply })) => {
+                                batch_cmds.push((raw_records, reply));
+                            }
+                            Ok(Some(other)) => {
+                                deferred_cmds.push_back(other);
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
                     }
                 }
 
@@ -1053,11 +1079,24 @@ impl StorageManager {
         max_streamset_bytes: usize,
         flush_interval: Duration,
     ) -> Self {
-        let flusher = StreamsetFlusher::spawn(
+        Self::with_shared_storage_config(
+            wal,
+            object_store,
+            meta_store,
+            StreamsetConfig::new(max_streamset_bytes, flush_interval),
+        )
+    }
+
+    pub fn with_shared_storage_config(
+        wal: WalBackend,
+        object_store: Arc<dyn ObjectStore>,
+        meta_store: Arc<dyn MetaStore>,
+        config: StreamsetConfig,
+    ) -> Self {
+        let flusher = StreamsetFlusher::spawn_with_config(
             Arc::clone(&object_store),
             Arc::clone(&meta_store),
-            max_streamset_bytes,
-            flush_interval,
+            config,
         );
         Self {
             wal,

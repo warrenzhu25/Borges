@@ -38,6 +38,7 @@ pub struct ChaosObjectStore {
     partitioned: AtomicBool,
     hung_delay_ms: AtomicU64,
     pub total_puts: AtomicU64,
+    pub total_put_bytes: AtomicU64,
     pub injected_put_failures: AtomicU64,
     pub total_get_ranges: AtomicU64,
     pub injected_get_failures: AtomicU64,
@@ -57,6 +58,7 @@ impl ChaosObjectStore {
             partitioned: AtomicBool::new(false),
             hung_delay_ms: AtomicU64::new(0),
             total_puts: AtomicU64::new(0),
+            total_put_bytes: AtomicU64::new(0),
             injected_put_failures: AtomicU64::new(0),
             total_get_ranges: AtomicU64::new(0),
             injected_get_failures: AtomicU64::new(0),
@@ -117,6 +119,8 @@ impl ObjectStore for ChaosObjectStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.total_puts.fetch_add(1, Ordering::Relaxed);
+        self.total_put_bytes
+            .fetch_add(payload.content_length() as u64, Ordering::Relaxed);
         self.maybe_delay().await;
         if self.partitioned.load(Ordering::SeqCst)
             || (self.cfg.put_fail_pct > 0

@@ -47,6 +47,36 @@ enum FlusherCmd {
     FlushNow(oneshot::Sender<Result<FlushStats>>),
 }
 
+/// Tuning parameters for [`StreamsetFlusher`] batching, Mode-A sync coalescing,
+/// and concurrent S3 PUT pipelining.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamsetConfig {
+    /// Target object size for async (Mode B) Streamset flushes.
+    pub max_bytes: usize,
+    /// Periodic flush interval for async (Mode B) Streamset flushes.
+    pub flush_interval: Duration,
+    /// Max coalescing wait window for Mode A (`--sync-s3-acks`) writes before firing an S3 PUT.
+    /// Raising this (e.g., 15–50ms on 50ms cloud S3) dramatically reduces S3 PUT API costs.
+    pub sync_coalesce_window: Duration,
+    /// Target byte threshold that triggers an immediate Mode A Streamset PUT without waiting
+    /// for `sync_coalesce_window` to expire.
+    pub sync_flush_bytes: usize,
+    /// Maximum concurrent in-flight `ObjectStore::put` calls.
+    pub max_in_flight: usize,
+}
+
+impl StreamsetConfig {
+    pub fn new(max_bytes: usize, flush_interval: Duration) -> Self {
+        Self {
+            max_bytes,
+            flush_interval,
+            sync_coalesce_window: flush_interval.min(Duration::from_millis(15)),
+            sync_flush_bytes: max_bytes,
+            max_in_flight: 16,
+        }
+    }
+}
+
 /// Handle to the shared multi-partition `StreamsetFlusher` task.
 #[derive(Clone)]
 pub struct StreamsetFlusher {
@@ -60,7 +90,7 @@ impl StreamsetFlusher {
         max_bytes: usize,
         flush_interval: Duration,
     ) -> Self {
-        Self::spawn_with_concurrency(store, meta, max_bytes, flush_interval, 8)
+        Self::spawn_with_config(store, meta, StreamsetConfig::new(max_bytes, flush_interval))
     }
 
     /// Spawns a `StreamsetFlusher` allowing up to `max_in_flight` concurrent
@@ -72,15 +102,19 @@ impl StreamsetFlusher {
         flush_interval: Duration,
         max_in_flight: usize,
     ) -> Self {
+        let mut cfg = StreamsetConfig::new(max_bytes, flush_interval);
+        cfg.max_in_flight = max_in_flight.max(1);
+        Self::spawn_with_config(store, meta, cfg)
+    }
+
+    /// Spawns a `StreamsetFlusher` with explicit [`StreamsetConfig`] tuning.
+    pub fn spawn_with_config(
+        store: Arc<dyn ObjectStore>,
+        meta: Arc<dyn MetaStore>,
+        cfg: StreamsetConfig,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(32_768);
-        tokio::spawn(flusher_loop(
-            store,
-            meta,
-            max_bytes,
-            flush_interval,
-            max_in_flight.max(1),
-            rx,
-        ));
+        tokio::spawn(flusher_loop(store, meta, cfg, rx));
         Self { tx }
     }
 
@@ -105,57 +139,90 @@ impl StreamsetFlusher {
 async fn flusher_loop(
     store: Arc<dyn ObjectStore>,
     meta: Arc<dyn MetaStore>,
-    max_bytes: usize,
-    flush_interval: Duration,
-    max_in_flight: usize,
+    cfg: StreamsetConfig,
     mut rx: mpsc::Receiver<FlusherCmd>,
 ) {
+    let max_bytes = cfg.max_bytes.max(1);
+    let max_in_flight = cfg.max_in_flight.max(1);
+    let sync_coalesce_window = cfg.sync_coalesce_window;
+    let sync_flush_bytes = cfg.sync_flush_bytes.max(1);
+    let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
+
     let mut pending: Vec<PendingBatch> = Vec::new();
     let mut pending_bytes = 0usize;
     let mut has_sync_waiter = false;
+    let mut flush_wanted = false;
     let sem = Arc::new(Semaphore::new(max_in_flight));
-    let mut ticker = tokio::time::interval(flush_interval);
+    let mut ticker = tokio::time::interval(cfg.flush_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Short group-commit coalescing deadline for Mode A (`--sync-s3-acks`) callers so
-    // latency-sensitive writes don't sit idle waiting for the full 25ms/250ms ticker.
     let mut sync_deadline: Option<tokio::time::Instant> = None;
-    let sync_coalesce_window = flush_interval.min(Duration::from_millis(2));
-    let sync_flush_bytes = max_bytes.min(256 * 1024);
 
     loop {
         let sync_sleep = async {
             match sync_deadline {
-                Some(dl) => tokio::time::sleep_until(dl).await,
-                None => std::future::pending::<()>().await,
+                Some(dl) if !flush_wanted => tokio::time::sleep_until(dl).await,
+                _ => std::future::pending::<()>().await,
             }
         };
+        // Non-blocking permit-aware adaptive coalescing: when S3 is saturated
+        // (`flush_wanted == true` and all permits are busy), wait for a permit
+        // concurrently with `rx.recv()` so incoming batches keep coalescing into
+        // the next PUT instead of stalling `flusher_loop`.
+        let wait_permit = async {
+            if flush_wanted && !pending.is_empty() {
+                Arc::clone(&sem).acquire_owned().await.ok()
+            } else {
+                std::future::pending::<Option<tokio::sync::OwnedSemaphorePermit>>().await
+            }
+        };
+        let can_recv = pending_bytes < hard_cap;
+
         tokio::select! {
-            maybe_cmd = rx.recv() => {
+            Some(permit) = wait_permit => {
+                if !pending.is_empty() {
+                    let batches = std::mem::take(&mut pending);
+                    pending_bytes = 0;
+                    has_sync_waiter = false;
+                    flush_wanted = false;
+                    sync_deadline = None;
+                    spawn_upload_with_permit(
+                        Arc::clone(&store),
+                        Arc::clone(&meta),
+                        permit,
+                        batches,
+                    );
+                } else {
+                    flush_wanted = false;
+                    drop(permit);
+                }
+            }
+            maybe_cmd = rx.recv(), if can_recv => {
                 match maybe_cmd {
                     Some(FlusherCmd::Enqueue(batch)) => {
                         if batch.ack.is_some() {
                             has_sync_waiter = true;
-                            if sync_deadline.is_none() {
-                                sync_deadline = Some(tokio::time::Instant::now() + sync_coalesce_window);
+                            if sync_deadline.is_none() && !flush_wanted {
+                                if sync_coalesce_window.is_zero() {
+                                    flush_wanted = true;
+                                } else {
+                                    sync_deadline =
+                                        Some(tokio::time::Instant::now() + sync_coalesce_window);
+                                }
                             }
                         }
                         pending_bytes += batch.payload.len();
                         pending.push(batch);
-                        // Adaptive Streamset coalescing: if an upload permit is free at
-                        // threshold, flush immediately; if S3 is momentarily saturated,
-                        // keep coalescing up to `8 * max_bytes` into a larger object instead
-                        // of stalling `rx` and backpressuring PartitionActors.
-                        let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
                         let trigger_bytes = if has_sync_waiter {
                             sync_flush_bytes
                         } else {
                             max_bytes
                         };
-                        if pending_bytes >= trigger_bytes || (has_sync_waiter && pending.len() >= 16) {
+                        if pending_bytes >= trigger_bytes || flush_wanted {
                             if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                                 let batches = std::mem::take(&mut pending);
                                 pending_bytes = 0;
                                 has_sync_waiter = false;
+                                flush_wanted = false;
                                 sync_deadline = None;
                                 spawn_upload_with_permit(
                                     Arc::clone(&store),
@@ -163,18 +230,9 @@ async fn flusher_loop(
                                     permit,
                                     batches,
                                 );
-                            } else if pending_bytes >= hard_cap {
-                                let batches = std::mem::take(&mut pending);
-                                pending_bytes = 0;
-                                has_sync_waiter = false;
+                            } else {
+                                flush_wanted = true;
                                 sync_deadline = None;
-                                spawn_upload(
-                                    Arc::clone(&store),
-                                    Arc::clone(&meta),
-                                    Arc::clone(&sem),
-                                    batches,
-                                )
-                                .await;
                             }
                         }
                     }
@@ -182,8 +240,8 @@ async fn flusher_loop(
                         let batches = std::mem::take(&mut pending);
                         pending_bytes = 0;
                         has_sync_waiter = false;
+                        flush_wanted = false;
                         sync_deadline = None;
-                        // Wait for any in-flight background uploads to finish first, then flush remaining.
                         let res = if !batches.is_empty() {
                             flush_batches(&store, &meta, batches).await
                         } else {
@@ -209,19 +267,40 @@ async fn flusher_loop(
             _ = sync_sleep => {
                 sync_deadline = None;
                 if !pending.is_empty() {
-                    let batches = std::mem::take(&mut pending);
-                    pending_bytes = 0;
-                    has_sync_waiter = false;
-                    spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
+                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                        let batches = std::mem::take(&mut pending);
+                        pending_bytes = 0;
+                        has_sync_waiter = false;
+                        flush_wanted = false;
+                        spawn_upload_with_permit(
+                            Arc::clone(&store),
+                            Arc::clone(&meta),
+                            permit,
+                            batches,
+                        );
+                    } else {
+                        flush_wanted = true;
+                    }
                 }
             }
             _ = ticker.tick() => {
                 if !pending.is_empty() {
-                    let batches = std::mem::take(&mut pending);
-                    pending_bytes = 0;
-                    has_sync_waiter = false;
-                    sync_deadline = None;
-                    spawn_upload(Arc::clone(&store), Arc::clone(&meta), Arc::clone(&sem), batches).await;
+                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                        let batches = std::mem::take(&mut pending);
+                        pending_bytes = 0;
+                        has_sync_waiter = false;
+                        flush_wanted = false;
+                        sync_deadline = None;
+                        spawn_upload_with_permit(
+                            Arc::clone(&store),
+                            Arc::clone(&meta),
+                            permit,
+                            batches,
+                        );
+                    } else {
+                        flush_wanted = true;
+                        sync_deadline = None;
+                    }
                 }
             }
         }
@@ -240,19 +319,6 @@ fn spawn_upload_with_permit(
             warn!(error = %e, "concurrent Streamset flush failed");
         }
     });
-}
-
-async fn spawn_upload(
-    store: Arc<dyn ObjectStore>,
-    meta: Arc<dyn MetaStore>,
-    sem: Arc<Semaphore>,
-    batches: Vec<PendingBatch>,
-) {
-    // Acquire permit BEFORE spawning to provide natural backpressure when S3 stalls.
-    let Ok(permit) = sem.acquire_owned().await else {
-        return;
-    };
-    spawn_upload_with_permit(store, meta, permit, batches);
 }
 
 fn next_local_streamset_key() -> String {

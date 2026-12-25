@@ -10,7 +10,7 @@ use borges_proto::build_single_record_batch;
 use borges_storage::{
     ClusterMeta, FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId,
     RedbMetaStore, RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore,
-    StorageManager, TcpRaftNetworkFactory, serve_raft_rpc_full,
+    StorageManager, StreamsetConfig, TcpRaftNetworkFactory, serve_raft_rpc_full,
 };
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -148,6 +148,15 @@ enum Command {
         /// Enable Mode A (Shared-S3 Sync Group-Commit, RPO=0): wait for S3 PUT + MetaStore commit before ACKing Produce.
         #[arg(long, default_value_t = false)]
         sync_s3_acks: bool,
+        /// Mode A Streamset coalescing window in milliseconds (trades a few ms for much lower S3 PUT API costs).
+        #[arg(long, default_value_t = 15)]
+        s3_sync_coalesce_ms: u64,
+        /// Mode A target Streamset object size in bytes before immediate S3 PUT (default 4 MiB).
+        #[arg(long, default_value_t = 4 * 1024 * 1024)]
+        s3_sync_flush_bytes: usize,
+        /// Maximum concurrent in-flight S3 Streamset PUT uploads per broker.
+        #[arg(long, default_value_t = 16)]
+        s3_max_in_flight: usize,
         /// Optional background Lakehouse compaction + two-phase S3 Streamset GC interval in seconds (0 = disabled).
         #[arg(long, default_value_t = 0)]
         gc_interval_secs: u64,
@@ -185,6 +194,36 @@ enum Command {
     },
     /// Run adversarial breaking-point benchmarks (partition fan-out, mixed-size HOL, S3 RTT brownout, metadata O(N) storm).
     BenchAdversarial,
+    /// Benchmark Mode A (`RPO=0` sync S3) under realistic cloud S3 RTT (30-80ms) and measure S3 PUT cost.
+    BenchS3Rtt {
+        #[arg(long, default_value_t = 50)]
+        s3_rtt_ms: u64,
+        #[arg(long, default_value_t = 10)]
+        jitter_ms: u64,
+        #[arg(long, default_value_t = 16)]
+        partitions: i32,
+        #[arg(long, default_value_t = 32)]
+        clients: usize,
+        #[arg(long, default_value_t = 100)]
+        batches_per_client: usize,
+        #[arg(long, default_value_t = 16384)]
+        payload_bytes: usize,
+        /// Target Streamset max bytes (default 4 MiB).
+        #[arg(long, default_value_t = 4 * 1024 * 1024)]
+        max_streamset_bytes: usize,
+        /// Streamset flush interval in ms (default 250ms).
+        #[arg(long, default_value_t = 250)]
+        flush_interval_ms: u64,
+        /// Mode A coalescing window in ms (default 15ms).
+        #[arg(long, default_value_t = 15)]
+        sync_coalesce_ms: u64,
+        /// Mode A target flush bytes (default 4 MiB).
+        #[arg(long, default_value_t = 4 * 1024 * 1024)]
+        sync_flush_bytes: usize,
+        /// Max concurrent in-flight S3 PUTs (default 16).
+        #[arg(long, default_value_t = 16)]
+        max_in_flight: usize,
+    },
     /// Universal pipelined Kafka TCP Produce/Fetch benchmark against ANY Kafka-compatible broker (Borges, Redpanda, Kafka KRaft, Tansu).
     BenchKafka {
         #[arg(long, default_value = "127.0.0.1:9092")]
@@ -287,6 +326,9 @@ async fn async_main() -> Result<()> {
             raft_token,
             controller_addrs,
             sync_s3_acks,
+            s3_sync_coalesce_ms,
+            s3_sync_flush_bytes,
+            s3_max_in_flight,
             gc_interval_secs,
             gc_grace_secs,
             gc_dry_run,
@@ -490,19 +532,20 @@ async fn async_main() -> Result<()> {
                         );
                     }
                     let flush_interval = if sync_s3_acks {
-                        Duration::from_millis(25)
+                        Duration::from_millis(s3_sync_coalesce_ms.max(25))
                     } else {
                         Duration::from_millis(250)
                     };
-                    StorageManager::with_shared_storage(
-                        wal,
-                        store,
-                        meta,
-                        8 * 1024 * 1024,
+                    let streamset_cfg = StreamsetConfig {
+                        max_bytes: 8 * 1024 * 1024,
                         flush_interval,
-                    )
-                    .with_sync_s3_durability(sync_s3_acks)
-                    .with_cold_reader(compactor)
+                        sync_coalesce_window: Duration::from_millis(s3_sync_coalesce_ms),
+                        sync_flush_bytes: s3_sync_flush_bytes,
+                        max_in_flight: s3_max_in_flight,
+                    };
+                    StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
+                        .with_sync_s3_durability(sync_s3_acks)
+                        .with_cold_reader(compactor)
                 }
                 None => StorageManager::new(wal),
             };
@@ -580,6 +623,34 @@ async fn async_main() -> Result<()> {
         }
         Command::BenchAdversarial => {
             run_adversarial_suite().await?;
+        }
+        Command::BenchS3Rtt {
+            s3_rtt_ms,
+            jitter_ms,
+            partitions,
+            clients,
+            batches_per_client,
+            payload_bytes,
+            max_streamset_bytes,
+            flush_interval_ms,
+            sync_coalesce_ms,
+            sync_flush_bytes,
+            max_in_flight,
+        } => {
+            run_bench_s3_rtt(
+                s3_rtt_ms,
+                jitter_ms,
+                partitions,
+                clients,
+                batches_per_client,
+                payload_bytes,
+                max_streamset_bytes,
+                flush_interval_ms,
+                sync_coalesce_ms,
+                sync_flush_bytes,
+                max_in_flight,
+            )
+            .await?;
         }
         Command::BenchKafka {
             addr,
@@ -718,6 +789,185 @@ async fn run_wal_bench(
         pct(&all_io, 0.50),
         pct(&all_io, 0.99),
         pct(&all_io, 0.999)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bench_s3_rtt(
+    s3_rtt_ms: u64,
+    jitter_ms: u64,
+    partitions: i32,
+    clients: usize,
+    batches_per_client: usize,
+    payload_bytes: usize,
+    max_streamset_bytes: usize,
+    flush_interval_ms: u64,
+    sync_coalesce_ms: u64,
+    sync_flush_bytes: usize,
+    max_in_flight: usize,
+) -> Result<()> {
+    use borges_storage::chaos::{ChaosConfig, ChaosObjectStore};
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!("borges-s3-rtt-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let obj_dir = dir.join("obj");
+    std::fs::create_dir_all(&obj_dir)?;
+
+    let local_store: Arc<dyn object_store::ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+    let chaos = Arc::new(ChaosObjectStore::new(
+        local_store,
+        ChaosConfig {
+            seed: 42,
+            put_fail_pct: 0,
+            get_fail_pct: 0,
+            max_delay_ms: jitter_ms,
+        },
+    ));
+    chaos.set_hung_delay_ms(s3_rtt_ms);
+
+    let store: Arc<dyn object_store::ObjectStore> = chaos.clone();
+    let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(dir.join("meta.redb"))?);
+    meta.create_topic("s3-rtt", partitions)?;
+
+    let wal = WalBackend::open(dir.join("b.wal"), WalMode::Null)?;
+    let storage = StorageManager::with_shared_storage_config(
+        wal,
+        store,
+        meta,
+        StreamsetConfig {
+            max_bytes: max_streamset_bytes,
+            flush_interval: Duration::from_millis(flush_interval_ms),
+            sync_coalesce_window: Duration::from_millis(sync_coalesce_ms),
+            sync_flush_bytes,
+            max_in_flight,
+        },
+    )
+    .with_sync_s3_durability(true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let broker = BorgesBroker::new(
+        BrokerConfig {
+            listen_addr: addr,
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: addr.port() as i32,
+        },
+        storage,
+    );
+    let server_task = tokio::spawn(broker.serve(listener));
+
+    let value = vec![b's'; payload_bytes];
+    let batch_bytes = build_single_record_batch(0, b"k", &value);
+    let batch_len = batch_bytes.len();
+
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(clients);
+    for c in 0..clients {
+        let part_id = (c as i32) % partitions;
+        let payload = batch_bytes.clone();
+        handles.push(tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let mut lats_us = Vec::with_capacity(batches_per_client);
+
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(30_000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("s3-rtt")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(part_id)
+                                .with_records(Some(payload)),
+                        ]),
+                ]);
+            let header = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(9)
+                .with_correlation_id(1);
+            let mut frame = BytesMut::new();
+            frame.put_i32(0);
+            header
+                .encode(&mut frame, ApiKey::Produce.request_header_version(9))
+                .unwrap();
+            req.encode(&mut frame, 9).unwrap();
+            let frame_len = (frame.len() - 4) as i32;
+            frame[0..4].copy_from_slice(&frame_len.to_be_bytes());
+            let frame = frame.freeze();
+
+            let mut len_buf = [0u8; 4];
+            let mut resp_buf = Vec::new();
+            for _ in 0..batches_per_client {
+                let t0 = Instant::now();
+                stream.write_all(&frame).await.unwrap();
+                stream.read_exact(&mut len_buf).await.unwrap();
+                let rlen = i32::from_be_bytes(len_buf) as usize;
+                resp_buf.resize(rlen, 0);
+                stream.read_exact(&mut resp_buf).await.unwrap();
+                let mut bytes = Bytes::copy_from_slice(&resp_buf);
+                let _ =
+                    ResponseHeader::decode(&mut bytes, ProduceResponse::header_version(9)).unwrap();
+                let resp = ProduceResponse::decode(&mut bytes, 9).unwrap();
+                assert_eq!(resp.responses[0].partition_responses[0].error_code, 0);
+                lats_us.push(t0.elapsed().as_micros() as u64);
+            }
+            lats_us
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(clients * batches_per_client);
+    for h in handles {
+        all_lats.extend(h.await?);
+    }
+    let elapsed = start.elapsed();
+    server_task.abort();
+
+    all_lats.sort_unstable();
+    let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
+    let avg_ms = (all_lats.iter().sum::<u64>() as f64 / all_lats.len() as f64) / 1000.0;
+    let total_ops = all_lats.len();
+    let total_bytes = (total_ops * batch_len) as f64;
+    let ops_s = total_ops as f64 / elapsed.as_secs_f64();
+    let mb_s = total_bytes / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+
+    let s3_puts = chaos.total_puts.load(Ordering::Relaxed);
+    let s3_put_bytes = chaos.total_put_bytes.load(Ordering::Relaxed);
+    let avg_obj_kib = if s3_puts > 0 {
+        (s3_put_bytes as f64 / s3_puts as f64) / 1024.0
+    } else {
+        0.0
+    };
+    let total_gib = total_bytes / (1024.0 * 1024.0 * 1024.0);
+    // AWS S3 Standard PUT pricing: $0.005 per 1,000 PUT requests.
+    let put_cost_per_gib = if total_gib > 0.0 {
+        (s3_puts as f64 / 1000.0) * 0.005 / total_gib
+    } else {
+        0.0
+    };
+    // Projected monthly S3 PUT cost at 100 MiB/s sustained ingestion (259,200 GiB/month).
+    let monthly_100mibs_usd = put_cost_per_gib * (100.0 * 86_400.0 * 30.0 / 1024.0);
+
+    println!(
+        "=== Mode A High-RTT S3 Benchmark (rtt={s3_rtt_ms}ms + 0..{jitter_ms}ms jitter, parts={partitions}, clients={clients}, payload={payload_bytes}B) ==="
+    );
+    println!(
+        "ops={total_ops}, elapsed={:.2}s, throughput={ops_s:.1} req/s ({mb_s:.2} MiB/s)",
+        elapsed.as_secs_f64()
+    );
+    println!(
+        "latency ms: avg={avg_ms:.1}  p50={:.1}  p99={:.1}  p99.9={:.1}",
+        pct(&all_lats, 0.50) as f64 / 1000.0,
+        pct(&all_lats, 0.99) as f64 / 1000.0,
+        pct(&all_lats, 0.999) as f64 / 1000.0
+    );
+    println!(
+        "S3 PUTs={s3_puts}, avg_obj={avg_obj_kib:.1} KiB, PUT_cost=${put_cost_per_gib:.5}/GiB (~${monthly_100mibs_usd:.0}/mo @ 100 MiB/s)"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
