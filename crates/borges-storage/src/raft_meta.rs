@@ -66,6 +66,10 @@ pub enum MetaCommand {
         topic: String,
         delete_after_ms: u64,
     },
+    ExpandTopicPartitions {
+        topic: String,
+        new_count: i32,
+    },
     AcquirePartitionLease {
         topic: String,
         partition: i32,
@@ -334,6 +338,37 @@ impl MetaStateData {
                 } else {
                     MetaResponse::Bool(false)
                 }
+            }
+            MetaCommand::ExpandTopicPartitions { topic, new_count } => {
+                let Some(&cur) = self.topics.get(&topic) else {
+                    return MetaResponse::Bool(false);
+                };
+                if new_count <= cur {
+                    return MetaResponse::Bool(false);
+                }
+                self.topics.insert(topic.clone(), new_count);
+                let tid = self.topic_ids.get(&topic).copied().unwrap_or(0);
+                let alive = self.alive_broker_ids();
+                for pid in cur..new_count {
+                    let key = Self::part_key(&topic, pid);
+                    let leader_id = if alive.is_empty() {
+                        None
+                    } else {
+                        Some(alive[(pid as usize) % alive.len()])
+                    };
+                    self.partitions.insert(
+                        key,
+                        PartitionMeta {
+                            topic_id: tid,
+                            lease_epoch: if leader_id.is_some() { 1 } else { 0 },
+                            next_offset: 0,
+                            leader_id,
+                            segments: Vec::new(),
+                            producer_states: HashMap::new(),
+                        },
+                    );
+                }
+                MetaResponse::Bool(true)
             }
             MetaCommand::DeleteTopic {
                 topic,

@@ -16,24 +16,30 @@ use bytes::{Bytes, BytesMut};
 use coordinator::{GroupCoordinator, select_group_coordinator};
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
-    ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
-    CreateTopicsResponse, DeleteGroupsRequest, DeleteGroupsResponse, DeleteTopicsRequest,
-    DeleteTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse, DescribeGroupsRequest,
-    DescribeGroupsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, GroupId, HeartbeatRequest, HeartbeatResponse, InitProducerIdRequest,
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreatePartitionsRequest,
+    CreatePartitionsResponse, CreateTopicsRequest, CreateTopicsResponse, DeleteGroupsRequest,
+    DeleteGroupsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeClusterRequest,
+    DescribeClusterResponse, DescribeConfigsRequest, DescribeConfigsResponse,
+    DescribeGroupsRequest, DescribeGroupsResponse, FetchRequest, FetchResponse,
+    FindCoordinatorRequest, FindCoordinatorResponse, GroupId, HeartbeatRequest, HeartbeatResponse,
+    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, InitProducerIdRequest,
     InitProducerIdResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest,
     LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, ListOffsetsRequest,
     ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
-    ProducerId, SyncGroupRequest, SyncGroupResponse, TopicName,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, OffsetForLeaderEpochRequest,
+    OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest,
+    SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
+    create_partitions_response::CreatePartitionsTopicResult,
     create_topics_response::CreatableTopicResult,
     delete_groups_response::DeletableGroupResult,
     delete_topics_response::DeletableTopicResult,
+    describe_cluster_response::DescribeClusterBroker,
     describe_configs_response::DescribeConfigsResult,
     describe_groups_response::{DescribedGroup, DescribedGroupMember},
     fetch_response::{FetchableTopicResponse, PartitionData as FetchPartitionData},
     find_coordinator_response::Coordinator,
+    incremental_alter_configs_response::AlterConfigsResourceResponse,
     join_group_response::JoinGroupResponseMember,
     leave_group_response::MemberResponse,
     list_groups_response::ListedGroup,
@@ -44,6 +50,7 @@ use kafka_protocol::messages::{
         OffsetFetchResponseGroup, OffsetFetchResponsePartition, OffsetFetchResponsePartitions,
         OffsetFetchResponseTopic, OffsetFetchResponseTopics,
     },
+    offset_for_leader_epoch_response::{EpochEndOffset, OffsetForLeaderTopicResult},
     produce_response::{PartitionProduceResponse, TopicProduceResponse},
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
@@ -363,6 +370,22 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::DeleteGroups as i16)
                     .with_min_version(0)
                     .with_max_version(2),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::OffsetForLeaderEpoch as i16)
+                    .with_min_version(2)
+                    .with_max_version(4),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::DescribeCluster as i16)
+                    .with_min_version(0)
+                    .with_max_version(1),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::CreatePartitions as i16)
+                    .with_min_version(0)
+                    .with_max_version(3),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::IncrementalAlterConfigs as i16)
+                    .with_min_version(0)
+                    .with_max_version(1),
                 ApiVersion::default()
                     .with_api_key(ApiKey::OffsetCommit as i16)
                     .with_min_version(0)
@@ -1285,6 +1308,137 @@ async fn dispatch_request(
                     .with_topics(topics_out)
                     .with_error_code(0)
             };
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::OffsetForLeaderEpoch => {
+            let req = OffsetForLeaderEpochRequest::decode(body, api_version)?;
+            let mut topics_out = Vec::with_capacity(req.topics.len());
+            for t in req.topics {
+                let tname = t.topic.to_string();
+                let mut parts_out = Vec::with_capacity(t.partitions.len());
+                for p in t.partitions {
+                    if !is_partition_leader(cluster, &tname, p.partition) {
+                        parts_out.push(
+                            EpochEndOffset::default()
+                                .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
+                                .with_partition(p.partition)
+                                .with_leader_epoch(-1)
+                                .with_end_offset(-1),
+                        );
+                        continue;
+                    }
+                    match storage.get_or_create_partition(&tname, p.partition).await {
+                        Some(handle) => {
+                            let end_offset = handle.high_watermark();
+                            let epoch = cluster
+                                .map(|c| c.partition_meta(&tname, p.partition).lease_epoch as i32)
+                                .unwrap_or(0)
+                                .max(p.leader_epoch.max(0));
+                            parts_out.push(
+                                EpochEndOffset::default()
+                                    .with_error_code(0)
+                                    .with_partition(p.partition)
+                                    .with_leader_epoch(epoch)
+                                    .with_end_offset(end_offset),
+                            );
+                        }
+                        None => {
+                            parts_out.push(
+                                EpochEndOffset::default()
+                                    .with_error_code(3) // UNKNOWN_TOPIC_OR_PARTITION
+                                    .with_partition(p.partition)
+                                    .with_leader_epoch(-1)
+                                    .with_end_offset(-1),
+                            );
+                        }
+                    }
+                }
+                topics_out.push(
+                    OffsetForLeaderTopicResult::default()
+                        .with_topic(t.topic)
+                        .with_partitions(parts_out),
+                );
+            }
+            let resp = OffsetForLeaderEpochResponse::default().with_topics(topics_out);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::DescribeCluster => {
+            let _req = DescribeClusterRequest::decode(body, api_version)?;
+            let (brokers, controller_id) = if let Some(c) = cluster {
+                let alive = c.list_alive_brokers();
+                let cid = alive.first().map_or(c.broker_id(), |b| b.broker_id);
+                let out = alive
+                    .into_iter()
+                    .map(|b| {
+                        DescribeClusterBroker::default()
+                            .with_broker_id(BrokerId(b.broker_id))
+                            .with_host(StrBytes::from_string(b.advertised_host))
+                            .with_port(b.advertised_port)
+                    })
+                    .collect();
+                (out, cid)
+            } else {
+                (
+                    vec![
+                        DescribeClusterBroker::default()
+                            .with_broker_id(BrokerId(0))
+                            .with_host(StrBytes::from_string(config.advertised_host.clone()))
+                            .with_port(config.advertised_port),
+                    ],
+                    0,
+                )
+            };
+            let resp = DescribeClusterResponse::default()
+                .with_error_code(0)
+                .with_cluster_id(StrBytes::from_static_str("borges-cluster"))
+                .with_controller_id(BrokerId(controller_id))
+                .with_brokers(brokers);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::CreatePartitions => {
+            let req = CreatePartitionsRequest::decode(body, api_version)?;
+            let mut results = Vec::with_capacity(req.topics.len());
+            for t in req.topics {
+                let tname = t.name.to_string();
+                let code = if req.validate_only {
+                    match storage
+                        .list_topics()
+                        .await
+                        .into_iter()
+                        .find(|(n, _)| n == &tname)
+                    {
+                        None => 3,                                     // UNKNOWN_TOPIC_OR_PARTITION
+                        Some((_, cur)) if t.count <= cur as i32 => 37, // INVALID_PARTITIONS
+                        Some(_) => 0,
+                    }
+                } else {
+                    match storage.expand_topic_partitions(&tname, t.count).await {
+                        Ok(()) => 0,
+                        Err(c) => c,
+                    }
+                };
+                results.push(
+                    CreatePartitionsTopicResult::default()
+                        .with_name(t.name)
+                        .with_error_code(code),
+                );
+            }
+            let resp = CreatePartitionsResponse::default().with_results(results);
+            Ok(encode_response(correlation_id, api_version, &resp)?)
+        }
+        ApiKey::IncrementalAlterConfigs => {
+            let req = IncrementalAlterConfigsRequest::decode(body, api_version)?;
+            let responses = req
+                .resources
+                .into_iter()
+                .map(|r| {
+                    AlterConfigsResourceResponse::default()
+                        .with_error_code(0)
+                        .with_resource_type(r.resource_type)
+                        .with_resource_name(r.resource_name)
+                })
+                .collect();
+            let resp = IncrementalAlterConfigsResponse::default().with_responses(responses);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         other => anyhow::bail!("unsupported Kafka API key: {other:?}"),
@@ -2589,6 +2743,109 @@ mod tests {
         )
         .await?;
         assert_eq!(r6.responses[0].partition_responses[0].error_code, 76);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn high_frequency_admin_and_epoch_protocols_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-p3-proto-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        storage.create_topic("events".into(), 2).await;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        );
+        let srv = tokio::spawn(broker.serve(listener));
+        let mut s = TcpStream::connect(addr).await?;
+
+        // 1. DescribeCluster v0
+        let dc: DescribeClusterResponse = round_trip(
+            &mut s,
+            ApiKey::DescribeCluster,
+            0,
+            1,
+            &DescribeClusterRequest::default(),
+        )
+        .await?;
+        assert_eq!(dc.error_code, 0);
+        assert_eq!(dc.cluster_id.as_str(), "borges-cluster");
+        assert_eq!(dc.brokers.len(), 1);
+
+        // 2. CreatePartitions v3 (expand 2 -> 4, then invalid shrink 4 -> 2 -> error 37)
+        let cp_ok_req = CreatePartitionsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("events")))
+                .with_count(4),
+        ]);
+        let cp_ok: CreatePartitionsResponse =
+            round_trip(&mut s, ApiKey::CreatePartitions, 3, 2, &cp_ok_req).await?;
+        assert_eq!(cp_ok.results[0].error_code, 0);
+
+        let cp_bad_req = CreatePartitionsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("events")))
+                .with_count(2),
+        ]);
+        let cp_bad: CreatePartitionsResponse =
+            round_trip(&mut s, ApiKey::CreatePartitions, 3, 3, &cp_bad_req).await?;
+        assert_eq!(cp_bad.results[0].error_code, 37);
+
+        // 3. Produce to newly created partition 3, then query OffsetForLeaderEpoch v4
+        let batch = borges_proto::build_single_record_batch(0, b"k", b"v");
+        let prod_req = ProduceRequest::default()
+            .with_acks(-1)
+            .with_timeout_ms(5000)
+            .with_topic_data(vec![
+                kafka_protocol::messages::produce_request::TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("events")))
+                    .with_partition_data(vec![
+                        kafka_protocol::messages::produce_request::PartitionProduceData::default()
+                            .with_index(3)
+                            .with_records(Some(batch)),
+                    ]),
+            ]);
+        let prod_resp: ProduceResponse =
+            round_trip(&mut s, ApiKey::Produce, 8, 4, &prod_req).await?;
+        assert_eq!(prod_resp.responses[0].partition_responses[0].error_code, 0);
+
+        let ofle_req = OffsetForLeaderEpochRequest::default().with_topics(vec![
+            kafka_protocol::messages::offset_for_leader_epoch_request::OffsetForLeaderTopic::default()
+                .with_topic(TopicName(StrBytes::from_static_str("events")))
+                .with_partitions(vec![
+                    kafka_protocol::messages::offset_for_leader_epoch_request::OffsetForLeaderPartition::default()
+                        .with_partition(3)
+                        .with_leader_epoch(0),
+                ]),
+        ]);
+        let ofle_resp: OffsetForLeaderEpochResponse =
+            round_trip(&mut s, ApiKey::OffsetForLeaderEpoch, 4, 5, &ofle_req).await?;
+        assert_eq!(ofle_resp.topics[0].partitions[0].error_code, 0);
+        assert_eq!(ofle_resp.topics[0].partitions[0].end_offset, 1);
+
+        // 4. IncrementalAlterConfigs v1
+        let iac_req = IncrementalAlterConfigsRequest::default().with_resources(vec![
+            kafka_protocol::messages::incremental_alter_configs_request::AlterConfigsResource::default()
+                .with_resource_type(2) // TOPIC
+                .with_resource_name(StrBytes::from_static_str("events")),
+        ]);
+        let iac_resp: IncrementalAlterConfigsResponse =
+            round_trip(&mut s, ApiKey::IncrementalAlterConfigs, 1, 6, &iac_req).await?;
+        assert_eq!(iac_resp.responses[0].error_code, 0);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);

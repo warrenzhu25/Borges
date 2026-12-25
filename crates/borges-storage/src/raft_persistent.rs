@@ -852,6 +852,15 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                     dirty_partitions.insert(pk);
                                 }
                             }
+                            MetaCommand::ExpandTopicPartitions { topic, new_count } => {
+                                deleted_topics.remove(topic);
+                                dirty_topics.insert(topic.clone());
+                                for pid in 0..(*new_count).max(1) {
+                                    let pk = MetaStateData::part_key(topic, pid);
+                                    deleted_partitions.remove(&pk);
+                                    dirty_partitions.insert(pk);
+                                }
+                            }
                             MetaCommand::DeleteTopic { topic, .. } => {
                                 dirty_topics.remove(topic);
                                 deleted_topics.insert(topic.clone());
@@ -1359,6 +1368,16 @@ impl MetaStore for NetworkRaftMetaStore {
         })? {
             MetaResponse::Bool(b) => Ok(b),
             _ => anyhow::bail!("unexpected raft response for delete_topic"),
+        }
+    }
+
+    fn expand_topic_partitions(&self, topic: &str, new_count: i32) -> Result<bool> {
+        match self.write_blocking(MetaCommand::ExpandTopicPartitions {
+            topic: topic.to_string(),
+            new_count,
+        })? {
+            MetaResponse::Bool(b) => Ok(b),
+            _ => anyhow::bail!("unexpected raft response for expand_topic_partitions"),
         }
     }
 

@@ -1217,6 +1217,37 @@ impl StorageManager {
         true
     }
 
+    /// Expands an existing topic's partition count to `new_count`.
+    /// Returns `Ok(())` on success, or Kafka error code `3` (UNKNOWN_TOPIC_OR_PARTITION)
+    /// / `37` (INVALID_PARTITIONS) if absent or `new_count <= current`.
+    pub async fn expand_topic_partitions(
+        &self,
+        name: &str,
+        new_count: i32,
+    ) -> std::result::Result<(), i16> {
+        let cur = self
+            .list_topics()
+            .await
+            .into_iter()
+            .find(|(t, _)| t == name)
+            .map(|(_, c)| c as i32)
+            .ok_or(3i16)?; // UNKNOWN_TOPIC_OR_PARTITION
+        if new_count <= cur {
+            return Err(37); // INVALID_PARTITIONS
+        }
+        if let Some(meta) = &self.meta_store {
+            let _ = meta.expand_topic_partitions(name, new_count);
+        }
+        let mut topics = self.topics.write().await;
+        let entry = topics
+            .entry(name.to_string())
+            .or_insert_with(|| vec![None; cur as usize]);
+        if (new_count as usize) > entry.len() {
+            entry.resize(new_count as usize, None);
+        }
+        Ok(())
+    }
+
     /// Deletes a topic from both `MetaStore` (tombstoning unreferenced Streamsets for GC)
     /// and local in-memory partition actor handles. Returns `true` if the topic existed.
     pub async fn delete_topic(&self, name: &str, gc_grace: Duration) -> bool {

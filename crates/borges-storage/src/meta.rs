@@ -89,6 +89,12 @@ pub trait MetaStore: Send + Sync {
         Ok(false)
     }
 
+    /// Expands an existing topic's partition count to `new_count`.
+    /// Returns `Ok(true)` if expanded, `Ok(false)` if the topic does not exist or `new_count <= current`.
+    fn expand_topic_partitions(&self, _topic: &str, _new_count: i32) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Lists all topics and their partition counts.
     fn list_topics(&self) -> Result<Vec<(String, i32)>>;
 

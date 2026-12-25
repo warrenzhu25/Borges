@@ -275,6 +275,18 @@ impl MetaStore for StatelessClusterMetaStore {
         Ok(res)
     }
 
+    fn expand_topic_partitions(&self, topic: &str, new_count: i32) -> Result<bool> {
+        let res = match self.write_blocking(MetaCommand::ExpandTopicPartitions {
+            topic: topic.to_string(),
+            new_count,
+        })? {
+            MetaResponse::Bool(b) => b,
+            _ => anyhow::bail!("unexpected controller response for expand_topic_partitions"),
+        };
+        self.refresh_state_blocking();
+        Ok(res)
+    }
+
     fn list_topics(&self) -> Result<Vec<(String, i32)>> {
         let g = self.cache.read().unwrap();
         Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
