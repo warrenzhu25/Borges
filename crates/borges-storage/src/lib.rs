@@ -294,11 +294,15 @@ impl PartitionHandle {
 /// so 10,000+ partitions cold-reading concurrently never OOM the broker.
 const MAX_GLOBAL_WARM_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+type WarmCacheKey = (String, u64, u64);
+
 /// Bounded per-partition warm-segment read-through cache, physically isolated from
 /// hot `TailCache` and bounded by both a per-partition limit and a process-wide
 /// `global_bytes` budget so historical cold reads never OOM the broker.
+/// Uses an O(1) `HashMap` lookup backed by a FIFO eviction queue.
 struct WarmSegmentCache {
-    entries: VecDeque<((String, u64, u64), Bytes)>,
+    map: HashMap<WarmCacheKey, Bytes>,
+    order: VecDeque<WarmCacheKey>,
     total_bytes: usize,
     max_bytes: usize,
     global_bytes: Arc<AtomicUsize>,
@@ -308,7 +312,8 @@ struct WarmSegmentCache {
 impl WarmSegmentCache {
     fn new(max_bytes: usize, global_bytes: Arc<AtomicUsize>, global_max_bytes: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
+            map: HashMap::new(),
+            order: VecDeque::new(),
             total_bytes: 0,
             max_bytes,
             global_bytes,
@@ -316,23 +321,26 @@ impl WarmSegmentCache {
         }
     }
 
-    fn get(&self, key: &(String, u64, u64)) -> Option<Bytes> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+    #[inline]
+    fn get(&self, key: &WarmCacheKey) -> Option<Bytes> {
+        self.map.get(key).cloned()
     }
 
-    fn insert(&mut self, key: (String, u64, u64), value: Bytes) {
+    fn insert(&mut self, key: WarmCacheKey, value: Bytes) {
+        if self.map.contains_key(&key) {
+            return;
+        }
         let len = value.len();
         if len > self.max_bytes {
             return;
         }
         while self.total_bytes + len > self.max_bytes {
-            if let Some((_, evicted)) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-                self.global_bytes
-                    .fetch_sub(evicted.len(), Ordering::Relaxed);
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some(evicted) = self.map.remove(&old_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                    self.global_bytes
+                        .fetch_sub(evicted.len(), Ordering::Relaxed);
+                }
             } else {
                 break;
             }
@@ -343,7 +351,8 @@ impl WarmSegmentCache {
             return;
         }
         self.total_bytes += len;
-        self.entries.push_back((key, value));
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
     }
 }
 
@@ -741,44 +750,111 @@ async fn fetch_records(
     let mut cursor = fetch_offset;
 
     // 1. Warm tier: if `cursor` precedes the hot tail cache (e.g. cold read or freshly
-    //    taken-over stateless broker), check the isolated per-partition `warm_cache` first
-    //    (coalescing concurrent consumer fetches into a single S3 GET Range), then read
-    //    from ObjectStore. If a Streamset was GC'd (`NotFound`), fall back to Cold Parquet.
+    //    taken-over stateless broker), binary-search `pmeta.segments` in O(log N), satisfy
+    //    cache hits in O(1) from `warm_cache`, and issue all cache-miss S3 `get_range`
+    //    calls in parallel via `join_all`. If a Streamset was GC'd (`NotFound`), fall
+    //    back to Cold Parquet.
     let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
     let mut need_cold_fallback = false;
     if cursor < tail_start
         && let (Some(store), Some(meta)) = (object_store, meta_store)
     {
         let pmeta = meta.get_partition_meta(topic, partition)?;
-        for seg in &pmeta.segments {
-            if seg.next_offset <= cursor {
-                continue;
-            }
+        let start_idx = pmeta.segments.partition_point(|s| s.next_offset <= cursor);
+
+        let mut planned_bytes = 0usize;
+        let mut selected: Vec<(&SegmentEntry, WarmCacheKey, Option<Bytes>)> = Vec::new();
+        for seg in &pmeta.segments[start_idx..] {
             if seg.base_offset >= tail_start {
                 break;
             }
-            if !out.is_empty() && out.len() + seg.byte_len as usize > max_bytes {
+            if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
                 break;
             }
             let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
-            if let Some(cached) = warm_cache.get(&cache_key) {
-                out.extend_from_slice(&cached);
-                cursor = seg.next_offset;
-                continue;
+            let cached = warm_cache.get(&cache_key);
+            planned_bytes += seg.byte_len as usize;
+            selected.push((seg, cache_key, cached));
+        }
+
+        if !selected.is_empty() {
+            // Fast path: single warm segment already in cache and no hot tail data needed -> zero-copy!
+            if selected.len() == 1
+                && let Some(cached) = selected[0].2.clone()
+                && (tail_cache.is_empty() || selected[0].0.next_offset < tail_start)
+            {
+                return Ok(FetchResult {
+                    high_watermark,
+                    records: cached,
+                });
             }
-            let path = ObjectPath::from(seg.object_key.as_str());
-            let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
-            match store.get_range(&path, range).await {
-                Ok(bytes) => {
-                    warm_cache.insert(cache_key, bytes.clone());
-                    out.extend_from_slice(&bytes);
-                    cursor = seg.next_offset;
+
+            // Issue all S3 cache-miss range reads concurrently.
+            let miss_futs: Vec<_> = selected
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (seg, _, cached))| {
+                    if cached.is_some() {
+                        return None;
+                    }
+                    let store = Arc::clone(store);
+                    let path = ObjectPath::from(seg.object_key.as_str());
+                    let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
+                    Some(async move { (idx, store.get_range(&path, range).await) })
+                })
+                .collect();
+
+            let mut fetched_misses: HashMap<usize, Result<Bytes, object_store::Error>> =
+                if miss_futs.is_empty() {
+                    HashMap::new()
+                } else {
+                    futures::future::join_all(miss_futs)
+                        .await
+                        .into_iter()
+                        .collect()
+                };
+
+            // Zero-copy fast path for a single freshly fetched S3 segment when no hot tail is appended.
+            if selected.len() == 1 && selected[0].2.is_none() {
+                match fetched_misses.remove(&0).unwrap() {
+                    Ok(bytes) => {
+                        let (seg, cache_key, _) = selected.into_iter().next().unwrap();
+                        warm_cache.insert(cache_key, bytes.clone());
+                        if tail_cache.is_empty() || seg.next_offset < tail_start {
+                            return Ok(FetchResult {
+                                high_watermark,
+                                records: bytes,
+                            });
+                        }
+                        out.extend_from_slice(&bytes);
+                        cursor = seg.next_offset;
+                    }
+                    Err(object_store::Error::NotFound { .. }) => {
+                        need_cold_fallback = true;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(object_store::Error::NotFound { .. }) => {
-                    need_cold_fallback = true;
-                    break;
+            } else {
+                out.reserve(planned_bytes);
+                for (idx, (seg, cache_key, cached)) in selected.into_iter().enumerate() {
+                    if let Some(bytes) = cached {
+                        out.extend_from_slice(&bytes);
+                        cursor = seg.next_offset;
+                    } else {
+                        match fetched_misses.remove(&idx).unwrap() {
+                            Ok(bytes) => {
+                                warm_cache.insert(cache_key, bytes.clone());
+                                out.extend_from_slice(&bytes);
+                                cursor = seg.next_offset;
+                            }
+                            Err(object_store::Error::NotFound { .. }) => {
+                                need_cold_fallback = true;
+                                break;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 }
-                Err(e) => return Err(e.into()),
             }
         }
     }
