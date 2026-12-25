@@ -1,8 +1,10 @@
 //! Distributed `openraft`-backed `MetaStore` with leader election, quorum log
 //! replication, and monotonic `lease_epoch` fencing across Raft nodes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
+#[cfg(test)]
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::sync::{Arc, RwLock};
@@ -30,7 +32,7 @@ use crate::meta::{
 pub type NodeId = u64;
 
 /// Registered broker descriptor replicated through Raft metadata consensus.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct BrokerInfo {
     pub broker_id: i32,
     pub incarnation_id: u64,
@@ -137,11 +139,11 @@ pub(crate) struct MetaStateData {
     pub(crate) next_topic_id: u64,
     #[serde(default)]
     pub(crate) brokers: BTreeMap<i32, BrokerInfo>,
-    pub(crate) topics: HashMap<String, i32>,
+    pub(crate) topics: BTreeMap<String, i32>,
     #[serde(default)]
-    pub(crate) topic_ids: HashMap<String, u64>,
-    pub(crate) partitions: HashMap<String, PartitionMeta>,
-    pub(crate) consumer_offsets: HashMap<String, i64>,
+    pub(crate) topic_ids: BTreeMap<String, u64>,
+    pub(crate) partitions: BTreeMap<String, PartitionMeta>,
+    pub(crate) consumer_offsets: BTreeMap<String, i64>,
     /// Bounded ring of recently committed `commit_id`s for idempotent retries.
     #[serde(default)]
     pub(crate) recent_commit_ids: VecDeque<String>,
@@ -149,9 +151,54 @@ pub(crate) struct MetaStateData {
     /// remaining cross-partition references, awaiting grace-window expiration.
     #[serde(default)]
     pub(crate) pending_gc_objects: BTreeMap<String, u64>,
+    /// Optional override for `recent_commit_ids` capacity (0 => `MAX_RECENT_COMMIT_IDS`).
+    /// Used by bounded model checking and DST to exercise eviction-window races directly.
+    #[serde(skip)]
+    pub(crate) max_recent_commit_ids: usize,
 }
 
 const MAX_RECENT_COMMIT_IDS: usize = 4096;
+
+/// Exact structural projection of all semantic fields of [`MetaStateData`], excluding
+/// Raft log bookkeeping (`last_applied`, `last_membership`). Used for collision-free
+/// BFS visited sets and canonical digest computation.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CanonicalMetaState {
+    pub(crate) next_streamset_id: u64,
+    pub(crate) next_topic_id: u64,
+    pub(crate) brokers: BTreeMap<i32, BrokerInfo>,
+    pub(crate) topics: BTreeMap<String, i32>,
+    pub(crate) topic_ids: BTreeMap<String, u64>,
+    pub(crate) partitions: BTreeMap<String, PartitionMeta>,
+    pub(crate) consumer_offsets: BTreeMap<String, i64>,
+    pub(crate) recent_commit_ids: VecDeque<String>,
+    pub(crate) pending_gc_objects: BTreeMap<String, u64>,
+}
+
+/// Deterministic FNV-1a 64-bit hasher (immune to `std::collections::hash_map::RandomState`).
+#[cfg(test)]
+struct Fnv1a64(u64);
+
+#[cfg(test)]
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+#[cfg(test)]
+impl Hasher for Fnv1a64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
 
 impl MetaStateData {
     pub(crate) fn part_key(topic: &str, partition: i32) -> String {
@@ -168,6 +215,47 @@ impl MetaStateData {
             .filter(|b| b.alive)
             .map(|b| b.broker_id)
             .collect()
+    }
+
+    pub(crate) fn effective_recent_commit_ids_cap(&self) -> usize {
+        if self.max_recent_commit_ids == 0 {
+            MAX_RECENT_COMMIT_IDS
+        } else {
+            self.max_recent_commit_ids
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canonical_semantic_state(&self) -> CanonicalMetaState {
+        CanonicalMetaState {
+            next_streamset_id: self.next_streamset_id,
+            next_topic_id: self.next_topic_id,
+            brokers: self.brokers.clone(),
+            topics: self.topics.clone(),
+            topic_ids: self.topic_ids.clone(),
+            partitions: self.partitions.clone(),
+            consumer_offsets: self.consumer_offsets.clone(),
+            recent_commit_ids: self.recent_commit_ids.clone(),
+            pending_gc_objects: self.pending_gc_objects.clone(),
+        }
+    }
+
+    /// Computes a deterministic 64-bit digest over all semantic state in `MetaStateData`.
+    /// Independent of `RandomState` and Raft log index bookkeeping, so two replicas
+    /// applying the same logical commands (or before/after snapshot round-trip) produce
+    /// identical digests.
+    #[cfg(test)]
+    pub(crate) fn state_digest(&self) -> u64 {
+        let mut h = Fnv1a64::default();
+        self.canonical_semantic_state().hash(&mut h);
+        h.finish()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_object_referenced(&self, object_key: &str) -> bool {
+        self.partitions
+            .values()
+            .any(|m| m.segments.iter().any(|s| s.object_key == object_key))
     }
 
     pub(crate) fn apply(&mut self, cmd: MetaCommand) -> MetaResponse {
@@ -353,7 +441,7 @@ impl MetaStateData {
                 topic,
                 num_partitions,
             } => {
-                if let std::collections::hash_map::Entry::Vacant(e) =
+                if let std::collections::btree_map::Entry::Vacant(e) =
                     self.topics.entry(topic.clone())
                 {
                     e.insert(num_partitions);
@@ -376,7 +464,7 @@ impl MetaStateData {
                                 next_offset: 0,
                                 leader_id,
                                 segments: Vec::new(),
-                                producer_states: HashMap::new(),
+                                producer_states: BTreeMap::new(),
                             },
                         );
                     }
@@ -410,7 +498,7 @@ impl MetaStateData {
                             next_offset: 0,
                             leader_id,
                             segments: Vec::new(),
-                            producer_states: HashMap::new(),
+                            producer_states: BTreeMap::new(),
                         },
                     );
                 }
@@ -474,6 +562,33 @@ impl MetaStateData {
                             c.topic, c.partition, c.expected_epoch, actual
                         )));
                     }
+                    // Pre-validate monotonicity atomically before mutating any partition.
+                    // Exact duplicate segments (e.g. retried after `recent_commit_ids`
+                    // eviction) or already-applied idempotent producer sequences are allowed
+                    // and skipped idempotently below; genuinely overlapping ranges are rejected.
+                    if let Some(meta) = self.partitions.get(&key) {
+                        let is_idempotent_dup = !c.producer_updates.is_empty()
+                            && c.producer_updates.iter().all(|(pid, incoming)| {
+                                meta.producer_states.get(pid).is_some_and(|existing| {
+                                    incoming.producer_epoch == existing.producer_epoch
+                                        && incoming.last_sequence <= existing.last_sequence
+                                })
+                            });
+                        let is_exact_seg_dup = meta.segments.iter().any(|s| {
+                            s.base_offset == c.entry.base_offset
+                                && s.next_offset == c.entry.next_offset
+                                && s.object_key == c.entry.object_key
+                        });
+                        if !is_idempotent_dup
+                            && !is_exact_seg_dup
+                            && c.entry.base_offset < meta.next_offset
+                        {
+                            return MetaResponse::CommitResult(Err(format!(
+                                "overlap:{}:{}:{}:{}",
+                                c.topic, c.partition, c.entry.base_offset, meta.next_offset
+                            )));
+                        }
+                    }
                 }
                 for c in commits {
                     let key = Self::part_key(&c.topic, c.partition);
@@ -488,9 +603,17 @@ impl MetaStateData {
                                     && incoming.last_sequence <= existing.last_sequence
                             })
                         });
-                    if is_idempotent_dup {
+                    let is_exact_seg_dup = meta.segments.iter().any(|s| {
+                        s.base_offset == c.entry.base_offset
+                            && s.next_offset == c.entry.next_offset
+                            && s.object_key == c.entry.object_key
+                    });
+                    if is_idempotent_dup || is_exact_seg_dup {
                         continue;
                     }
+                    // Guard against tombstone resurrection: if an object key is being
+                    // actively referenced, it must not remain scheduled for GC.
+                    self.pending_gc_objects.remove(&c.entry.object_key);
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
@@ -500,7 +623,8 @@ impl MetaStateData {
                 }
                 if let Some(cid) = commit_id {
                     self.recent_commit_ids.push_back(cid);
-                    while self.recent_commit_ids.len() > MAX_RECENT_COMMIT_IDS {
+                    let cap = self.effective_recent_commit_ids_cap();
+                    while self.recent_commit_ids.len() > cap {
                         self.recent_commit_ids.pop_front();
                     }
                 }
@@ -805,7 +929,7 @@ impl RaftStateMachine<TypeConfig> for MetaStateMachine {
 /// In-process Raft router for multi-node consensus clusters and tests.
 #[derive(Default, Clone)]
 pub struct LocalRaftRouter {
-    nodes: Arc<RwLock<HashMap<NodeId, Raft<TypeConfig>>>>,
+    nodes: Arc<RwLock<BTreeMap<NodeId, Raft<TypeConfig>>>>,
 }
 
 impl LocalRaftRouter {

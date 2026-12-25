@@ -5,6 +5,8 @@
 //! tail cache; cold reads (and freshly taken-over stateless brokers) perform byte-range
 //! reads directly from `ObjectStore` using `MetaStore` segment pointers.
 
+#[cfg(test)]
+mod bmc;
 pub mod chaos;
 #[cfg(test)]
 mod dst;
@@ -598,7 +600,8 @@ async fn partition_actor_loop(
     // Partition-local state: zero Mutex/RwLock needed.
     let lease_epoch = initial_meta.lease_epoch;
     let mut next_offset: i64 = initial_meta.next_offset;
-    let mut producer_states: HashMap<i64, ProducerSeqState> = initial_meta.producer_states;
+    let mut producer_states: HashMap<i64, ProducerSeqState> =
+        initial_meta.producer_states.into_iter().collect();
     let flushed_s3_offset = Arc::new(AtomicI64::new(initial_meta.next_offset));
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_bytes = GlobalBytesGuard::new(tail_cache_global_bytes);

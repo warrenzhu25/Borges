@@ -65,6 +65,10 @@ struct SmHeader {
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     next_streamset_id: u64,
+    #[serde(default)]
+    next_topic_id: u64,
+    #[serde(default)]
+    topic_ids: BTreeMap<String, u64>,
     recent_commit_ids: std::collections::VecDeque<String>,
     #[serde(default)]
     pending_gc_objects: BTreeMap<String, u64>,
@@ -441,6 +445,8 @@ impl RedbRaftStateMachine {
                     last_applied: hdr.last_applied,
                     last_membership: hdr.last_membership,
                     next_streamset_id: hdr.next_streamset_id,
+                    next_topic_id: hdr.next_topic_id,
+                    topic_ids: hdr.topic_ids,
                     recent_commit_ids: hdr.recent_commit_ids,
                     pending_gc_objects: hdr.pending_gc_objects,
                     ..Default::default()
@@ -613,6 +619,8 @@ impl RedbRaftStateMachine {
             last_applied: data.last_applied,
             last_membership: data.last_membership,
             next_streamset_id: data.next_streamset_id,
+            next_topic_id: data.next_topic_id,
+            topic_ids: data.topic_ids,
             recent_commit_ids: data.recent_commit_ids,
             pending_gc_objects: data.pending_gc_objects,
         })
@@ -919,6 +927,8 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 last_applied: g.last_applied,
                 last_membership: g.last_membership.clone(),
                 next_streamset_id: g.next_streamset_id,
+                next_topic_id: g.next_topic_id,
+                topic_ids: g.topic_ids.clone(),
                 recent_commit_ids: g.recent_commit_ids.clone(),
                 pending_gc_objects: g.pending_gc_objects.clone(),
             })

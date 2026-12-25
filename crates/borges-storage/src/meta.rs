@@ -3,7 +3,7 @@
 //! PoC implementation uses atomic write-and-rename JSON persistence (`FileMetaStore`);
 //! the trait boundary is designed to be backed by embedded `openraft` or Postgres/etcd.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -26,7 +26,7 @@ pub enum MetaError {
 
 /// Points to a contiguous range of Kafka `RecordBatch`es inside an immutable
 /// multi-partition Streamset object in object storage.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct SegmentEntry {
     pub base_offset: i64,
     pub next_offset: i64,
@@ -37,7 +37,7 @@ pub struct SegmentEntry {
 
 /// Persisted per-producer sequence state for Kafka idempotent producer deduplication
 /// (`(producer_id, producer_epoch, partition) -> last_sequence`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ProducerSeqState {
     pub producer_epoch: i16,
     pub last_sequence: i32,
@@ -45,7 +45,7 @@ pub struct ProducerSeqState {
 }
 
 /// Durable metadata for a single partition.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PartitionMeta {
     #[serde(default)]
     pub topic_id: u64,
@@ -57,7 +57,7 @@ pub struct PartitionMeta {
     /// Idempotent producer deduplication state (`producer_id -> ProducerSeqState`),
     /// persisted across crashes and stateless broker takeovers.
     #[serde(default)]
-    pub producer_states: HashMap<i64, ProducerSeqState>,
+    pub producer_states: BTreeMap<i64, ProducerSeqState>,
 }
 
 /// Pending segment commit produced by a `StreamsetFlusher`.
@@ -455,7 +455,7 @@ impl MetaStore for RedbMetaStore {
             next_offset,
             leader_id: None,
             segments,
-            producer_states: HashMap::new(),
+            producer_states: BTreeMap::new(),
         })
     }
 
@@ -481,7 +481,7 @@ impl MetaStore for RedbMetaStore {
             next_offset,
             leader_id: None,
             segments,
-            producer_states: HashMap::new(),
+            producer_states: BTreeMap::new(),
         })
     }
 

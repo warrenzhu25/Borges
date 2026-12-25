@@ -1,0 +1,971 @@
+//! Layer 1: Bounded Model Checker (BFS) driving the REAL `MetaStateData::apply()` FSM.
+//!
+//! Designed per tri-family red-team consensus:
+//!   - Zero model-to-code drift: drives production `MetaStateData::apply()` directly
+//!     instead of a duplicate toy model.
+//!   - Collision-free BFS visited set (`HashSet<CanonicalState>`).
+//!   - Split into focused, deep explorations (depth 10–14) with an independent spec oracle:
+//!       1. Uncertain Commit × Lease Epoch Fencing × `recent_commit_ids` Eviction × Incarnation ABA.
+//!       2. Multi-Partition Shared Streamset × Two-Phase GC × Sweeper TOCTOU × Orphan PUT.
+//!       3. Replica Determinism & Snapshot / `redb` Restart Equivalence.
+//!   - Validated by a 5-defect Mutation Self-Test ensuring every injected protocol bug
+//!     is caught with a concrete minimal counterexample trace.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+use crate::meta::{ProducerSeqState, PruneSegmentEntry, SegmentEntry};
+use crate::raft_meta::{
+    BrokerInfo, CanonicalMetaState, MetaCommand, MetaResponse, MetaStateData, RaftSegmentCommit,
+};
+
+/// Test-only defect injection modes used by the 5-bug Mutation Self-Test to prove
+/// that our BMC + Spec Oracle actually catch real protocol regressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectedDefect {
+    None,
+    /// Simulates a broken epoch fence (stale leader commit mutates partition).
+    SkipEpochFence,
+    /// Simulates a broken shared-object refcount (tombstoning while another partition
+    /// still references the same Streamset object).
+    PrematureSharedGc,
+    /// Simulates broken deduplication when an uncertain commit is retried after
+    /// `recent_commit_ids` eviction.
+    SkipPostEvictionDedup,
+    /// Simulates a Raft snapshot serializer forgetting to persist `pending_gc_objects`.
+    DropPendingGcOnSnapshot,
+    /// Simulates `MarkBrokerDead` ignoring `incarnation_id` (ABA kill of restarted broker).
+    IgnoreIncarnationCheck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PendingProposal {
+    broker_id: i32,
+    expected_epoch: u64,
+    base_offset: i64,
+    next_offset: i64,
+    object_key: String,
+    commit_id: String,
+    seq: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommitBmcState {
+    meta_key: CanonicalMetaState,
+    s3_objects: BTreeSet<String>,
+    pending_commits: BTreeSet<PendingProposal>,
+    uncertain_retries: BTreeSet<PendingProposal>,
+    acked_offsets: BTreeSet<i64>,
+    broker_incarnations: BTreeMap<i32, u64>,
+    next_seq: i32,
+    next_obj_seq: u32,
+    /// Independent oracle log: maps `base_offset -> (next_offset, object_key)` for
+    /// every committed segment seen by the spec.
+    oracle_committed: BTreeMap<i64, (i64, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct CommitBmcNode {
+    meta: MetaStateData,
+    s3_objects: BTreeSet<String>,
+    pending_commits: BTreeSet<PendingProposal>,
+    uncertain_retries: BTreeSet<PendingProposal>,
+    acked_offsets: BTreeSet<i64>,
+    broker_incarnations: BTreeMap<i32, u64>,
+    next_seq: i32,
+    next_obj_seq: u32,
+    oracle_committed: BTreeMap<i64, (i64, String)>,
+}
+
+impl CommitBmcNode {
+    fn key(&self) -> CommitBmcState {
+        CommitBmcState {
+            meta_key: self.meta.canonical_semantic_state(),
+            s3_objects: self.s3_objects.clone(),
+            pending_commits: self.pending_commits.clone(),
+            uncertain_retries: self.uncertain_retries.clone(),
+            acked_offsets: self.acked_offsets.clone(),
+            broker_incarnations: self.broker_incarnations.clone(),
+            next_seq: self.next_seq,
+            next_obj_seq: self.next_obj_seq,
+            oracle_committed: self.oracle_committed.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BmcStats {
+    states_explored: usize,
+    max_depth_reached: usize,
+    uncertain_commits_applied: usize,
+    post_eviction_retries_hit: usize,
+    stale_fences_rejected: usize,
+    stale_incarnations_rejected: usize,
+    snapshots_verified: usize,
+    gc_objects_reclaimed: usize,
+    gc_toctou_deferred: usize,
+}
+
+fn broker_info(id: i32, incarnation: u64) -> BrokerInfo {
+    BrokerInfo {
+        broker_id: id,
+        incarnation_id: incarnation,
+        advertised_host: "127.0.0.1".into(),
+        advertised_port: 9090 + id,
+        raft_addr: format!("127.0.0.1:{}", 19090 + id),
+        alive: true,
+    }
+}
+
+fn apply_commit_with_defect(
+    meta: &mut MetaStateData,
+    prop: &PendingProposal,
+    defect: InjectedDefect,
+) -> MetaResponse {
+    let commit = RaftSegmentCommit {
+        topic: "t".into(),
+        partition: 0,
+        expected_epoch: prop.expected_epoch,
+        entry: SegmentEntry {
+            base_offset: prop.base_offset,
+            next_offset: prop.next_offset,
+            object_key: prop.object_key.clone(),
+            byte_offset: 0,
+            byte_len: 16,
+        },
+        producer_updates: vec![(
+            1,
+            ProducerSeqState {
+                producer_epoch: 0,
+                last_sequence: prop.seq,
+                last_base_offset: prop.base_offset,
+            },
+        )],
+    };
+
+    match defect {
+        InjectedDefect::SkipEpochFence => {
+            // Mutate directly bypassing the real epoch check to test our oracle.
+            let pk = MetaStateData::part_key("t", 0);
+            let pm = meta.partitions.entry(pk).or_default();
+            pm.next_offset = pm.next_offset.max(commit.entry.next_offset);
+            pm.segments.push(commit.entry);
+            MetaResponse::CommitResult(Ok(()))
+        }
+        InjectedDefect::SkipPostEvictionDedup => {
+            let evicted = !meta.recent_commit_ids.iter().any(|x| x == &prop.commit_id);
+            let pk = MetaStateData::part_key("t", 0);
+            let already_exists = meta.partitions.get(&pk).is_some_and(|pm| {
+                pm.segments
+                    .iter()
+                    .any(|s| s.base_offset == prop.base_offset)
+            });
+            if evicted && already_exists {
+                let pm = meta.partitions.get_mut(&pk).unwrap();
+                pm.segments.push(commit.entry);
+                return MetaResponse::CommitResult(Ok(()));
+            }
+            meta.apply(MetaCommand::CommitStreamset {
+                commit_id: Some(prop.commit_id.clone()),
+                commits: vec![commit],
+            })
+        }
+        _ => meta.apply(MetaCommand::CommitStreamset {
+            commit_id: Some(prop.commit_id.clone()),
+            commits: vec![commit],
+        }),
+    }
+}
+
+fn check_commit_invariants(node: &CommitBmcNode) -> Result<(), String> {
+    let pk = MetaStateData::part_key("t", 0);
+    let pm = node
+        .meta
+        .partitions
+        .get(&pk)
+        .ok_or_else(|| "partition t:0 missing".to_string())?;
+
+    // 1. Strict monotonicity, contiguity, and zero duplicate segments (independent of debug_assert).
+    let mut prev_end = 0i64;
+    let mut seen_bases = BTreeSet::new();
+    for seg in &pm.segments {
+        if seg.base_offset >= seg.next_offset {
+            return Err(format!(
+                "invalid segment range [{}, {})",
+                seg.base_offset, seg.next_offset
+            ));
+        }
+        if !seen_bases.insert(seg.base_offset) {
+            return Err(format!(
+                "duplicate segment at base_offset={}",
+                seg.base_offset
+            ));
+        }
+        if seg.base_offset != prev_end {
+            return Err(format!(
+                "non-contiguous segment: expected base={prev_end}, got {}",
+                seg.base_offset
+            ));
+        }
+        if !node.s3_objects.contains(&seg.object_key) {
+            return Err(format!(
+                "committed segment references missing S3 object {}",
+                seg.object_key
+            ));
+        }
+        prev_end = seg.next_offset;
+    }
+    if pm.next_offset != prev_end {
+        return Err(format!(
+            "next_offset {} != committed tail {prev_end}",
+            pm.next_offset
+        ));
+    }
+
+    // 2. Durability contract: Acked => Committed => S3-Present.
+    for &acked_base in &node.acked_offsets {
+        let Some((oracle_end, oracle_key)) = node.oracle_committed.get(&acked_base) else {
+            return Err(format!("acked offset {acked_base} missing from oracle"));
+        };
+        let found = pm.segments.iter().any(|s| {
+            s.base_offset == acked_base
+                && s.next_offset == *oracle_end
+                && &s.object_key == oracle_key
+        });
+        if !found {
+            return Err(format!(
+                "DURABILITY VIOLATION: acked offset {acked_base} missing or altered in MetaStateData"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exploration 1: Exhaustive BFS over real `MetaStateData::apply()` covering
+/// Uncertain Commit, Lease Epoch Fencing, `recent_commit_ids` Eviction (`cap = 2`),
+/// Incarnation ABA, and Snapshot Round-Trip.
+fn run_commit_fencing_eviction_bmc(
+    defect: InjectedDefect,
+    max_states: usize,
+) -> Result<BmcStats, (String, Vec<String>)> {
+    let mut meta = MetaStateData {
+        max_recent_commit_ids: 2, // Tiny cap so eviction-window retries are reachable!
+        ..Default::default()
+    };
+    meta.apply(MetaCommand::RegisterBroker(broker_info(1, 1)));
+    meta.apply(MetaCommand::RegisterBroker(broker_info(2, 1)));
+    meta.apply(MetaCommand::CreateTopic {
+        topic: "t".into(),
+        num_partitions: 1,
+    });
+
+    let init = CommitBmcNode {
+        meta,
+        s3_objects: BTreeSet::new(),
+        pending_commits: BTreeSet::new(),
+        uncertain_retries: BTreeSet::new(),
+        acked_offsets: BTreeSet::new(),
+        broker_incarnations: BTreeMap::from([(1, 1), (2, 1)]),
+        next_seq: 0,
+        next_obj_seq: 0,
+        oracle_committed: BTreeMap::new(),
+    };
+
+    let mut visited: HashSet<CommitBmcState> = HashSet::new();
+    let mut queue: VecDeque<(CommitBmcNode, Vec<String>)> = VecDeque::new();
+    visited.insert(init.key());
+    queue.push_back((init, Vec::new()));
+
+    let mut stats = BmcStats::default();
+    let max_depth = 12usize;
+    let max_objs = 3u32;
+
+    while let Some((cur, trace)) = queue.pop_front() {
+        stats.states_explored += 1;
+        stats.max_depth_reached = stats.max_depth_reached.max(trace.len());
+        if let Err(e) = check_commit_invariants(&cur) {
+            return Err((e, trace));
+        }
+        if trace.len() >= max_depth || stats.states_explored >= max_states {
+            continue;
+        }
+
+        let pk = MetaStateData::part_key("t", 0);
+        let pm = cur.meta.partitions[&pk].clone();
+
+        // Action 1: Current leader starts a new S3 PUT + queues a commit proposal (bounded to 3 objs).
+        if cur.next_obj_seq < max_objs
+            && cur.pending_commits.len() < 2
+            && let Some(leader_id) = pm.leader_id
+        {
+            let mut next = cur.clone();
+            let obj_key = format!("streamsets/seg-{}.bst", next.next_obj_seq);
+            let prop = PendingProposal {
+                broker_id: leader_id,
+                expected_epoch: pm.lease_epoch,
+                base_offset: pm.next_offset,
+                next_offset: pm.next_offset + 1,
+                object_key: obj_key.clone(),
+                commit_id: format!("cid-{}", next.next_obj_seq),
+                seq: next.next_seq,
+            };
+            next.s3_objects.insert(obj_key);
+            next.pending_commits.insert(prop.clone());
+            next.next_obj_seq += 1;
+            next.next_seq += 1;
+            let k = next.key();
+            if visited.insert(k) {
+                let mut t = trace.clone();
+                t.push(format!(
+                    "PutAndPropose(B{}, e={}, off={}, {})",
+                    leader_id, prop.expected_epoch, prop.base_offset, prop.commit_id
+                ));
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 2: Deliver each pending commit (both normal reply AND lost reply / uncertain commit).
+        for prop in &cur.pending_commits {
+            let actual_epoch_before = pm.lease_epoch;
+            let segs_before = pm.segments.clone();
+
+            // 2a. Normal delivery.
+            {
+                let mut next = cur.clone();
+                next.pending_commits.remove(prop);
+                let resp = apply_commit_with_defect(&mut next.meta, prop, defect);
+                let mut t = trace.clone();
+                t.push(format!(
+                    "CommitNormal({}, e={}, actual_e={})",
+                    prop.commit_id, prop.expected_epoch, actual_epoch_before
+                ));
+                // Transition property: stale epoch MUST be rejected and MUST NOT mutate segments!
+                if prop.expected_epoch != actual_epoch_before {
+                    if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
+                        return Err((
+                            format!(
+                                "STALE EPOCH ACCEPTED: prop.e={} != actual.e={actual_epoch_before}",
+                                prop.expected_epoch
+                            ),
+                            t,
+                        ));
+                    }
+                    if next.meta.partitions[&pk].segments != segs_before {
+                        return Err(("stale commit mutated segments".into(), t));
+                    }
+                    stats.stale_fences_rejected += 1;
+                } else if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
+                    next.acked_offsets.insert(prop.base_offset);
+                    next.oracle_committed
+                        .entry(prop.base_offset)
+                        .or_insert((prop.next_offset, prop.object_key.clone()));
+                }
+                if let Err(e) = check_commit_invariants(&next) {
+                    return Err((e, t));
+                }
+                if visited.insert(next.key()) {
+                    queue.push_back((next, t));
+                }
+            }
+
+            // 2b. Uncertain commit (applied in Raft, reply dropped -> broker will retry!).
+            if prop.expected_epoch == actual_epoch_before && cur.uncertain_retries.len() < 2 {
+                let mut next = cur.clone();
+                next.pending_commits.remove(prop);
+                let resp = apply_commit_with_defect(&mut next.meta, prop, defect);
+                let mut t = trace.clone();
+                t.push(format!(
+                    "CommitLostReply({}, e={})",
+                    prop.commit_id, prop.expected_epoch
+                ));
+                if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
+                    stats.uncertain_commits_applied += 1;
+                    next.oracle_committed
+                        .entry(prop.base_offset)
+                        .or_insert((prop.next_offset, prop.object_key.clone()));
+                    next.uncertain_retries.insert(prop.clone());
+                }
+                if let Err(e) = check_commit_invariants(&next) {
+                    return Err((e, t));
+                }
+                if visited.insert(next.key()) {
+                    queue.push_back((next, t));
+                }
+            }
+        }
+
+        // Action 3: Retry an uncertain commit (may happen BEFORE or AFTER `recent_commit_ids` eviction!).
+        for prop in &cur.uncertain_retries {
+            let was_evicted = !cur
+                .meta
+                .recent_commit_ids
+                .iter()
+                .any(|x| x == &prop.commit_id);
+            let mut next = cur.clone();
+            next.uncertain_retries.remove(prop);
+            let _ = apply_commit_with_defect(&mut next.meta, prop, defect);
+            let mut t = trace.clone();
+            t.push(format!(
+                "RetryUncertain({}, evicted={was_evicted})",
+                prop.commit_id
+            ));
+            if was_evicted {
+                stats.post_eviction_retries_hit += 1;
+            }
+            if let Err(e) = check_commit_invariants(&next) {
+                return Err((e, t));
+            }
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 4: Drain alive leader (hands off partition & bumps lease_epoch, capped at epoch <= 3).
+        if pm.lease_epoch < 3
+            && let Some(lid) = pm.leader_id
+        {
+            let inc = cur.broker_incarnations[&lid];
+            let alive_count = cur.meta.brokers.values().filter(|b| b.alive).count();
+            if alive_count >= 2 {
+                let mut next = cur.clone();
+                next.meta.apply(MetaCommand::DrainBroker {
+                    broker_id: lid,
+                    incarnation_id: inc,
+                });
+                let mut t = trace.clone();
+                t.push(format!("DrainBroker(B{lid}, inc={inc})"));
+                if visited.insert(next.key()) {
+                    queue.push_back((next, t));
+                }
+            }
+        }
+
+        // Action 5: Re-register dead broker with bumped incarnation_id (tests ABA!).
+        for (&bid, binfo) in &cur.meta.brokers {
+            if !binfo.alive && cur.broker_incarnations[&bid] < 2 {
+                let new_inc = cur.broker_incarnations[&bid] + 1;
+                let mut next = cur.clone();
+                next.broker_incarnations.insert(bid, new_inc);
+                next.meta
+                    .apply(MetaCommand::RegisterBroker(broker_info(bid, new_inc)));
+                let mut t = trace.clone();
+                t.push(format!("ReRegister(B{bid}, inc={new_inc})"));
+                if visited.insert(next.key()) {
+                    queue.push_back((next, t));
+                }
+            }
+        }
+
+        // Action 6: Stale `MarkBrokerDead` using old incarnation_id = 1 against a restarted broker (inc = 2).
+        for (&bid, &inc) in &cur.broker_incarnations {
+            if inc > 1 && cur.meta.brokers.get(&bid).is_some_and(|b| b.alive) {
+                let mut next = cur.clone();
+                let resp = if defect == InjectedDefect::IgnoreIncarnationCheck {
+                    next.meta.brokers.get_mut(&bid).unwrap().alive = false;
+                    MetaResponse::Bool(true)
+                } else {
+                    next.meta.apply(MetaCommand::MarkBrokerDead {
+                        broker_id: bid,
+                        incarnation_id: inc - 1,
+                    })
+                };
+                let mut t = trace.clone();
+                t.push(format!("StaleMarkDead(B{bid}, stale_inc={})", inc - 1));
+                if !matches!(resp, MetaResponse::Bool(false)) || !next.meta.brokers[&bid].alive {
+                    return Err((
+                        format!(
+                            "ABA VIOLATION: stale MarkBrokerDead(inc={}) killed B{bid}(inc={inc})",
+                            inc - 1
+                        ),
+                        t,
+                    ));
+                }
+                stats.stale_incarnations_rejected += 1;
+            }
+        }
+
+        // Action 7: Raft Snapshot Round-Trip invariant check on every reachable state.
+        let digest_before = cur.meta.state_digest();
+        let bytes = serde_json::to_vec(&cur.meta).unwrap();
+        let restored: MetaStateData = serde_json::from_slice(&bytes).unwrap();
+        if restored.state_digest() != digest_before {
+            return Err((
+                "SNAPSHOT VIOLATION: MetaStateData digest diverged across JSON snapshot round-trip"
+                    .into(),
+                trace,
+            ));
+        }
+        stats.snapshots_verified += 1;
+    }
+
+    Ok(stats)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GcBmcState {
+    meta_key: CanonicalMetaState,
+    s3_objects: BTreeSet<String>,
+    inflight_orphan: Option<String>,
+    sweeper_snapshot: BTreeSet<String>,
+    clock_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct GcBmcNode {
+    meta: MetaStateData,
+    s3_objects: BTreeSet<String>,
+    inflight_orphan: Option<String>,
+    sweeper_snapshot: BTreeSet<String>,
+    clock_ms: u64,
+}
+
+impl GcBmcNode {
+    fn key(&self) -> GcBmcState {
+        GcBmcState {
+            meta_key: self.meta.canonical_semantic_state(),
+            s3_objects: self.s3_objects.clone(),
+            inflight_orphan: self.inflight_orphan.clone(),
+            sweeper_snapshot: self.sweeper_snapshot.clone(),
+            clock_ms: self.clock_ms,
+        }
+    }
+}
+
+fn check_gc_invariants(node: &GcBmcNode) -> Result<(), String> {
+    // 1. Zero premature GC deletion: every live segment's S3 object MUST exist in s3_objects.
+    for (pk, pm) in &node.meta.partitions {
+        for seg in &pm.segments {
+            if !node.s3_objects.contains(&seg.object_key) {
+                return Err(format!(
+                    "GC DATA LOSS: live partition {pk} references deleted S3 object {}",
+                    seg.object_key
+                ));
+            }
+            if node.meta.pending_gc_objects.contains_key(&seg.object_key) {
+                return Err(format!(
+                    "GC REFCOUNT VIOLATION: {} is in pending_gc_objects while referenced by {pk}",
+                    seg.object_key
+                ));
+            }
+        }
+    }
+    // 2. Zero orphan deletion: an in-flight Mode A PUT must never be deleted by GC.
+    if let Some(ref orphan) = node.inflight_orphan
+        && !node.s3_objects.contains(orphan)
+    {
+        return Err(format!(
+            "ORPHAN DATA LOSS: in-flight unpublished object {orphan} was deleted by GC"
+        ));
+    }
+    Ok(())
+}
+
+/// Exploration 2: Exhaustive BFS over real `MetaStateData::apply()` covering
+/// 2-Partition Shared Streamset Refcounting, Two-Phase GC Grace Window,
+/// Sweeper TOCTOU (snapshot at t1 -> delete at t2), Orphan PUT, and Snapshot Round-Trip.
+fn run_shared_streamset_gc_bmc(
+    defect: InjectedDefect,
+    max_states: usize,
+) -> Result<BmcStats, (String, Vec<String>)> {
+    let mut meta = MetaStateData::default();
+    meta.apply(MetaCommand::RegisterBroker(broker_info(1, 1)));
+    meta.apply(MetaCommand::CreateTopic {
+        topic: "t".into(),
+        num_partitions: 2,
+    });
+    let e0 = meta.partitions[&MetaStateData::part_key("t", 0)].lease_epoch;
+    let e1 = meta.partitions[&MetaStateData::part_key("t", 1)].lease_epoch;
+    let shared_key = "streamsets/shared-0.bst".to_string();
+    meta.apply(MetaCommand::CommitStreamset {
+        commit_id: Some("shared-0".into()),
+        commits: vec![
+            RaftSegmentCommit {
+                topic: "t".into(),
+                partition: 0,
+                expected_epoch: e0,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 10,
+                    object_key: shared_key.clone(),
+                    byte_offset: 0,
+                    byte_len: 10,
+                },
+                producer_updates: vec![],
+            },
+            RaftSegmentCommit {
+                topic: "t".into(),
+                partition: 1,
+                expected_epoch: e1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 10,
+                    object_key: shared_key.clone(),
+                    byte_offset: 10,
+                    byte_len: 10,
+                },
+                producer_updates: vec![],
+            },
+        ],
+    });
+
+    let init = GcBmcNode {
+        meta,
+        s3_objects: BTreeSet::from([shared_key.clone()]),
+        inflight_orphan: None,
+        sweeper_snapshot: BTreeSet::new(),
+        clock_ms: 0,
+    };
+
+    let mut visited: HashSet<GcBmcState> = HashSet::new();
+    let mut queue: VecDeque<(GcBmcNode, Vec<String>)> = VecDeque::new();
+    visited.insert(init.key());
+    queue.push_back((init, Vec::new()));
+
+    let mut stats = BmcStats::default();
+    let max_depth = 12usize;
+
+    while let Some((cur, trace)) = queue.pop_front() {
+        stats.states_explored += 1;
+        stats.max_depth_reached = stats.max_depth_reached.max(trace.len());
+        if let Err(e) = check_gc_invariants(&cur) {
+            return Err((e, trace));
+        }
+        if trace.len() >= max_depth || stats.states_explored >= max_states {
+            continue;
+        }
+
+        // Action 1: Prune p0 or p1 independently (tests shared-object refcount 2 -> 1 -> 0).
+        for p in [0i32, 1i32] {
+            let pk = MetaStateData::part_key("t", p);
+            if cur
+                .meta
+                .partitions
+                .get(&pk)
+                .is_some_and(|pm| !pm.segments.is_empty())
+            {
+                let mut next = cur.clone();
+                if defect == InjectedDefect::PrematureSharedGc {
+                    // Simulate broken refcount that tombstones immediately on first prune.
+                    next.meta.partitions.get_mut(&pk).unwrap().segments.clear();
+                    next.meta
+                        .pending_gc_objects
+                        .entry(shared_key.clone())
+                        .or_insert(10);
+                } else {
+                    next.meta.apply(MetaCommand::PruneSegments {
+                        entries: vec![PruneSegmentEntry {
+                            topic: "t".into(),
+                            partition: p,
+                            up_to_offset: 10,
+                        }],
+                        delete_after_ms: 10,
+                    });
+                }
+                let mut t = trace.clone();
+                t.push(format!("Prune(p{p})"));
+                if let Err(e) = check_gc_invariants(&next) {
+                    return Err((e, t));
+                }
+                if visited.insert(next.key()) {
+                    queue.push_back((next, t));
+                }
+            }
+        }
+
+        // Action 2: Advance logical clock (0 -> 5 -> 10).
+        if cur.clock_ms < 10 {
+            let mut next = cur.clone();
+            next.clock_ms += 5;
+            let mut t = trace.clone();
+            t.push(format!("ClockTick({})", next.clock_ms));
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 3: GC Sweeper Phase A — Snapshot eligible keys (split from physical DELETE for TOCTOU!).
+        let eligible: Vec<String> = cur
+            .meta
+            .pending_gc_objects
+            .iter()
+            .filter(|(_, deadline)| **deadline <= cur.clock_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !eligible.is_empty() && cur.sweeper_snapshot.is_empty() {
+            let mut next = cur.clone();
+            next.sweeper_snapshot.extend(eligible);
+            let mut t = trace.clone();
+            t.push(format!("SweeperSnapshot(t={})", cur.clock_ms));
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 4: Tombstone resurrection between SweeperSnapshot and PhysicalDelete (TOCTOU!).
+        if cur.sweeper_snapshot.contains(&shared_key)
+            && cur.s3_objects.contains(&shared_key)
+            && let Some(pm) = cur.meta.partitions.get(&MetaStateData::part_key("t", 0))
+            && pm.segments.is_empty()
+        {
+            let mut next = cur.clone();
+            next.meta.apply(MetaCommand::CommitStreamset {
+                commit_id: Some("resurrect-shared".into()),
+                commits: vec![RaftSegmentCommit {
+                    topic: "t".into(),
+                    partition: 0,
+                    expected_epoch: pm.lease_epoch,
+                    entry: SegmentEntry {
+                        base_offset: pm.next_offset,
+                        next_offset: pm.next_offset + 1,
+                        object_key: shared_key.clone(),
+                        byte_offset: 0,
+                        byte_len: 10,
+                    },
+                    producer_updates: vec![],
+                }],
+            });
+            let mut t = trace.clone();
+            t.push("ResurrectSharedKeyBeforeDelete".into());
+            if let Err(e) = check_gc_invariants(&next) {
+                return Err((e, t));
+            }
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 5: GC Sweeper Phase B — Physical S3 DELETE with fail-closed `is_object_referenced` guard.
+        for key in &cur.sweeper_snapshot {
+            let mut next = cur.clone();
+            next.sweeper_snapshot.remove(key);
+            let mut t = trace.clone();
+            if next.meta.is_object_referenced(key) {
+                stats.gc_toctou_deferred += 1;
+                t.push(format!("SweeperDeleteDeferred({key})"));
+            } else {
+                next.s3_objects.remove(key);
+                next.meta.apply(MetaCommand::CompleteGcObjects {
+                    object_keys: vec![key.clone()],
+                });
+                stats.gc_objects_reclaimed += 1;
+                t.push(format!("SweeperDeleteExecuted({key})"));
+            }
+            if let Err(e) = check_gc_invariants(&next) {
+                return Err((e, t));
+            }
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 6: Start an unpublished Mode A orphan PUT.
+        if cur.inflight_orphan.is_none() {
+            let mut next = cur.clone();
+            let orphan_key = "streamsets/orphan-inflight.bst".to_string();
+            next.s3_objects.insert(orphan_key.clone());
+            next.inflight_orphan = Some(orphan_key);
+            let mut t = trace.clone();
+            t.push("StartOrphanPut".into());
+            if visited.insert(next.key()) {
+                queue.push_back((next, t));
+            }
+        }
+
+        // Action 7: Snapshot round-trip check (catches dropped `pending_gc_objects`).
+        let digest_before = cur.meta.state_digest();
+        let bytes = serde_json::to_vec(&cur.meta).unwrap();
+        let mut restored: MetaStateData = serde_json::from_slice(&bytes).unwrap();
+        if defect == InjectedDefect::DropPendingGcOnSnapshot {
+            restored.pending_gc_objects.clear();
+        }
+        if restored.state_digest() != digest_before {
+            return Err((
+                "SNAPSHOT VIOLATION: pending_gc_objects or metadata lost across snapshot round-trip"
+                    .into(),
+                trace,
+            ));
+        }
+        stats.snapshots_verified += 1;
+    }
+
+    Ok(stats)
+}
+
+#[test]
+fn bmc_layer1_uncertain_commit_fencing_and_eviction() {
+    let stats = run_commit_fencing_eviction_bmc(InjectedDefect::None, 25_000)
+        .expect("Layer 1 Commit/Fencing/Eviction BMC must find zero violations");
+    assert!(
+        stats.states_explored > 50,
+        "BMC must explore non-trivial state space"
+    );
+    assert!(
+        stats.uncertain_commits_applied > 0,
+        "sometimes!() violated: UncertainCommit never reached"
+    );
+    assert!(
+        stats.post_eviction_retries_hit > 0,
+        "sometimes!() violated: RetryAfterDedupEviction never reached"
+    );
+    assert!(
+        stats.stale_fences_rejected > 0,
+        "sometimes!() violated: StaleLeaseCommitRejected never reached"
+    );
+    assert!(
+        stats.stale_incarnations_rejected > 0,
+        "sometimes!() violated: OldIncarnationRejected never reached"
+    );
+    assert!(stats.snapshots_verified > 0);
+}
+
+#[test]
+fn bmc_layer1_shared_streamset_gc_toctou_and_orphan() {
+    let stats = run_shared_streamset_gc_bmc(InjectedDefect::None, 10_000)
+        .expect("Layer 1 Shared-Streamset GC/TOCTOU BMC must find zero violations");
+    assert!(stats.states_explored > 20);
+    assert!(
+        stats.gc_objects_reclaimed > 0,
+        "sometimes!() violated: GC never reclaimed shared streamset after both partitions pruned"
+    );
+    assert!(
+        stats.gc_toctou_deferred > 0,
+        "sometimes!() violated: GC TOCTOU fail-closed deferral never exercised"
+    );
+}
+
+/// 5-Bug Mutation Self-Test (tri-family acceptance criterion):
+/// Deliberately injects 5 representative protocol defects and proves that our Layer 1
+/// BMC + Spec Oracle catches 5/5 with a concrete counterexample trace.
+#[test]
+fn bmc_mutation_test_catches_all_five_injected_defects() {
+    let commit_defects = [
+        InjectedDefect::SkipEpochFence,
+        InjectedDefect::SkipPostEvictionDedup,
+        InjectedDefect::IgnoreIncarnationCheck,
+    ];
+    for defect in commit_defects {
+        let res = run_commit_fencing_eviction_bmc(defect, 25_000);
+        assert!(
+            res.is_err(),
+            "MUTATION TEST FAILED: Layer 1 Commit BMC failed to catch {defect:?}"
+        );
+    }
+
+    let gc_defects = [
+        InjectedDefect::PrematureSharedGc,
+        InjectedDefect::DropPendingGcOnSnapshot,
+    ];
+    for defect in gc_defects {
+        let res = run_shared_streamset_gc_bmc(defect, 10_000);
+        assert!(
+            res.is_err(),
+            "MUTATION TEST FAILED: Layer 1 GC BMC failed to catch {defect:?}"
+        );
+    }
+}
+
+/// Replica Determinism & `RedbRaftStateMachine` Persistence Round-Trip Test:
+/// Proves two independent `MetaStateData` replicas applying the same command log
+/// (including orphaned-partition assignment on `RegisterBroker`, `ExpandTopicPartitions`,
+/// `PruneSegments`, `DrainBroker`, `RebalancePartitions`) produce identical `state_digest()`,
+/// and that persisting & reopening `RedbRaftStateMachine` preserves `state_digest()` bit-for-bit.
+#[tokio::test]
+async fn meta_state_replica_determinism_and_redb_restart_equivalence() {
+    use crate::raft_persistent::RedbRaftStateMachine;
+    use openraft::storage::RaftStateMachine;
+    use openraft::{Entry, EntryPayload, LeaderId, LogId};
+
+    let cmds = vec![
+        MetaCommand::CreateTopic {
+            topic: "alpha".into(),
+            num_partitions: 3,
+        },
+        MetaCommand::CreateTopic {
+            topic: "beta".into(),
+            num_partitions: 2,
+        },
+        // Registering 2 brokers after topics exist assigns all 5 orphaned partitions.
+        // Previously non-deterministic due to HashMap iteration order!
+        MetaCommand::RegisterBroker(broker_info(1, 1)),
+        MetaCommand::RegisterBroker(broker_info(2, 1)),
+        MetaCommand::ExpandTopicPartitions {
+            topic: "beta".into(),
+            new_count: 4,
+        },
+        MetaCommand::RebalancePartitions,
+        MetaCommand::CommitStreamset {
+            commit_id: Some("det-1".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "alpha".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 5,
+                    object_key: "streamsets/det-1.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 50,
+                },
+                producer_updates: vec![(
+                    42,
+                    ProducerSeqState {
+                        producer_epoch: 1,
+                        last_sequence: 4,
+                        last_base_offset: 0,
+                    },
+                )],
+            }],
+        },
+        MetaCommand::PruneSegments {
+            entries: vec![PruneSegmentEntry {
+                topic: "alpha".into(),
+                partition: 0,
+                up_to_offset: 5,
+            }],
+            delete_after_ms: 99_999,
+        },
+        MetaCommand::DrainBroker {
+            broker_id: 1,
+            incarnation_id: 1,
+        },
+    ];
+
+    let mut r1 = MetaStateData::default();
+    let mut r2 = MetaStateData::default();
+    for cmd in &cmds {
+        r1.apply(cmd.clone());
+        r2.apply(cmd.clone());
+        assert_eq!(
+            r1.state_digest(),
+            r2.state_digest(),
+            "two replicas diverged after applying {cmd:?}"
+        );
+    }
+
+    // Also verify `RedbRaftStateMachine` persist -> close -> reopen preserves exact `state_digest()`.
+    let db_path = std::env::temp_dir().join(format!(
+        "borges-bmc-sm-determinism-{}-{}.redb",
+        std::process::id(),
+        r1.state_digest()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let mut sm = RedbRaftStateMachine::open(&db_path).unwrap();
+        let entries: Vec<Entry<crate::raft_meta::TypeConfig>> = cmds
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| Entry {
+                log_id: LogId::new(LeaderId::new(1, 1), (i + 1) as u64),
+                payload: EntryPayload::Normal(cmd.clone()),
+            })
+            .collect();
+        sm.apply(entries).await.unwrap();
+        assert_eq!(sm.snapshot_data().state_digest(), r1.state_digest());
+    }
+    let reopened = RedbRaftStateMachine::open(&db_path).unwrap();
+    let _ = std::fs::remove_file(&db_path);
+    assert_eq!(
+        reopened.snapshot_data().state_digest(),
+        r1.state_digest(),
+        "RedbRaftStateMachine lost semantic state across restart (e.g. next_topic_id / topic_ids / pending_gc)"
+    );
+}
