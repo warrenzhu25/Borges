@@ -581,12 +581,28 @@ async fn dispatch_request(
             Ok(encode_response(correlation_id, resp_version, &resp)?)
         }
         ApiKey::InitProducerId => {
-            static NEXT_PRODUCER_ID: AtomicI64 = AtomicI64::new(1);
+            static BOOT_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            static NEXT_PRODUCER_SEQ: AtomicI64 = AtomicI64::new(1);
             let req = InitProducerIdRequest::decode(body, api_version)?;
             let pid = if req.producer_id.0 >= 0 {
                 req.producer_id.0
             } else {
-                NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed)
+                // Globally unique positive 63-bit ProducerId across all brokers & restarts:
+                // [broker_id:11b][boot_nonce:32b][local_seq:20b] — zero Raft RPC overhead
+                // and prevents cross-broker/post-restart `producer_id=1` collisions in dedup.
+                let broker_bits = (cluster.map_or(0, |c| c.broker_id()) as u64) & 0x7FF;
+                let nonce_bits = *BOOT_NONCE.get_or_init(|| {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0u64, |d| d.as_nanos() as u64);
+                    let pid_u = std::process::id() as u64;
+                    (nanos ^ pid_u.rotate_left(17)) & 0xFFFF_FFFF
+                });
+                let seq_bits =
+                    (NEXT_PRODUCER_SEQ.fetch_add(1, Ordering::Relaxed) as u64) & 0xF_FFFF;
+                let id =
+                    ((broker_bits << 52) | (nonce_bits << 20) | seq_bits) & 0x7FFF_FFFF_FFFF_FFFF;
+                id.max(1) as i64
             };
             let epoch = if req.producer_epoch >= 0 {
                 req.producer_epoch.saturating_add(1)

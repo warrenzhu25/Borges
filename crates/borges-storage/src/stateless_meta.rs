@@ -175,10 +175,17 @@ impl StatelessClusterMetaStore {
         Ok(())
     }
 
+    /// Marks this stateless broker as draining immediately so `/readyz` returns `503`
+    /// and new `Produce` requests are rejected with retriable `NOT_LEADER_OR_FOLLOWER`
+    /// BEFORE flushing pending Streamsets and invoking `DrainBroker`.
+    pub fn begin_drain(&self) {
+        *self.local_lease_until.write().unwrap() = Instant::now();
+    }
+
     /// Gracefully drains this stateless broker on shutdown, immediately handing off
     /// its partitions to the least-loaded surviving brokers and fencing local writes.
     pub async fn drain_self(&self) -> Result<()> {
-        *self.local_lease_until.write().unwrap() = Instant::now();
+        self.begin_drain();
         self.write_async(MetaCommand::DrainBroker {
             broker_id: self.broker_id,
             incarnation_id: self.incarnation_id,

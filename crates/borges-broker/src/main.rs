@@ -243,6 +243,22 @@ enum Command {
         #[arg(long, default_value_t = 16)]
         max_in_flight: usize,
     },
+    /// Benchmark live Produce + concurrent Cold-Takeover Fetch during stateless autoscaling
+    /// under realistic cloud S3 RTT (measures Produce HOL blocking & S3 GET amplification).
+    BenchAutoscaleHandover {
+        #[arg(long, default_value_t = 50)]
+        s3_rtt_ms: u64,
+        #[arg(long, default_value_t = 10)]
+        jitter_ms: u64,
+        #[arg(long, default_value_t = 4)]
+        partitions: i32,
+        #[arg(long, default_value_t = 3)]
+        consumer_groups: usize,
+        #[arg(long, default_value_t = 8)]
+        pre_segments_per_part: usize,
+        #[arg(long, default_value_t = 200)]
+        produce_ops_per_part: usize,
+    },
     /// Universal pipelined Kafka TCP Produce/Fetch benchmark against ANY Kafka-compatible broker (Borges, Redpanda, Kafka KRaft, Tansu).
     BenchKafka {
         #[arg(long, default_value = "127.0.0.1:9092")]
@@ -680,12 +696,16 @@ async fn async_main() -> Result<()> {
                 tokio::select! {
                     res = broker.serve(listener) => res?,
                     _ = tokio::signal::ctrl_c() => {
-                        tracing::info!(broker_id, "SIGINT received; flushing S3 and draining stateless Data Broker");
+                        tracing::info!(broker_id, "SIGINT received; stop-accept -> flush S3 -> drain stateless Data Broker");
+                        stateless.begin_drain();
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                         let _ = storage_for_drain.flush_streamsets().await;
                         let _ = stateless.drain_self().await;
                     }
                     _ = sigterm.recv() => {
-                        tracing::info!(broker_id, "SIGTERM received; flushing S3 and draining stateless Data Broker");
+                        tracing::info!(broker_id, "SIGTERM received; stop-accept -> flush S3 -> drain stateless Data Broker");
+                        stateless.begin_drain();
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                         let _ = storage_for_drain.flush_streamsets().await;
                         let _ = stateless.drain_self().await;
                     }
@@ -854,6 +874,24 @@ async fn async_main() -> Result<()> {
                 sync_coalesce_ms,
                 sync_flush_bytes,
                 max_in_flight,
+            )
+            .await?;
+        }
+        Command::BenchAutoscaleHandover {
+            s3_rtt_ms,
+            jitter_ms,
+            partitions,
+            consumer_groups,
+            pre_segments_per_part,
+            produce_ops_per_part,
+        } => {
+            run_bench_autoscale_handover(
+                s3_rtt_ms,
+                jitter_ms,
+                partitions,
+                consumer_groups,
+                pre_segments_per_part,
+                produce_ops_per_part,
             )
             .await?;
         }
@@ -2159,6 +2197,246 @@ async fn run_tcp_bench(
         pct(&all_lats, 0.50),
         pct(&all_lats, 0.99),
         pct(&all_lats, 0.999)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+async fn run_bench_autoscale_handover(
+    s3_rtt_ms: u64,
+    jitter_ms: u64,
+    partitions: i32,
+    consumer_groups: usize,
+    pre_segments_per_part: usize,
+    produce_ops_per_part: usize,
+) -> Result<()> {
+    use borges_storage::chaos::{ChaosConfig, ChaosObjectStore};
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!("borges-handover-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let obj_dir = dir.join("obj");
+    std::fs::create_dir_all(&obj_dir)?;
+
+    let local_store: Arc<dyn object_store::ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+    let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(dir.join("meta.redb"))?);
+    meta.create_topic("handover", partitions)?;
+
+    // Phase 1: Old broker pre-populates `pre_segments_per_part` S3 segments per partition.
+    let s_old = StorageManager::with_shared_storage(
+        WalBackend::open(dir.join("old.wal"), WalMode::Null)?,
+        Arc::clone(&local_store),
+        Arc::clone(&meta),
+        1024 * 1024,
+        Duration::from_secs(60),
+    );
+    let payload = vec![b'h'; 4096];
+    for seg_idx in 0..pre_segments_per_part {
+        for pid in 0..partitions {
+            let h = s_old
+                .get_or_create_partition("handover", pid)
+                .await
+                .unwrap();
+            let batch = build_single_record_batch(0, b"k", &payload);
+            h.produce(batch).await?;
+        }
+        s_old.flush_streamsets().await?;
+        let _ = seg_idx;
+    }
+    drop(s_old);
+
+    let total_unique_segments: usize = (0..partitions)
+        .map(|pid| {
+            meta.get_partition_meta("handover", pid)
+                .map(|m| m.segments.len())
+                .unwrap_or(0)
+        })
+        .sum();
+
+    // Phase 2: Fresh stateless Broker #2 takes over with EMPTY TailCache & WarmSegmentCache
+    // behind a realistic 50ms + jitter cloud S3 RTT link.
+    let chaos = Arc::new(ChaosObjectStore::new(
+        local_store,
+        ChaosConfig {
+            seed: 99,
+            put_fail_pct: 0,
+            get_fail_pct: 0,
+            max_delay_ms: jitter_ms,
+        },
+    ));
+    chaos.set_hung_delay_ms(s3_rtt_ms);
+    let store: Arc<dyn object_store::ObjectStore> = chaos.clone();
+
+    let s_new = StorageManager::with_shared_storage(
+        WalBackend::open(dir.join("new.wal"), WalMode::Null)?,
+        store,
+        Arc::clone(&meta),
+        4 * 1024 * 1024,
+        Duration::from_secs(60),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let broker = BorgesBroker::new(
+        BrokerConfig {
+            listen_addr: addr,
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: addr.port() as i32,
+        },
+        s_new,
+    );
+    let server_task = tokio::spawn(broker.serve(listener));
+
+    // Launch concurrent live Produce writers + Cold-Takeover Fetch consumers simultaneously!
+    let prod_batch = build_single_record_batch(0, b"k", &vec![b'p'; 1024]);
+    let start = Instant::now();
+
+    let mut prod_handles = Vec::new();
+    for pid in 0..partitions {
+        let b = prod_batch.clone();
+        prod_handles.push(tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(30_000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("handover")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(pid)
+                                .with_records(Some(b)),
+                        ]),
+                ]);
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(8)
+                .with_correlation_id(1);
+            let mut frame = BytesMut::new();
+            frame.put_i32(0);
+            hdr.encode(&mut frame, ApiKey::Produce.request_header_version(8))
+                .unwrap();
+            req.encode(&mut frame, 8).unwrap();
+            let flen = (frame.len() - 4) as i32;
+            frame[0..4].copy_from_slice(&flen.to_be_bytes());
+            let frame = frame.freeze();
+
+            let mut lats = Vec::with_capacity(produce_ops_per_part);
+            let mut lbuf = [0u8; 4];
+            let mut rbuf = Vec::new();
+            for _ in 0..produce_ops_per_part {
+                let t0 = Instant::now();
+                stream.write_all(&frame).await.unwrap();
+                stream.read_exact(&mut lbuf).await.unwrap();
+                let rlen = i32::from_be_bytes(lbuf) as usize;
+                rbuf.resize(rlen, 0);
+                stream.read_exact(&mut rbuf).await.unwrap();
+                let mut bytes = Bytes::copy_from_slice(&rbuf);
+                let _ =
+                    ResponseHeader::decode(&mut bytes, ProduceResponse::header_version(8)).unwrap();
+                let resp = ProduceResponse::decode(&mut bytes, 8).unwrap();
+                assert_eq!(resp.responses[0].partition_responses[0].error_code, 0);
+                lats.push(t0.elapsed().as_micros() as u64);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            lats
+        }));
+    }
+
+    let mut fetch_handles = Vec::new();
+    for _cg in 0..consumer_groups {
+        for pid in 0..partitions {
+            fetch_handles.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let mut lats = Vec::new();
+                let mut lbuf = [0u8; 4];
+                let mut rbuf = Vec::new();
+                // Read each historical segment sequentially from offset 0 (cold takeover!)
+                for off in 0..pre_segments_per_part as i64 {
+                    let req = FetchRequest::default()
+                        .with_max_wait_ms(100)
+                        .with_min_bytes(1)
+                        .with_max_bytes(8192)
+                        .with_topics(vec![
+                            FetchTopic::default()
+                                .with_topic(TopicName(StrBytes::from_static_str("handover")))
+                                .with_partitions(vec![
+                                    FetchPartition::default()
+                                        .with_partition(pid)
+                                        .with_fetch_offset(off)
+                                        .with_partition_max_bytes(8192),
+                                ]),
+                        ]);
+                    let hdr = RequestHeader::default()
+                        .with_request_api_key(ApiKey::Fetch as i16)
+                        .with_request_api_version(11)
+                        .with_correlation_id(2);
+                    let mut frame = BytesMut::new();
+                    frame.put_i32(0);
+                    hdr.encode(&mut frame, ApiKey::Fetch.request_header_version(11))
+                        .unwrap();
+                    req.encode(&mut frame, 11).unwrap();
+                    let flen = (frame.len() - 4) as i32;
+                    frame[0..4].copy_from_slice(&flen.to_be_bytes());
+                    let t0 = Instant::now();
+                    stream.write_all(&frame).await.unwrap();
+                    stream.read_exact(&mut lbuf).await.unwrap();
+                    let rlen = i32::from_be_bytes(lbuf) as usize;
+                    rbuf.resize(rlen, 0);
+                    stream.read_exact(&mut rbuf).await.unwrap();
+                    let mut bytes = Bytes::copy_from_slice(&rbuf);
+                    let _ = ResponseHeader::decode(&mut bytes, FetchResponse::header_version(11))
+                        .unwrap();
+                    let resp = FetchResponse::decode(&mut bytes, 11).unwrap();
+                    assert_eq!(resp.responses[0].partitions[0].error_code, 0);
+                    lats.push(t0.elapsed().as_micros() as u64);
+                }
+                lats
+            }));
+        }
+    }
+
+    let mut prod_lats = Vec::new();
+    for h in prod_handles {
+        prod_lats.extend(h.await?);
+    }
+    let mut fetch_lats = Vec::new();
+    for h in fetch_handles {
+        fetch_lats.extend(h.await?);
+    }
+    let elapsed = start.elapsed();
+    server_task.abort();
+
+    prod_lats.sort_unstable();
+    fetch_lats.sort_unstable();
+    let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
+    let avg = |v: &[u64]| (v.iter().sum::<u64>() as f64 / v.len().max(1) as f64) / 1000.0;
+    let s3_gets = chaos.total_get_ranges.load(Ordering::Relaxed);
+    let amp = s3_gets as f64 / total_unique_segments.max(1) as f64;
+
+    println!(
+        "=== Live Autoscaling Cold-Takeover Handover Benchmark (rtt={s3_rtt_ms}ms + 0..{jitter_ms}ms, parts={partitions}, cgs={consumer_groups}, segs/part={pre_segments_per_part}) ==="
+    );
+    println!("elapsed={:.2}s", elapsed.as_secs_f64());
+    println!(
+        "PRODUCE latency ms (live during cold takeover): avg={:.2}  p50={:.2}  p99={:.2}  p99.9={:.2}",
+        avg(&prod_lats),
+        pct(&prod_lats, 0.50),
+        pct(&prod_lats, 0.99),
+        pct(&prod_lats, 0.999)
+    );
+    println!(
+        "COLD FETCH latency ms ({} consumers): avg={:.2}  p50={:.2}  p99={:.2}",
+        consumer_groups * partitions as usize,
+        avg(&fetch_lats),
+        pct(&fetch_lats, 0.50),
+        pct(&fetch_lats, 0.99)
+    );
+    println!(
+        "S3 GETs={s3_gets}, unique_segments={total_unique_segments}, GET_amplification={amp:.2}x"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

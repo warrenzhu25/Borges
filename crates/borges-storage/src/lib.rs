@@ -28,7 +28,7 @@ use borges_wal::{WalAppendResult, WalBackend};
 use bytes::{BufMut, Bytes, BytesMut};
 use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, oneshot, watch};
 
 pub use meta::{
     FileMetaStore, MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry,
@@ -178,10 +178,10 @@ enum PartitionCmd {
         payload: Bytes,
         reply: oneshot::Sender<()>,
     },
-    Fetch {
+    PlanFetch {
         fetch_offset: i64,
         max_bytes: usize,
-        reply: oneshot::Sender<Result<FetchResult>>,
+        reply: oneshot::Sender<FetchPlan>,
     },
     ListOffsets {
         timestamp: i64,
@@ -189,15 +189,109 @@ enum PartitionCmd {
     },
 }
 
+enum FetchPlan {
+    /// Request satisfied entirely from in-memory `TailCache` (or empty) without S3 I/O.
+    Hot(FetchResult),
+    /// Request precedes `tail_start`; execute warm S3 / cold Parquet I/O OUTSIDE `PartitionActor`
+    /// so cold reads NEVER head-of-line block concurrent `Produce` or hot `Fetch` requests.
+    Cold {
+        high_watermark: i64,
+        tail_start: i64,
+        tail_batches: Vec<StoredBatch>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum SingleflightErr {
+    NotFound,
+    Other(String),
+}
+
+type SingleflightRx = watch::Receiver<Option<std::result::Result<Bytes, SingleflightErr>>>;
+
+/// Broker-wide singleflight deduplicator + concurrency limiter for S3 `get_range` calls.
+/// Prevents thundering-herd S3 GET storms when multiple consumer groups simultaneously
+/// hit cold segments on a freshly scaled-out stateless broker.
+struct S3Singleflight {
+    in_flight: std::sync::Mutex<HashMap<WarmCacheKey, SingleflightRx>>,
+    sem: Arc<Semaphore>,
+}
+
+impl S3Singleflight {
+    fn new(max_concurrent_gets: usize) -> Self {
+        Self {
+            in_flight: std::sync::Mutex::new(HashMap::new()),
+            sem: Arc::new(Semaphore::new(max_concurrent_gets.max(1))),
+        }
+    }
+
+    async fn get_range_dedup(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        key: WarmCacheKey,
+    ) -> std::result::Result<Bytes, SingleflightErr> {
+        enum Role {
+            Leader(watch::Sender<Option<std::result::Result<Bytes, SingleflightErr>>>),
+            Follower(SingleflightRx),
+        }
+        let role = {
+            let mut g = self.in_flight.lock().unwrap();
+            if let Some(rx) = g.get(&key) {
+                Role::Follower(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                g.insert(key.clone(), rx);
+                Role::Leader(tx)
+            }
+        };
+        match role {
+            Role::Follower(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                rx.borrow()
+                    .clone()
+                    .unwrap_or(Err(SingleflightErr::Other("singleflight dropped".into())))
+            }
+            Role::Leader(tx) => {
+                let res = {
+                    let _permit =
+                        self.sem.acquire().await.map_err(|_| {
+                            SingleflightErr::Other("s3 get semaphore closed".into())
+                        })?;
+                    let path = ObjectPath::from(key.0.as_str());
+                    let range = key.1..(key.1 + key.2);
+                    match store.get_range(&path, range).await {
+                        Ok(b) => Ok(b),
+                        Err(object_store::Error::NotFound { .. }) => Err(SingleflightErr::NotFound),
+                        Err(e) => Err(SingleflightErr::Other(e.to_string())),
+                    }
+                };
+                {
+                    let mut g = self.in_flight.lock().unwrap();
+                    g.remove(&key);
+                }
+                let _ = tx.send(Some(res.clone()));
+                res
+            }
+        }
+    }
+}
+
 /// Lock-free handle to a single partition actor.
 #[derive(Clone)]
 pub struct PartitionHandle {
+    topic: Arc<str>,
+    partition: i32,
     tx: mpsc::Sender<PartitionCmd>,
     /// Live high-watermark watch channel for zero-lost-wakeup Fetch long-polling.
     hwm_rx: watch::Receiver<i64>,
     /// Partition `lease_epoch` at the time this handle was spawned; used to detect
     /// ownership bounce-back (`B1 -> B4 -> B1`) and invalidate stale local handles.
     lease_epoch: u64,
+    object_store: Option<Arc<dyn ObjectStore>>,
+    meta_store: Option<Arc<dyn MetaStore>>,
+    cold_reader: Option<Arc<dyn ColdReader>>,
+    warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
+    singleflight: Arc<S3Singleflight>,
 }
 
 impl PartitionHandle {
@@ -214,31 +308,75 @@ impl PartitionHandle {
         max_tail_cache_bytes: usize,
         tail_cache_global_bytes: Arc<AtomicUsize>,
         warm_cache_global_bytes: Arc<AtomicUsize>,
+        singleflight: Arc<S3Singleflight>,
         sync_s3_durability: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
         let lease_epoch = initial_meta.lease_epoch;
+        let warm_cache = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
+            8 * 1024 * 1024,
+            warm_cache_global_bytes,
+            MAX_GLOBAL_WARM_CACHE_BYTES,
+        )));
+
+        // Proactive best-effort tail pre-warming on fresh partition takeover:
+        // asynchronously warm the latest 1-2 committed segments (<= 4 MiB) via
+        // `S3Singleflight` so the first tailing Fetch hits `WarmSegmentCache`
+        // without blocking leadership handoff or duplicating S3 GETs.
+        if let Some(ref store) = object_store
+            && !initial_meta.segments.is_empty()
+        {
+            let store_w = Arc::clone(store);
+            let sf_w = Arc::clone(&singleflight);
+            let wc_w = Arc::clone(&warm_cache);
+            let mut tail_segs = Vec::new();
+            let mut budget = 4 * 1024 * 1024u64;
+            for seg in initial_meta.segments.iter().rev().take(2) {
+                if seg.byte_len <= budget {
+                    budget -= seg.byte_len;
+                    tail_segs.push((seg.object_key.clone(), seg.byte_offset, seg.byte_len));
+                }
+            }
+            if !tail_segs.is_empty() {
+                tokio::spawn(async move {
+                    for key in tail_segs {
+                        if wc_w.lock().unwrap().get(&key).is_some() {
+                            continue;
+                        }
+                        if let Ok(bytes) = sf_w.get_range_dedup(&store_w, key.clone()).await {
+                            wc_w.lock().unwrap().insert(key, bytes);
+                        }
+                    }
+                });
+            }
+        }
+
+        let topic_arc: Arc<str> = Arc::from(topic.as_str());
         tokio::spawn(partition_actor_loop(
             topic,
             partition,
             initial_meta,
             wal,
-            object_store,
-            meta_store,
+            meta_store.clone(),
             flusher,
-            cold_reader,
             max_tail_cache_bytes,
             tail_cache_global_bytes,
-            warm_cache_global_bytes,
             sync_s3_durability,
             hwm_tx,
             rx,
         ));
         Self {
+            topic: topic_arc,
+            partition,
             tx,
             hwm_rx,
             lease_epoch,
+            object_store,
+            meta_store,
+            cold_reader,
+            warm_cache,
+            singleflight,
         }
     }
 
@@ -267,15 +405,40 @@ impl PartitionHandle {
     pub async fn fetch(&self, fetch_offset: i64, max_bytes: usize) -> Result<FetchResult> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(PartitionCmd::Fetch {
+            .send(PartitionCmd::PlanFetch {
                 fetch_offset,
                 max_bytes,
                 reply,
             })
             .await
             .map_err(|_| anyhow::anyhow!("partition actor closed"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("partition actor dropped reply"))?
+        let plan = rx
+            .await
+            .map_err(|_| anyhow::anyhow!("partition actor dropped reply"))?;
+        match plan {
+            FetchPlan::Hot(res) => Ok(res),
+            FetchPlan::Cold {
+                high_watermark,
+                tail_start,
+                tail_batches,
+            } => {
+                fetch_cold_and_merge(
+                    &self.topic,
+                    self.partition,
+                    fetch_offset,
+                    max_bytes,
+                    high_watermark,
+                    tail_start,
+                    &tail_batches,
+                    &self.warm_cache,
+                    &self.singleflight,
+                    self.object_store.as_ref(),
+                    self.meta_store.as_ref(),
+                    self.cold_reader.as_ref(),
+                )
+                .await
+            }
+        }
     }
 
     pub async fn list_offsets(&self, timestamp: i64) -> Result<i64> {
@@ -424,13 +587,10 @@ async fn partition_actor_loop(
     partition: i32,
     initial_meta: PartitionMeta,
     wal: WalBackend,
-    object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
-    cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
-    warm_cache_global_bytes: Arc<AtomicUsize>,
     sync_s3_durability: bool,
     hwm_tx: watch::Sender<i64>,
     mut rx: mpsc::Receiver<PartitionCmd>,
@@ -447,11 +607,6 @@ async fn partition_actor_loop(
     } else {
         max_tail_cache_bytes.max(WAL_ONLY_TAIL_CACHE_BYTES)
     };
-    let mut warm_cache = WarmSegmentCache::new(
-        8 * 1024 * 1024,
-        warm_cache_global_bytes,
-        MAX_GLOBAL_WARM_CACHE_BYTES,
-    );
     let mut deferred_cmds: VecDeque<PartitionCmd> = VecDeque::new();
     // Reusable scratch vectors across Produce iterations to avoid per-batch heap allocs.
     let mut batch_cmds: Vec<(Bytes, oneshot::Sender<Result<ProduceResult>>)> =
@@ -842,25 +997,65 @@ async fn partition_actor_loop(
                 }
                 let _ = reply.send(());
             }
-            PartitionCmd::Fetch {
+            PartitionCmd::PlanFetch {
                 fetch_offset,
                 max_bytes,
                 reply,
             } => {
-                let res = fetch_records(
-                    &topic,
-                    partition,
-                    fetch_offset,
-                    max_bytes,
-                    next_offset,
-                    &tail_cache,
-                    &mut warm_cache,
-                    object_store.as_ref(),
-                    meta_store.as_ref(),
-                    cold_reader.as_ref(),
-                )
-                .await;
-                let _ = reply.send(res);
+                // Pure in-memory microsecond planning: NEVER await S3 or Parquet I/O
+                // inside `PartitionActor` so cold reads never HOL-block `Produce`.
+                let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
+                let plan = if fetch_offset >= tail_start || meta_store.is_none() {
+                    let mut out = BytesMut::new();
+                    if !tail_cache.is_empty() && fetch_offset >= tail_start {
+                        let start_idx =
+                            tail_cache.partition_point(|b| b.next_offset <= fetch_offset);
+                        let mut add_bytes = 0usize;
+                        let mut count = 0usize;
+                        for batch in tail_cache.iter().skip(start_idx) {
+                            if add_bytes > 0 && add_bytes + batch.payload.len() > max_bytes {
+                                break;
+                            }
+                            add_bytes += batch.payload.len();
+                            count += 1;
+                        }
+                        if count == 1 {
+                            let _ = reply.send(FetchPlan::Hot(FetchResult {
+                                high_watermark: next_offset,
+                                records: tail_cache[start_idx].payload.clone(),
+                            }));
+                            continue;
+                        }
+                        if add_bytes > 0 {
+                            out.reserve(add_bytes);
+                            for batch in tail_cache.iter().skip(start_idx).take(count) {
+                                out.extend_from_slice(&batch.payload);
+                            }
+                        }
+                    }
+                    FetchPlan::Hot(FetchResult {
+                        high_watermark: next_offset,
+                        records: out.freeze(),
+                    })
+                } else {
+                    // Snapshot any hot tail batches (cloning cheap Arc-backed Bytes) so
+                    // the cold path can merge warm/cold + hot outside the actor.
+                    let mut snap = Vec::new();
+                    let mut snap_bytes = 0usize;
+                    for b in &tail_cache {
+                        if snap_bytes > 0 && snap_bytes + b.payload.len() > max_bytes {
+                            break;
+                        }
+                        snap_bytes += b.payload.len();
+                        snap.push(b.clone());
+                    }
+                    FetchPlan::Cold {
+                        high_watermark: next_offset,
+                        tail_start,
+                        tail_batches: snap,
+                    }
+                };
+                let _ = reply.send(plan);
             }
             PartitionCmd::ListOffsets { timestamp, reply } => {
                 // Kafka convention: -2 = earliest, -1 = latest.
@@ -886,28 +1081,24 @@ async fn partition_actor_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_records(
+async fn fetch_cold_and_merge(
     topic: &str,
     partition: i32,
     fetch_offset: i64,
     max_bytes: usize,
     high_watermark: i64,
-    tail_cache: &VecDeque<StoredBatch>,
-    warm_cache: &mut WarmSegmentCache,
+    tail_start: i64,
+    tail_batches: &[StoredBatch],
+    warm_cache: &Arc<std::sync::Mutex<WarmSegmentCache>>,
+    singleflight: &Arc<S3Singleflight>,
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
     cold_reader: Option<&Arc<dyn ColdReader>>,
 ) -> Result<FetchResult> {
     let mut out = BytesMut::new();
     let mut cursor = fetch_offset;
-
-    // 1. Warm tier: if `cursor` precedes the hot tail cache (e.g. cold read or freshly
-    //    taken-over stateless broker), binary-search `pmeta.segments` in O(log N), satisfy
-    //    cache hits in O(1) from `warm_cache`, and issue all cache-miss S3 `get_range`
-    //    calls in parallel via `join_all`. If a Streamset was GC'd (`NotFound`), fall
-    //    back to Cold Parquet.
-    let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
     let mut need_cold_fallback = false;
+
     if cursor < tail_start
         && let (Some(store), Some(meta)) = (object_store, meta_store)
     {
@@ -916,32 +1107,32 @@ async fn fetch_records(
 
         let mut planned_bytes = 0usize;
         let mut selected: Vec<(&SegmentEntry, WarmCacheKey, Option<Bytes>)> = Vec::new();
-        for seg in &pmeta.segments[start_idx..] {
-            if seg.base_offset >= tail_start {
-                break;
+        {
+            let wc = warm_cache.lock().unwrap();
+            for seg in &pmeta.segments[start_idx..] {
+                if seg.base_offset >= tail_start {
+                    break;
+                }
+                if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
+                    break;
+                }
+                let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
+                let cached = wc.get(&cache_key);
+                planned_bytes += seg.byte_len as usize;
+                selected.push((seg, cache_key, cached));
             }
-            if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
-                break;
-            }
-            let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
-            let cached = warm_cache.get(&cache_key);
-            planned_bytes += seg.byte_len as usize;
-            selected.push((seg, cache_key, cached));
         }
 
         if selected.is_empty() {
-            // Segment metadata was pruned after Parquet compaction -> fall back to cold Parquet.
             if cursor < high_watermark {
                 need_cold_fallback = true;
             }
         } else if selected[0].0.base_offset > cursor {
-            // Earlier offsets before the first surviving Streamset were pruned to Parquet.
             need_cold_fallback = true;
         } else {
-            // Fast path: single warm segment already in cache and no hot tail data needed -> zero-copy!
             if selected.len() == 1
                 && let Some(cached) = selected[0].2.clone()
-                && (tail_cache.is_empty() || selected[0].0.next_offset < tail_start)
+                && (tail_batches.is_empty() || selected[0].0.next_offset < tail_start)
             {
                 return Ok(FetchResult {
                     high_watermark,
@@ -949,22 +1140,23 @@ async fn fetch_records(
                 });
             }
 
-            // Issue all S3 cache-miss range reads concurrently.
+            // Issue all cache-miss S3 range reads concurrently through `S3Singleflight`
+            // so concurrent consumer groups share a single S3 GET per segment.
             let miss_futs: Vec<_> = selected
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, (seg, _, cached))| {
+                .filter_map(|(idx, (_, cache_key, cached))| {
                     if cached.is_some() {
                         return None;
                     }
                     let store = Arc::clone(store);
-                    let path = ObjectPath::from(seg.object_key.as_str());
-                    let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
-                    Some(async move { (idx, store.get_range(&path, range).await) })
+                    let sf = Arc::clone(singleflight);
+                    let key = cache_key.clone();
+                    Some(async move { (idx, sf.get_range_dedup(&store, key).await) })
                 })
                 .collect();
 
-            let mut fetched_misses: HashMap<usize, Result<Bytes, object_store::Error>> =
+            let mut fetched_misses: HashMap<usize, std::result::Result<Bytes, SingleflightErr>> =
                 if miss_futs.is_empty() {
                     HashMap::new()
                 } else {
@@ -974,13 +1166,12 @@ async fn fetch_records(
                         .collect()
                 };
 
-            // Zero-copy fast path for a single freshly fetched S3 segment when no hot tail is appended.
             if selected.len() == 1 && selected[0].2.is_none() {
                 match fetched_misses.remove(&0).unwrap() {
                     Ok(bytes) => {
                         let (seg, cache_key, _) = selected.into_iter().next().unwrap();
-                        warm_cache.insert(cache_key, bytes.clone());
-                        if tail_cache.is_empty() || seg.next_offset < tail_start {
+                        warm_cache.lock().unwrap().insert(cache_key, bytes.clone());
+                        if tail_batches.is_empty() || seg.next_offset < tail_start {
                             return Ok(FetchResult {
                                 high_watermark,
                                 records: bytes,
@@ -989,10 +1180,12 @@ async fn fetch_records(
                         out.extend_from_slice(&bytes);
                         cursor = seg.next_offset;
                     }
-                    Err(object_store::Error::NotFound { .. }) => {
+                    Err(SingleflightErr::NotFound) => {
                         need_cold_fallback = true;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(SingleflightErr::Other(e)) => {
+                        return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
+                    }
                 }
             } else {
                 out.reserve(planned_bytes);
@@ -1003,15 +1196,17 @@ async fn fetch_records(
                     } else {
                         match fetched_misses.remove(&idx).unwrap() {
                             Ok(bytes) => {
-                                warm_cache.insert(cache_key, bytes.clone());
+                                warm_cache.lock().unwrap().insert(cache_key, bytes.clone());
                                 out.extend_from_slice(&bytes);
                                 cursor = seg.next_offset;
                             }
-                            Err(object_store::Error::NotFound { .. }) => {
+                            Err(SingleflightErr::NotFound) => {
                                 need_cold_fallback = true;
                                 break;
                             }
-                            Err(e) => return Err(e.into()),
+                            Err(SingleflightErr::Other(e)) => {
+                                return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
+                            }
                         }
                     }
                 }
@@ -1019,7 +1214,6 @@ async fn fetch_records(
         }
     }
 
-    // 2. Cold tier: replay from Lakehouse Parquet if warm Streamset was GC'd.
     if need_cold_fallback && let Some(cold) = cold_reader {
         let remaining = max_bytes.saturating_sub(out.len()).max(1024);
         let cold_bytes = cold.cold_fetch(topic, partition, cursor, remaining).await?;
@@ -1029,12 +1223,11 @@ async fn fetch_records(
         }
     }
 
-    // 3. Hot tier: append any remaining newer batches from the in-memory tail cache.
-    if !tail_cache.is_empty() && cursor >= tail_start {
-        let start_idx = tail_cache.partition_point(|b| b.next_offset <= cursor);
+    if !tail_batches.is_empty() && cursor >= tail_start {
+        let start_idx = tail_batches.partition_point(|b| b.next_offset <= cursor);
         let mut add_bytes = 0usize;
         let mut count = 0usize;
-        for batch in tail_cache.iter().skip(start_idx) {
+        for batch in tail_batches.iter().skip(start_idx) {
             if (out.len() + add_bytes > 0)
                 && out.len() + add_bytes + batch.payload.len() > max_bytes
             {
@@ -1043,16 +1236,15 @@ async fn fetch_records(
             add_bytes += batch.payload.len();
             count += 1;
         }
-        // Zero-copy fast path when a single hot batch satisfies the entire fetch.
         if out.is_empty() && count == 1 {
             return Ok(FetchResult {
                 high_watermark,
-                records: tail_cache[start_idx].payload.clone(),
+                records: tail_batches[start_idx].payload.clone(),
             });
         }
         if add_bytes > 0 {
             out.reserve(add_bytes);
-            for batch in tail_cache.iter().skip(start_idx).take(count) {
+            for batch in tail_batches.iter().skip(start_idx).take(count) {
                 out.extend_from_slice(&batch.payload);
             }
         }
@@ -1078,6 +1270,7 @@ pub struct StorageManager {
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
+    singleflight: Arc<S3Singleflight>,
     sync_s3_durability: bool,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
@@ -1096,6 +1289,7 @@ impl StorageManager {
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            singleflight: Arc::new(S3Singleflight::new(32)),
             sync_s3_durability: false,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1139,6 +1333,7 @@ impl StorageManager {
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            singleflight: Arc::new(S3Singleflight::new(32)),
             sync_s3_durability: false,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1339,6 +1534,7 @@ impl StorageManager {
             self.max_tail_cache_bytes,
             Arc::clone(&self.tail_cache_global_bytes),
             Arc::clone(&self.warm_cache_global_bytes),
+            Arc::clone(&self.singleflight),
             self.sync_s3_durability,
         );
         parts[pid] = Some(handle.clone());
