@@ -386,6 +386,7 @@ dependencies = [
  "crc32c",
  "kafka-protocol",
  "thiserror 2.0.24",
+ "zstd",
 ]
 
 [[package]]

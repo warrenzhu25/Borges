@@ -148,6 +148,15 @@ enum Command {
         /// Enable Mode A (Shared-S3 Sync Group-Commit, RPO=0): wait for S3 PUT + MetaStore commit before ACKing Produce.
         #[arg(long, default_value_t = false)]
         sync_s3_acks: bool,
+        /// Optional background Lakehouse compaction + two-phase S3 Streamset GC interval in seconds (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        gc_interval_secs: u64,
+        /// Grace window in seconds after Raft segment pruning before physical S3 Streamset deletion.
+        #[arg(long, default_value_t = 300)]
+        gc_grace_secs: u64,
+        /// Dry-run mode for background S3 Streamset GC (reports eligible objects without deleting).
+        #[arg(long, default_value_t = false)]
+        gc_dry_run: bool,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -278,6 +287,9 @@ async fn async_main() -> Result<()> {
             raft_token,
             controller_addrs,
             sync_s3_acks,
+            gc_interval_secs,
+            gc_grace_secs,
+            gc_dry_run,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
@@ -459,6 +471,24 @@ async fn async_main() -> Result<()> {
                         Arc::clone(&meta),
                         2,
                     )?);
+                    if gc_interval_secs > 0 {
+                        let cluster_for_gc = cluster_store.clone();
+                        let should_run: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                            cluster_for_gc.as_ref().is_none_or(|c| c.is_raft_leader())
+                        });
+                        Arc::clone(&compactor).spawn_background_gc_loop(
+                            Duration::from_secs(gc_interval_secs),
+                            Duration::from_secs(gc_grace_secs),
+                            gc_dry_run,
+                            should_run,
+                        );
+                        tracing::info!(
+                            gc_interval_secs,
+                            gc_grace_secs,
+                            gc_dry_run,
+                            "background Lakehouse compaction + two-phase Streamset GC enabled"
+                        );
+                    }
                     let flush_interval = if sync_s3_acks {
                         Duration::from_millis(25)
                     } else {

@@ -1340,6 +1340,7 @@ async fn serve_raft_rpc_inner(
 pub trait ClusterMeta: MetaStore + Send + Sync {
     fn broker_id(&self) -> i32;
     fn is_local_lease_valid(&self) -> bool;
+    fn is_raft_leader(&self) -> bool;
     fn list_alive_brokers(&self) -> Vec<BrokerInfo>;
     fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta;
 }
@@ -1701,6 +1702,10 @@ impl ClusterMeta for NetworkRaftMetaStore {
 
     fn is_local_lease_valid(&self) -> bool {
         NetworkRaftMetaStore::is_local_lease_valid(self)
+    }
+
+    fn is_raft_leader(&self) -> bool {
+        self.raft.metrics().borrow().current_leader == Some(self.broker_id as NodeId)
     }
 
     fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
@@ -2070,6 +2075,10 @@ impl ClusterMeta for StatelessClusterMetaStore {
 
     fn is_local_lease_valid(&self) -> bool {
         Instant::now() < *self.local_lease_until.read().unwrap()
+    }
+
+    fn is_raft_leader(&self) -> bool {
+        false
     }
 
     fn list_alive_brokers(&self) -> Vec<BrokerInfo> {

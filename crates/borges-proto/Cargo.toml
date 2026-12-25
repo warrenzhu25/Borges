@@ -9,3 +9,4 @@ bytes.workspace = true
 crc32c.workspace = true
 kafka-protocol.workspace = true
 thiserror.workspace = true
+zstd = "0.13"

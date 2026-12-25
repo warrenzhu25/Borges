@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use arrow::array::{
@@ -21,7 +22,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use borges_proto::{DecodedRecord, build_single_record_batch, decode_record_batches};
-use borges_storage::{ColdReader, MetaStore};
+use borges_storage::{ColdReader, GcStats, MetaStore, PruneSegmentEntry, run_streamset_gc_once};
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
@@ -30,7 +31,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 /// Fixed wide-table schema for schema-less Kafka topics in Lakehouse Parquet.
 pub fn topic_table_schema() -> SchemaRef {
@@ -75,6 +76,15 @@ pub struct CompactionReport {
     pub rows_compacted: usize,
     pub parquet_bytes: usize,
     pub object_key: Option<String>,
+}
+
+/// Summary of one automatic Lakehouse compaction + two-phase Streamset GC cycle.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionGcCycleReport {
+    pub topics_scanned: usize,
+    pub rows_compacted: usize,
+    pub segments_pruned: usize,
+    pub gc: GcStats,
 }
 
 /// Runs Parquet compaction on a dedicated `rayon` CPU pool isolated from Tokio.
@@ -229,6 +239,114 @@ impl LakehouseCompactor {
             parquet_bytes: parquet_len,
             object_key: Some(object_key),
         })
+    }
+
+    /// Runs one end-to-end Lakehouse compaction + two-phase safe S3 Streamset GC cycle:
+    /// 1. Compacts all topics with uncommitted Streamsets into Parquet snapshots.
+    /// 2. Phase 1 GC: prunes compacted segment pointers in `MetaStore` (tombstoning only
+    ///    Streamset objects with zero remaining cross-partition references for `now + grace`).
+    /// 3. Phase 2 GC: deletes tombstoned S3 objects whose grace window has elapsed.
+    pub async fn compact_and_gc_cycle(
+        &self,
+        grace_window: Duration,
+        dry_run: bool,
+    ) -> Result<CompactionGcCycleReport> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_millis() as u64);
+        let delete_after_ms = now_ms.saturating_add(grace_window.as_millis() as u64);
+
+        let topics = self.meta.list_topics()?;
+        let mut total_rows = 0usize;
+        let mut prune_entries = Vec::new();
+
+        for (topic, _) in &topics {
+            match self.compact_topic(topic).await {
+                Ok(report) => {
+                    total_rows += report.rows_compacted;
+                    if let Ok(snap) = self.load_snapshot(topic).await {
+                        for (partition, up_to_offset) in snap.committed_kafka_offsets {
+                            if up_to_offset > 0 {
+                                prune_entries.push(PruneSegmentEntry {
+                                    topic: topic.clone(),
+                                    partition,
+                                    up_to_offset,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(topic = %topic, error = %e, "background Lakehouse compaction failed");
+                }
+            }
+        }
+
+        let segments_pruned = if !prune_entries.is_empty() {
+            let meta = Arc::clone(&self.meta);
+            tokio::task::spawn_blocking(move || {
+                meta.prune_segments(&prune_entries, delete_after_ms)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("prune_segments task panicked: {e}"))??
+        } else {
+            0
+        };
+
+        let gc = run_streamset_gc_once(&self.store, &self.meta, now_ms, dry_run).await?;
+
+        Ok(CompactionGcCycleReport {
+            topics_scanned: topics.len(),
+            rows_compacted: total_rows,
+            segments_pruned,
+            gc,
+        })
+    }
+
+    /// Spawns a single-owner background loop that periodically compacts topics to Parquet
+    /// and executes two-phase S3 Streamset GC whenever `should_run()` returns `true`
+    /// (e.g. only on the active Raft leader in a multi-broker cluster).
+    pub fn spawn_background_gc_loop(
+        self: Arc<Self>,
+        interval: Duration,
+        grace_window: Duration,
+        dry_run: bool,
+        should_run: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate t=0 tick so startup completes cleanly before first cycle.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if !should_run() {
+                    continue;
+                }
+                match self.compact_and_gc_cycle(grace_window, dry_run).await {
+                    Ok(r) => {
+                        if r.rows_compacted > 0
+                            || r.segments_pruned > 0
+                            || r.gc.eligible > 0
+                            || r.gc.deleted > 0
+                        {
+                            info!(
+                                topics = r.topics_scanned,
+                                rows_compacted = r.rows_compacted,
+                                segments_pruned = r.segments_pruned,
+                                gc_eligible = r.gc.eligible,
+                                gc_deleted = r.gc.deleted,
+                                dry_run = r.gc.dry_run,
+                                "Lakehouse compaction + two-phase Streamset GC cycle completed"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "background Lakehouse compaction/GC cycle failed");
+                    }
+                }
+            }
+        });
     }
 
     /// Cold Kafka replay: prunes Parquet files by `(partition, min_offset, max_offset)`,

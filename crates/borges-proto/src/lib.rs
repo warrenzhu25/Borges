@@ -215,11 +215,6 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
         }
         let attributes = i16::from_be_bytes(raw[pos + 21..pos + 23].try_into().unwrap());
         let compression = attributes & 0x07;
-        if compression != 0 {
-            return Err(ProtoError::InvalidRecordBatch(format!(
-                "compressed RecordBatch (codec={compression}) not yet supported in decoder"
-            )));
-        }
         let base_timestamp = i64::from_be_bytes(raw[pos + 27..pos + 35].try_into().unwrap());
         let records_count = i32::from_be_bytes(raw[pos + 57..pos + 61].try_into().unwrap());
         if records_count < 0 {
@@ -228,34 +223,52 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
             )));
         }
 
-        let mut rec_pos = pos + RECORD_BATCH_V2_HEADER_LEN;
-        let batch_end = pos + total_len;
+        let body_raw = &raw[pos + RECORD_BATCH_V2_HEADER_LEN..pos + total_len];
+        let decompressed: Vec<u8>;
+        let records_buf: &[u8] = match compression {
+            0 => body_raw,
+            4 => {
+                // Kafka RecordBatch v2 codec 4 = Zstd.
+                decompressed = zstd::stream::decode_all(body_raw).map_err(|e| {
+                    ProtoError::InvalidRecordBatch(format!("zstd decode failed: {e}"))
+                })?;
+                &decompressed
+            }
+            other => {
+                return Err(ProtoError::InvalidRecordBatch(format!(
+                    "compressed RecordBatch (codec={other}) not yet supported in decoder"
+                )));
+            }
+        };
+
+        let mut rec_pos = 0usize;
+        let rec_buf_end = records_buf.len();
         for _ in 0..records_count {
-            let rec_len = read_varint(raw, &mut rec_pos)? as usize;
-            if rec_pos + rec_len > batch_end {
+            let rec_len = read_varint(records_buf, &mut rec_pos)? as usize;
+            if rec_pos + rec_len > rec_buf_end {
                 return Err(ProtoError::InvalidRecordBatch(
                     "truncated record body".into(),
                 ));
             }
             let rec_end = rec_pos + rec_len;
             rec_pos += 1; // attributes
-            let ts_delta = read_varint(raw, &mut rec_pos)?;
-            let offset_delta = read_varint(raw, &mut rec_pos)?;
-            let key_len = read_varint(raw, &mut rec_pos)?;
+            let ts_delta = read_varint(records_buf, &mut rec_pos)?;
+            let offset_delta = read_varint(records_buf, &mut rec_pos)?;
+            let key_len = read_varint(records_buf, &mut rec_pos)?;
             let key = if key_len < 0 {
                 None
             } else {
                 let klen = key_len as usize;
-                let slice = Bytes::copy_from_slice(&raw[rec_pos..rec_pos + klen]);
+                let slice = Bytes::copy_from_slice(&records_buf[rec_pos..rec_pos + klen]);
                 rec_pos += klen;
                 Some(slice)
             };
-            let val_len = read_varint(raw, &mut rec_pos)?;
+            let val_len = read_varint(records_buf, &mut rec_pos)?;
             let value = if val_len < 0 {
                 None
             } else {
                 let vlen = val_len as usize;
-                let slice = Bytes::copy_from_slice(&raw[rec_pos..rec_pos + vlen]);
+                let slice = Bytes::copy_from_slice(&records_buf[rec_pos..rec_pos + vlen]);
                 Some(slice)
             };
             rec_pos = rec_end; // skip headers
@@ -266,7 +279,7 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
                 value,
             });
         }
-        pos = batch_end;
+        pos += total_len;
     }
 
     Ok(out)

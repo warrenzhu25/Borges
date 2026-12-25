@@ -778,7 +778,15 @@ async fn fetch_records(
             selected.push((seg, cache_key, cached));
         }
 
-        if !selected.is_empty() {
+        if selected.is_empty() {
+            // Segment metadata was pruned after Parquet compaction -> fall back to cold Parquet.
+            if cursor < high_watermark {
+                need_cold_fallback = true;
+            }
+        } else if selected[0].0.base_offset > cursor {
+            // Earlier offsets before the first surviving Streamset were pruned to Parquet.
+            need_cold_fallback = true;
+        } else {
             // Fast path: single warm segment already in cache and no hot tail data needed -> zero-copy!
             if selected.len() == 1
                 && let Some(cached) = selected[0].2.clone()

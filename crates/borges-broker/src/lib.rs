@@ -2002,4 +2002,167 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn multi_broker_find_coordinator_and_not_coordinator_fencing() -> Result<()> {
+        use borges_storage::{
+            BrokerInfo, ClusterMeta, MetaError, MetaStore, PartitionMeta, SegmentCommit,
+        };
+
+        struct StaticClusterMeta {
+            id: i32,
+            brokers: Vec<BrokerInfo>,
+        }
+        impl MetaStore for StaticClusterMeta {
+            fn create_topic(&self, _: &str, _: i32) -> Result<bool> {
+                Ok(true)
+            }
+            fn list_topics(&self) -> Result<Vec<(String, i32)>> {
+                Ok(vec![])
+            }
+            fn acquire_partition_lease(&self, _: &str, _: i32) -> Result<PartitionMeta> {
+                Ok(PartitionMeta::default())
+            }
+            fn get_partition_meta(&self, _: &str, _: i32) -> Result<PartitionMeta> {
+                Ok(PartitionMeta::default())
+            }
+            fn commit_streamset(&self, _: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
+                Ok(())
+            }
+            fn next_streamset_id(&self) -> Result<u64> {
+                Ok(1)
+            }
+            fn commit_consumer_offset(&self, _: &str, _: &str, _: i32, _: i64) -> Result<()> {
+                Ok(())
+            }
+            fn fetch_consumer_offset(&self, _: &str, _: &str, _: i32) -> Result<Option<i64>> {
+                Ok(Some(42))
+            }
+        }
+        impl ClusterMeta for StaticClusterMeta {
+            fn broker_id(&self) -> i32 {
+                self.id
+            }
+            fn is_local_lease_valid(&self) -> bool {
+                true
+            }
+            fn is_raft_leader(&self) -> bool {
+                self.id == 1
+            }
+            fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
+                self.brokers.clone()
+            }
+            fn partition_meta(&self, _: &str, _: i32) -> PartitionMeta {
+                PartitionMeta::default()
+            }
+        }
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await?;
+        let l2 = TcpListener::bind("127.0.0.1:0").await?;
+        let a1 = l1.local_addr()?;
+        let a2 = l2.local_addr()?;
+
+        let alive = vec![
+            BrokerInfo {
+                broker_id: 1,
+                incarnation_id: 1,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: a1.port() as i32,
+                raft_addr: String::new(),
+                alive: true,
+            },
+            BrokerInfo {
+                broker_id: 2,
+                incarnation_id: 1,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: a2.port() as i32,
+                raft_addr: String::new(),
+                alive: true,
+            },
+        ];
+
+        let root = std::env::temp_dir().join(format!(
+            "borges-cg-fence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+
+        let c1: Arc<dyn ClusterMeta> = Arc::new(StaticClusterMeta {
+            id: 1,
+            brokers: alive.clone(),
+        });
+        let c2: Arc<dyn ClusterMeta> = Arc::new(StaticClusterMeta {
+            id: 2,
+            brokers: alive,
+        });
+
+        let b1 = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: a1,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: a1.port() as i32,
+            },
+            StorageManager::new(WalBackend::open(root.join("b1.wal"), WalMode::Null)?),
+        )
+        .with_cluster(c1);
+        let b2 = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: a2,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: a2.port() as i32,
+            },
+            StorageManager::new(WalBackend::open(root.join("b2.wal"), WalMode::Null)?),
+        )
+        .with_cluster(c2);
+
+        let t1 = tokio::spawn(b1.serve(l1));
+        let t2 = tokio::spawn(b2.serve(l2));
+
+        let mut s1 = TcpStream::connect(a1).await?;
+        let mut s2 = TcpStream::connect(a2).await?;
+
+        // Both brokers MUST agree on the exact same Rendezvous coordinator for "orders-group".
+        let fc_req = FindCoordinatorRequest::default()
+            .with_key(StrBytes::from_static_str("orders-group"))
+            .with_key_type(0);
+        let r1: FindCoordinatorResponse =
+            round_trip(&mut s1, ApiKey::FindCoordinator, 3, 1, &fc_req).await?;
+        let r2: FindCoordinatorResponse =
+            round_trip(&mut s2, ApiKey::FindCoordinator, 3, 2, &fc_req).await?;
+        assert_eq!(r1.error_code, 0);
+        assert_eq!(r2.error_code, 0);
+        assert_eq!(r1.node_id, r2.node_id);
+        assert_eq!(r1.port, r2.port);
+
+        let (owner_stream, non_owner_stream) = if r1.node_id.0 == 1 {
+            (&mut s1, &mut s2)
+        } else {
+            (&mut s2, &mut s1)
+        };
+
+        // Non-owner MUST reject JoinGroup with NOT_COORDINATOR (16).
+        let join_req = JoinGroupRequest::default()
+            .with_group_id(kafka_protocol::messages::GroupId(
+                StrBytes::from_static_str("orders-group"),
+            ))
+            .with_protocol_type(StrBytes::from_static_str("consumer"));
+        let j_non: JoinGroupResponse =
+            round_trip(non_owner_stream, ApiKey::JoinGroup, 5, 3, &join_req).await?;
+        assert_eq!(
+            j_non.error_code, 16,
+            "non-owner must return NOT_COORDINATOR"
+        );
+
+        // Owner MUST accept JoinGroup with error_code == 0.
+        let j_own: JoinGroupResponse =
+            round_trip(owner_stream, ApiKey::JoinGroup, 5, 4, &join_req).await?;
+        assert_eq!(j_own.error_code, 0, "owner must accept JoinGroup");
+
+        t1.abort();
+        t2.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
