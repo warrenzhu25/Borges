@@ -782,4 +782,84 @@ mod tests {
             assert!(decode_record_batches(&frame).is_err());
         }
     }
+
+    #[test]
+    fn recompress_framing_header_and_meta_boundary_mutant_killers() {
+        // 1. `recompress_record_batch` across all 5 codecs + short/invalid rejection.
+        let src = build_single_record_batch(10, b"rk", b"recompress-value-payload-0123456789");
+        for target_codec in 0i16..=4 {
+            let recompressed = recompress_record_batch(&src, target_codec).unwrap();
+            let meta = inspect_record_batch_meta(&recompressed).unwrap();
+            assert_eq!(meta.compression, target_codec);
+            let recs = decode_record_batches(&recompressed).unwrap();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].offset, 10);
+            assert_eq!(recs[0].key.as_deref(), Some(b"rk".as_slice()));
+            assert_eq!(
+                recs[0].value.as_deref(),
+                Some(b"recompress-value-payload-0123456789".as_slice())
+            );
+        }
+        assert!(recompress_record_batch(&src[..60], 1).is_err());
+        assert!(recompress_record_batch(&src, 5).is_err());
+
+        // 2. `inspect_record_batch_meta` short input returns Err; idempotent batch returns exact fields.
+        assert!(inspect_record_batch_meta(&src[..60]).is_err());
+        let idem = build_idempotent_record_batch(7, b"ik", b"iv", 99, 3, 12, 0);
+        let idem_meta = inspect_record_batch_meta(&idem).unwrap();
+        assert_eq!(idem_meta.producer_id, 99);
+        assert_eq!(idem_meta.producer_epoch, 3);
+        assert_eq!(idem_meta.base_sequence, 12);
+        assert_eq!(record_batch_base_offset(&idem), Some(7));
+        assert_eq!(record_batch_base_offset(&idem[..7]), None);
+
+        // 3. `try_split_frame` and `try_split_frame_bounded` boundary & negative-length guards.
+        let mut wire = BytesMut::new();
+        assert_eq!(try_split_frame(&mut wire), None);
+        wire.put_slice(&[0, 0]);
+        assert_eq!(try_split_frame(&mut wire), None);
+        wire.clear();
+        wire.put_i32(4);
+        wire.put_slice(b"ab");
+        assert_eq!(try_split_frame(&mut wire), None);
+        wire.put_slice(b"cd");
+        wire.put_i32(3);
+        wire.put_slice(b"xyz");
+        assert_eq!(
+            try_split_frame_bounded(&mut wire, 4).unwrap(),
+            Some(Bytes::from_static(b"abcd"))
+        );
+        assert_eq!(try_split_frame(&mut wire), Some(Bytes::from_static(b"xyz")));
+        // Oversized frame rejected (> max_frame_bytes)
+        let mut oversized = BytesMut::new();
+        oversized.put_i32(5);
+        oversized.put_slice(b"12345");
+        assert!(try_split_frame_bounded(&mut oversized, 4).is_err());
+        // Negative frame length rejected
+        let mut neg = BytesMut::new();
+        neg.put_i32(-1);
+        assert!(try_split_frame_bounded(&mut neg, 1024).is_err());
+
+        // 4. `decode_request_header` (truncated, ApiVersions v3 -> header v1)
+        //    and `encode_response`.
+        let mut short_req = Bytes::from_static(&[0, 1]);
+        assert!(decode_request_header(&mut short_req).is_err());
+        let mut req_buf = BytesMut::new();
+        let mut hdr = kafka_protocol::messages::RequestHeader::default();
+        hdr.request_api_key = kafka_protocol::messages::ApiKey::ApiVersions as i16;
+        hdr.request_api_version = 3;
+        hdr.correlation_id = 77;
+        hdr.encode(&mut req_buf, 2).unwrap();
+        let mut req_bytes = req_buf.freeze();
+        let (api_key, decoded_hdr) = decode_request_header(&mut req_bytes).unwrap();
+        assert_eq!(api_key, kafka_protocol::messages::ApiKey::ApiVersions);
+        assert_eq!(decoded_hdr.request_api_version, 3);
+        assert_eq!(decoded_hdr.correlation_id, 77);
+
+        let resp_body = kafka_protocol::messages::ApiVersionsResponse::default();
+        let encoded = encode_response(77, 0, &resp_body).unwrap();
+        assert!(encoded.len() > 4);
+        let declared_len = i32::from_be_bytes(encoded[0..4].try_into().unwrap()) as usize;
+        assert_eq!(declared_len + 4, encoded.len());
+    }
 }

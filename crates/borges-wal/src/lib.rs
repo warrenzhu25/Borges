@@ -1165,4 +1165,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn wal_recovery_handles_sector_padding_generation_wrap_and_exact_eof() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("borges-wal-mutant-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let p1 = b"first-sector-frame";
+        let p2 = b"second-sector-frame";
+        let p3 = b"stale-old-generation";
+
+        // 1. O_DIRECT sector-padded layout: frame 1 at offset 0 (gen=2), zero-padded to 4096,
+        //    frame 2 at offset 4096 (gen=2), followed immediately by stale frame 3 (gen=1).
+        let mut buf = AlignedBuf::with_capacity(AlignedBuf::ALIGN * 2);
+        append_wal_frame(&mut buf, 2, p1);
+        buf.pad_to_sector();
+        assert_eq!(buf.len(), AlignedBuf::ALIGN);
+        append_wal_frame(&mut buf, 2, p2);
+        let exact_eof_len = buf.len();
+        append_wal_frame(&mut buf, 1, p3);
+
+        let path = dir.join("sector_and_gen.wal");
+        std::fs::write(&path, buf.as_slice())?;
+        let recovered = recover_wal_frames(&path)?;
+        assert_eq!(
+            recovered,
+            vec![Bytes::from_static(p1), Bytes::from_static(p2)],
+            "must skip 4KiB zero-pad to frame 2 and stop cleanly at stale generation=1"
+        );
+
+        // 2. Exact EOF boundary: `end == data.len()` MUST recover both frames;
+        //    1 byte shorter (`end > data.len()`) MUST drop frame 2 cleanly.
+        let exact_path = dir.join("exact_eof.wal");
+        std::fs::write(&exact_path, &buf.as_slice()[..exact_eof_len])?;
+        assert_eq!(
+            recover_wal_frames(&exact_path)?,
+            vec![Bytes::from_static(p1), Bytes::from_static(p2)]
+        );
+        std::fs::write(&exact_path, &buf.as_slice()[..exact_eof_len - 1])?;
+        assert_eq!(
+            recover_wal_frames(&exact_path)?,
+            vec![Bytes::from_static(p1)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
