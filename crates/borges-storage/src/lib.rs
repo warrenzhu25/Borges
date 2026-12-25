@@ -256,6 +256,26 @@ impl S3Singleflight {
                     .unwrap_or(Err(SingleflightErr::Other("singleflight dropped".into())))
             }
             Role::Leader(tx) => {
+                // RAII guard ensures `key` is ALWAYS removed from `in_flight` even if this
+                // leader future is cancelled/dropped mid-await (e.g. client disconnect) or panics,
+                // preventing permanent singleflight poisoning.
+                struct InFlightGuard<'a> {
+                    map: &'a std::sync::Mutex<HashMap<WarmCacheKey, SingleflightRx>>,
+                    key: Option<WarmCacheKey>,
+                }
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(k) = self.key.take()
+                            && let Ok(mut g) = self.map.lock()
+                        {
+                            g.remove(&k);
+                        }
+                    }
+                }
+                let mut guard = InFlightGuard {
+                    map: &self.in_flight,
+                    key: Some(key.clone()),
+                };
                 let res = {
                     let _permit =
                         self.sem.acquire().await.map_err(|_| {
@@ -269,9 +289,9 @@ impl S3Singleflight {
                         Err(e) => Err(SingleflightErr::Other(e.to_string())),
                     }
                 };
-                {
+                if let Some(k) = guard.key.take() {
                     let mut g = self.in_flight.lock().unwrap();
-                    g.remove(&key);
+                    g.remove(&k);
                 }
                 let _ = tx.send(Some(res.clone()));
                 res
@@ -1603,5 +1623,119 @@ impl StorageManager {
             let _ = self.flush_streamsets().await?;
         }
         Ok(replayed)
+    }
+}
+
+#[cfg(test)]
+mod singleflight_tests {
+    use super::*;
+    use crate::chaos::{ChaosConfig, ChaosObjectStore};
+    use object_store::PutPayload;
+    use object_store::memory::InMemory;
+
+    /// Regression test for the Leader-Cancellation Poisoning bug:
+    /// When a `S3Singleflight` leader future is cancelled/dropped mid-await (e.g. client
+    /// TCP disconnect during a slow S3 GET), waiting followers MUST wake up cleanly (never
+    /// hang) and the `in_flight` map MUST NOT remain permanently poisoned for subsequent reads.
+    #[tokio::test]
+    async fn s3_singleflight_leader_cancellation_never_poisons_map_or_hangs_followers() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = ObjectPath::from("streamsets/sf-cancel.bst");
+        mem.put(&path, PutPayload::from_static(b"0123456789abcdef"))
+            .await
+            .unwrap();
+
+        let chaos = Arc::new(ChaosObjectStore::new(
+            mem,
+            ChaosConfig {
+                seed: 1,
+                put_fail_pct: 0,
+                get_fail_pct: 0,
+                max_delay_ms: 0,
+            },
+        ));
+        // Hold GETs for 500ms so Leader stays suspended while Followers attach.
+        chaos.set_hung_delay_ms(500);
+        let store: Arc<dyn ObjectStore> = chaos.clone();
+        let sf = Arc::new(S3Singleflight::new(8));
+        let key: WarmCacheKey = ("streamsets/sf-cancel.bst".into(), 0, 16);
+
+        // 1. Spawn Leader and let it enter `store.get_range(...)`.
+        let sf_l = Arc::clone(&sf);
+        let st_l = Arc::clone(&store);
+        let k_l = key.clone();
+        let leader = tokio::spawn(async move { sf_l.get_range_dedup(&st_l, k_l).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2. Spawn 3 Followers attaching to the in-flight watch channel.
+        let mut followers = Vec::new();
+        for _ in 0..3 {
+            let sf_f = Arc::clone(&sf);
+            let st_f = Arc::clone(&store);
+            let k_f = key.clone();
+            followers.push(tokio::spawn(async move {
+                sf_f.get_range_dedup(&st_f, k_f).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 3. Cancel/abort the Leader mid-await!
+        leader.abort();
+        let _ = leader.await;
+
+        // 4. All 3 Followers MUST wake up promptly (well before 500ms) instead of hanging.
+        for f in followers {
+            let res = tokio::time::timeout(Duration::from_millis(200), f)
+                .await
+                .expect("follower hung after singleflight leader cancellation")
+                .unwrap();
+            assert!(
+                res.is_err(),
+                "cancelled leader should propagate error to followers"
+            );
+        }
+
+        // 5. Clear delay and retry: map MUST NOT be poisoned; fresh read MUST succeed!
+        chaos.set_hung_delay_ms(0);
+        let recovered = sf
+            .get_range_dedup(&store, key)
+            .await
+            .expect("singleflight key was permanently poisoned after leader cancellation!");
+        assert_eq!(recovered, Bytes::from_static(b"0123456789abcdef"));
+    }
+
+    /// Verifies transient S3 GET errors propagate to coalesced callers without leaving
+    /// stale entries in `S3Singleflight`.
+    #[tokio::test]
+    async fn s3_singleflight_transient_error_does_not_poison_future_reads() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = ObjectPath::from("streamsets/sf-err.bst");
+        mem.put(&path, PutPayload::from_static(b"healthy-payload!"))
+            .await
+            .unwrap();
+
+        let chaos = Arc::new(ChaosObjectStore::new(
+            mem,
+            ChaosConfig {
+                seed: 2,
+                put_fail_pct: 0,
+                get_fail_pct: 0,
+                max_delay_ms: 0,
+            },
+        ));
+        chaos.set_partitioned(true);
+        let store: Arc<dyn ObjectStore> = chaos.clone();
+        let sf = Arc::new(S3Singleflight::new(4));
+        let key: WarmCacheKey = ("streamsets/sf-err.bst".into(), 0, 16);
+
+        let err = sf.get_range_dedup(&store, key.clone()).await;
+        assert!(err.is_err());
+
+        chaos.set_partitioned(false);
+        let ok = sf
+            .get_range_dedup(&store, key)
+            .await
+            .expect("transient error must not poison singleflight");
+        assert_eq!(ok, Bytes::from_static(b"healthy-payload!"));
     }
 }

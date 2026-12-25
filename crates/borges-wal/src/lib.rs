@@ -616,7 +616,12 @@ pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
             }
             _ => {}
         }
-        let end = pos + WAL_FRAME_HEADER_LEN + len;
+        let Some(end) = pos
+            .checked_add(WAL_FRAME_HEADER_LEN)
+            .and_then(|x| x.checked_add(len))
+        else {
+            break;
+        };
         if end > data.len() {
             // Torn write at tail: stop cleanly.
             break;
@@ -1080,6 +1085,82 @@ mod tests {
         assert_eq!(recovered.len(), 2);
         assert_eq!(recovered[0], Bytes::from_static(b"batch-one"));
         assert_eq!(recovered[1], Bytes::from_static(b"batch-two"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Exhaustive Mode B WAL byte-prefix truncation & single-byte corruption sweep:
+    ///   1. Truncates a 6-record WAL at EVERY byte offset `0..file_len`, asserting recovery
+    ///      never panics and always yields an exact, uncorrupted prefix `0..k`.
+    ///   2. Flips a byte at every header/CRC/payload position in frame 3, asserting recovery
+    ///      stops cleanly at frames `0..3` without returning corrupted bytes.
+    #[tokio::test]
+    async fn wal_exhaustive_byte_prefix_truncation_and_single_byte_corruption() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("borges-wal-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let orig_path = dir.join("orig.wal");
+        let payloads: Vec<Bytes> = (0..6)
+            .map(|i| Bytes::from(format!("borges-wal-record-{i:02}-payload-data")))
+            .collect();
+        {
+            let wal = WalBackend::open(&orig_path, WalMode::Pwritev)?;
+            for p in &payloads {
+                wal.append(p.clone()).await?;
+            }
+        }
+        let full_bytes = std::fs::read(&orig_path)?;
+        assert_eq!(recover_wal_frames(&orig_path)?, payloads);
+
+        // Trim pre-allocated trailing zero-padding so we test EVERY byte boundary across
+        // all 6 written frames (headers, CRCs, payloads, and sector boundaries).
+        let active_end = full_bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| (i + 1 + WAL_FRAME_HEADER_LEN).min(full_bytes.len()));
+
+        // 1. Every single byte-prefix truncation `0..=active_end`.
+        let trunc_path = dir.join("trunc.wal");
+        let mut max_prefix_seen = 0usize;
+        for cut in 0..=active_end {
+            std::fs::write(&trunc_path, &full_bytes[..cut])?;
+            let rec = recover_wal_frames(&trunc_path)?;
+            assert!(
+                rec.len() <= payloads.len(),
+                "cut={cut}: recovered more records than written"
+            );
+            assert_eq!(
+                rec.as_slice(),
+                &payloads[..rec.len()],
+                "cut={cut}: recovered frames must be an exact uncorrupted prefix"
+            );
+            max_prefix_seen = max_prefix_seen.max(rec.len());
+        }
+        assert_eq!(max_prefix_seen, payloads.len());
+
+        // 2. Single-byte bitflip across every byte of frame index 3 (header, CRC, and payload).
+        // Locate frame 3's start by scanning for the 4th WAL_FRAME_MAGIC occurrence.
+        let magic_le = WAL_FRAME_MAGIC.to_le_bytes();
+        let frame_starts: Vec<usize> = full_bytes[..active_end]
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == magic_le).then_some(i))
+            .collect();
+        assert_eq!(frame_starts.len(), payloads.len());
+        let frame3_start = frame_starts[3];
+        let frame3_end = frame3_start + WAL_FRAME_HEADER_LEN + payloads[3].len();
+        let corrupt_path = dir.join("corrupt.wal");
+        for pos in frame3_start..frame3_end {
+            let mut mutated = full_bytes[..active_end].to_vec();
+            mutated[pos] ^= 0x5A;
+            std::fs::write(&corrupt_path, &mutated)?;
+            let rec = recover_wal_frames(&corrupt_path)?;
+            assert_eq!(
+                rec.as_slice(),
+                &payloads[..3],
+                "corrupt byte at pos={pos} (frame 3) must stop cleanly at prefix 0..3"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -167,6 +167,23 @@ Borges 当前有 6 个核心状态机：`MetaStateData`（Raft 账本）、`Part
 
 ---
 
-## 六、后续演进路线
+## 六、Wave 3 实战战果：Layer 2 全量矩阵、WAL 逐字节崩溃与 Singleflight 取消竞态
 
-- **Wave 3（P2）**：落地 **Layer 2 拆分全量矩阵**（存储跨层边界读 + 逻辑记录流等价校验 + 协议/安全/Drain 矩阵），以及 **Mode B WAL 逐字节截断损坏恢复测试** 与 **`S3Singleflight` Leader 取消竞态测试**。
+Wave 3 落地后，全仓测试从 40 项增长至 **52 项**（`cargo clippy --all-targets -- -D warnings` 0 警告，全部秒级通过），并且**又抓出了 1 个真实的生产级高危 Bug**：
+
+1. **真实生产 Bug #4：`S3Singleflight` Leader 取消导致冷读永久投毒（`crates/borges-storage/src/lib.rs`）**
+   - **隐患**：当多个 Consumer 同时冷读同一个 S3 Segment 时，`S3Singleflight` 会选出第一个请求当 Leader 去发 S3 GET，其他请求当 Follower 挂在 `watch` 通道上等待。老代码把 `in_flight.remove(&key)` 写在 `store.get_range().await` 之后——如果 Leader 对应的客户端在 S3 GET 半途断开 TCP 连接导致 Future 被取消（Drop），`remove` 永远不会执行，`key` 会永久滞留在 `in_flight` 表里，后续所有对该 Segment 的冷读请求都会变成 Follower 收到已关闭通道错误，**直到重启 Broker 才能恢复**！
+   - **修复**：为 Leader 引入 RAII `InFlightGuard` 守卫（在 `Drop` 里自动清理 `in_flight`），并新增 `s3_singleflight_leader_cancellation_never_poisons_map_or_hangs_followers` 与 `s3_singleflight_transient_error_does_not_poison_future_reads` 回归测试，验证 Leader 被中途取消后所有 Follower 在 200ms 内立刻唤醒、且后续冷读正常恢复。
+
+2. **Mode B WAL 逐字节截断与单字节损坏崩溃恢复（`crates/borges-wal/src/lib.rs`）**
+   - 新增 `wal_exhaustive_byte_prefix_truncation_and_single_byte_corruption`：写入 6 条真实 WAL 帧后，在活跃区间的**每一个字节边界**做前缀截断，并对第 3 帧的 Header、CRC 和 Payload **逐字节翻转比特**，验证 `recover_wal_frames` 永不 Panic、永远返回精确无损前缀 `0..k`；同时为长度偏移加法补齐 `checked_add` 溢出防护。
+
+3. **Layer 2 拆分全量矩阵（`crates/borges-broker/src/lib.rs`）**
+   - **Layer 2A 存储跨层与 5 编解码矩阵**（`layer2a_storage_write_mode_codec_and_cross_tier_fetch_position_matrix`）：覆盖 Mode A Sync S3 / Mode B Local WAL × 全部 5 种压缩算法（None / Gzip / Snappy / Lz4 / Zstd）× 6 种读取位置（`InTail`、`ColdS3Streamset`、`WarmCacheHit`、横跨 S3 与热缓存的 `CrossTierStraddle`、`AtHwm`、`BeyondHwm`），用逻辑记录流等价校验 `offset`、`timestamp`、以及 `None` 墓碑与 `Some(b"")` 空字节的严格区分。
+   - **Layer 2B 协议安全与 Admin ACL 矩阵**（`layer2b_protocol_admin_acl_matrix_enforces_cluster_authorization`）：校验普通 SASL 用户调用 `CreateTopics`、`CreatePartitions`、`DeleteTopics` 全部返回 `31 CLUSTER_AUTHORIZATION_FAILED`，而 Admin 用户全部返回 `0`。
+
+---
+
+## 七、总结
+
+至此，三方红队评审定下的 **Wave 1（真实 FSM 有界模型检测 + 5 缺陷变异测试）→ Wave 2（Ordered-History Oracle + 跨组件统一逻辑时钟真确定性同步 DST + `ddmin` 缩减）→ Wave 3（Layer 2 存储/ACL 矩阵 + Mode B WAL 逐字节崩溃 + `S3Singleflight` 取消竞态）** 三大里程碑已全部落地并接入 CI，累计在落地过程中直接暴露并修复了 **4 个真实的生产级隐藏 Bug**（Raft 副本 `HashMap` 脑裂、`RedbRaftStateMachine` 重启丢 `topic_ids`、驱逐窗口后段重叠、`S3Singleflight` 取消永久投毒）。

@@ -183,6 +183,60 @@ pub fn encode_response_with_capacity<R: Encodable + HeaderVersion>(
     Ok(out.freeze())
 }
 
+/// Recompresses an uncompressed v2 Kafka `RecordBatch` using `codec`
+/// (`0 = none, 1 = gzip, 2 = snappy, 3 = lz4, 4 = zstd`), updating `attributes`,
+/// `batchLength`, and CRC32C while preserving timestamps and producer metadata.
+pub fn recompress_record_batch(raw: &[u8], codec: i16) -> Result<Bytes, ProtoError> {
+    use std::io::Write;
+    if raw.len() < 61 {
+        return Err(ProtoError::Encode("record batch too short".into()));
+    }
+    if codec == 0 {
+        return Ok(Bytes::copy_from_slice(raw));
+    }
+    let raw_records = &raw[61..];
+    let compressed: Vec<u8> = match codec & 0x07 {
+        1 => {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(raw_records)
+                .map_err(|e| ProtoError::Encode(e.to_string()))?;
+            enc.finish()
+                .map_err(|e| ProtoError::Encode(e.to_string()))?
+        }
+        2 => snap::raw::Encoder::new()
+            .compress_vec(raw_records)
+            .map_err(|e| ProtoError::Encode(e.to_string()))?,
+        3 => {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            enc.write_all(raw_records)
+                .map_err(|e| ProtoError::Encode(e.to_string()))?;
+            enc.finish()
+                .map_err(|e| ProtoError::Encode(e.to_string()))?
+        }
+        4 => zstd::stream::encode_all(raw_records, 1)
+            .map_err(|e| ProtoError::Encode(e.to_string()))?,
+        other => {
+            return Err(ProtoError::Encode(format!("unsupported codec {other}")));
+        }
+    };
+    let mut crc_body = BytesMut::with_capacity(40 + compressed.len());
+    let orig_attr = i16::from_be_bytes([raw[21], raw[22]]);
+    let new_attr = (orig_attr & !0x07) | (codec & 0x07);
+    crc_body.put_i16(new_attr);
+    crc_body.put_slice(&raw[23..61]);
+    crc_body.put_slice(&compressed);
+
+    let crc = crc32c::crc32c(&crc_body);
+    let batch_len = (4 + 1 + 4 + crc_body.len()) as i32;
+    let mut out = BytesMut::with_capacity(12 + batch_len as usize);
+    out.put_slice(&raw[0..8]); // baseOffset
+    out.put_i32(batch_len);
+    out.put_slice(&raw[12..17]); // partitionLeaderEpoch + magic
+    out.put_u32(crc);
+    out.put_slice(&crc_body);
+    Ok(out.freeze())
+}
+
 /// Builds a minimal valid `RecordBatch` v2 containing a single uncompressed record
 /// (useful for tests and built-in benchmarks).
 pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> Bytes {

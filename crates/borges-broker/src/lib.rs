@@ -3680,4 +3680,280 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+
+    /// Layer 2A: Exhaustive Storage Cross-Tier & 5-Codec Logical-Record Matrix.
+    ///
+    /// Covers `write_mode(2: Mode A Sync S3, Mode B Async WAL) × codec(5: None, Gzip, Snappy,
+    /// Lz4, Zstd) × fetch_position(InTail, ColdS3Streamset, WarmCacheHit, CrossTierStraddle,
+    /// AtHwm, BeyondHwm)` using logical record-stream equivalence (`offset, timestamp, key,
+    /// value` — including `None` tombstone vs `Some(b"")` empty value).
+    #[tokio::test]
+    async fn layer2a_storage_write_mode_codec_and_cross_tier_fetch_position_matrix() -> Result<()> {
+        let codecs: [(&str, i16); 5] = [
+            ("none", 0),
+            ("gzip", 1),
+            ("snappy", 2),
+            ("lz4", 3),
+            ("zstd", 4),
+        ];
+
+        for sync_s3_acks in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "borges-l2a-{sync_s3_acks}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            let obj_dir = root.join("obj");
+            std::fs::create_dir_all(&obj_dir)?;
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(&obj_dir)?,
+            );
+            let meta: Arc<dyn borges_storage::MetaStore> =
+                Arc::new(borges_storage::RedbMetaStore::open(root.join("meta.redb"))?);
+            let wal_mode = if sync_s3_acks {
+                WalMode::Null
+            } else {
+                WalMode::Pwritev
+            };
+            let storage = StorageManager::with_shared_storage(
+                WalBackend::open(root.join("b.wal"), wal_mode)?,
+                Arc::clone(&store),
+                Arc::clone(&meta),
+                1024 * 1024,
+                std::time::Duration::from_secs(60),
+            )
+            .with_sync_s3_durability(sync_s3_acks);
+
+            for (cname, codec_attr) in codecs {
+                let topic = format!("l2a-{cname}");
+                meta.create_topic(&topic, 1)?;
+                let h = storage.get_or_create_partition(&topic, 0).await.unwrap();
+
+                // Write 4 batches covering normal, null key, tombstone (None), and empty (Some("")).
+                let mut expected = Vec::new();
+                for i in 0..4i64 {
+                    let ts = 1_710_000_000_000 + i * 100;
+                    let k_str = format!("k-{cname}-{i}");
+                    let v_str = format!("v-{cname}-{i}");
+                    let (k_opt, v_opt): (Option<&[u8]>, Option<&[u8]>) = match i {
+                        0 => (None, Some(v_str.as_bytes())),
+                        1 => (Some(k_str.as_bytes()), None),
+                        2 => (Some(b""), Some(b"")),
+                        _ => (Some(k_str.as_bytes()), Some(v_str.as_bytes())),
+                    };
+                    let raw = borges_proto::build_single_record_batch_full(0, ts, k_opt, v_opt);
+                    let batch = borges_proto::recompress_record_batch(&raw, codec_attr)?;
+                    let res = h.produce(batch).await?;
+                    assert_eq!(res.base_offset, i);
+                    expected.push((
+                        i,
+                        ts,
+                        k_opt.map(Bytes::copy_from_slice),
+                        v_opt.map(Bytes::copy_from_slice),
+                    ));
+                }
+
+                // 1. InTail read.
+                let tail_res = h.fetch(0, 4 * 1024 * 1024).await?;
+                let tail_decoded: Vec<_> = borges_proto::decode_record_batches(&tail_res.records)?
+                    .into_iter()
+                    .map(|r| (r.offset, r.timestamp, r.key, r.value))
+                    .collect();
+                assert_eq!(
+                    tail_decoded, expected,
+                    "InTail mismatch (sync_s3={sync_s3_acks}, codec={cname})"
+                );
+
+                // Flush first 4 records to S3, then write 2 more hot records so offsets 0..4 are
+                // in S3 and offsets 4..6 are hot — enabling a CrossTierStraddle fetch!
+                storage.flush_streamsets().await?;
+
+                // Fresh cold broker (empty TailCache) reads offsets 0..4 from Cold S3 Streamset,
+                // then again from WarmSegmentCache!
+                let cold_storage = StorageManager::with_shared_storage(
+                    WalBackend::open(root.join(format!("cold-{cname}.wal")), WalMode::Null)?,
+                    Arc::clone(&store),
+                    Arc::clone(&meta),
+                    1024 * 1024,
+                    std::time::Duration::from_secs(60),
+                );
+                let cold_h = cold_storage
+                    .get_or_create_partition(&topic, 0)
+                    .await
+                    .unwrap();
+
+                // 2. Cold S3 Streamset read.
+                let cold_res = cold_h.fetch(0, 4 * 1024 * 1024).await?;
+                let cold_decoded: Vec<_> = borges_proto::decode_record_batches(&cold_res.records)?
+                    .into_iter()
+                    .map(|r| (r.offset, r.timestamp, r.key, r.value))
+                    .collect();
+                assert_eq!(
+                    cold_decoded, expected,
+                    "ColdS3 mismatch (sync_s3={sync_s3_acks}, codec={cname})"
+                );
+
+                // 3. WarmSegmentCache hit (second read on same handle).
+                let warm_res = cold_h.fetch(0, 4 * 1024 * 1024).await?;
+                let warm_decoded: Vec<_> = borges_proto::decode_record_batches(&warm_res.records)?
+                    .into_iter()
+                    .map(|r| (r.offset, r.timestamp, r.key, r.value))
+                    .collect();
+                assert_eq!(
+                    warm_decoded, expected,
+                    "WarmCache mismatch (sync_s3={sync_s3_acks}, codec={cname})"
+                );
+
+                // 4. CrossTierStraddle: write 2 fresh hot batches onto `cold_h` (offsets 4..6)
+                // and fetch from offset 2 (straddling S3/Warm 2..4 + TailCache 4..6)!
+                for i in 4..6i64 {
+                    let ts = 1_710_000_000_000 + i * 100;
+                    let k = format!("k-{cname}-{i}");
+                    let v = format!("v-{cname}-{i}");
+                    let raw = borges_proto::build_single_record_batch_full(
+                        0,
+                        ts,
+                        Some(k.as_bytes()),
+                        Some(v.as_bytes()),
+                    );
+                    let batch = borges_proto::recompress_record_batch(&raw, codec_attr)?;
+                    let res = cold_h.produce(batch).await?;
+                    assert_eq!(res.base_offset, i);
+                    expected.push((
+                        i,
+                        ts,
+                        Some(Bytes::from(k.into_bytes())),
+                        Some(Bytes::from(v.into_bytes())),
+                    ));
+                }
+                let straddle_res = cold_h.fetch(2, 4 * 1024 * 1024).await?;
+                let straddle_all: Vec<_> =
+                    borges_proto::decode_record_batches(&straddle_res.records)?
+                        .into_iter()
+                        .map(|r| (r.offset, r.timestamp, r.key, r.value))
+                        .collect();
+                // Per Kafka Fetch contract, cold segment reads may include earlier batches from
+                // the same Streamset segment (`< fetch_offset`); clients filter `offset >= 2`.
+                let straddle_filtered: Vec<_> = straddle_all
+                    .into_iter()
+                    .filter(|(off, _, _, _)| *off >= 2)
+                    .collect();
+                assert_eq!(
+                    straddle_filtered,
+                    expected[2..],
+                    "CrossTierStraddle mismatch (sync_s3={sync_s3_acks}, codec={cname})"
+                );
+
+                // 5. AtHwm (offset == 6 -> empty records, no error).
+                let at_hwm = cold_h.fetch(6, 4 * 1024 * 1024).await?;
+                assert!(at_hwm.records.is_empty());
+                assert_eq!(at_hwm.high_watermark, 6);
+
+                // 6. BeyondHwm (offset == 99 > high_watermark == 6 -> empty records).
+                let beyond = cold_h.fetch(99, 4 * 1024 * 1024).await?;
+                assert!(beyond.records.is_empty());
+                assert_eq!(beyond.high_watermark, 6);
+            }
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
+    /// Layer 2B: Protocol Security & Admin ACL Matrix (`SaslUser` vs `SaslAdmin` across
+    /// `CreateTopics`, `CreatePartitions`, `DeleteTopics`).
+    #[tokio::test]
+    async fn layer2b_protocol_admin_acl_matrix_enforces_cluster_authorization() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-l2b-acl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        let auth = SaslPlainAuth::parse_users("admin:adm_pw,user:usr_pw")?.with_admins("admin")?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        )
+        .with_sasl_plain(auth);
+        let srv = tokio::spawn(broker.serve(listener));
+
+        async fn connect_and_auth(addr: SocketAddr, user: &str, pw: &str) -> Result<TcpStream> {
+            let mut s = TcpStream::connect(addr).await?;
+            let hs: SaslHandshakeResponse = round_trip(
+                &mut s,
+                ApiKey::SaslHandshake,
+                1,
+                1,
+                &SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+            )
+            .await?;
+            assert_eq!(hs.error_code, 0);
+            let auth_bytes = Bytes::from(format!("\0{user}\0{pw}").into_bytes());
+            let ar: SaslAuthenticateResponse = round_trip(
+                &mut s,
+                ApiKey::SaslAuthenticate,
+                2,
+                2,
+                &SaslAuthenticateRequest::default().with_auth_bytes(auth_bytes),
+            )
+            .await?;
+            assert_eq!(ar.error_code, 0);
+            Ok(s)
+        }
+
+        // 1. Non-admin `user` MUST get `31 CLUSTER_AUTHORIZATION_FAILED` on Admin APIs.
+        let mut s_user = connect_and_auth(addr, "user", "usr_pw").await?;
+        let ct_req = CreateTopicsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_topics_request::CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("acl-topic")))
+                .with_num_partitions(1)
+                .with_replication_factor(1),
+        ]);
+        let ct_denied: CreateTopicsResponse =
+            round_trip(&mut s_user, ApiKey::CreateTopics, 5, 3, &ct_req).await?;
+        assert_eq!(ct_denied.topics[0].error_code, 31);
+
+        let cp_req = CreatePartitionsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("acl-topic")))
+                .with_count(2),
+        ]);
+        let cp_denied: CreatePartitionsResponse =
+            round_trip(&mut s_user, ApiKey::CreatePartitions, 3, 4, &cp_req).await?;
+        assert_eq!(cp_denied.results[0].error_code, 31);
+
+        let dt_req = DeleteTopicsRequest::default()
+            .with_topic_names(vec![TopicName(StrBytes::from_static_str("acl-topic"))]);
+        let dt_denied: DeleteTopicsResponse =
+            round_trip(&mut s_user, ApiKey::DeleteTopics, 5, 5, &dt_req).await?;
+        assert_eq!(dt_denied.responses[0].error_code, 31);
+
+        // 2. Admin `admin` MUST succeed (`error_code == 0`) on all 3 Admin APIs!
+        let mut s_admin = connect_and_auth(addr, "admin", "adm_pw").await?;
+        let ct_ok: CreateTopicsResponse =
+            round_trip(&mut s_admin, ApiKey::CreateTopics, 5, 3, &ct_req).await?;
+        assert_eq!(ct_ok.topics[0].error_code, 0);
+
+        let cp_ok: CreatePartitionsResponse =
+            round_trip(&mut s_admin, ApiKey::CreatePartitions, 3, 4, &cp_req).await?;
+        assert_eq!(cp_ok.results[0].error_code, 0);
+
+        let dt_ok: DeleteTopicsResponse =
+            round_trip(&mut s_admin, ApiKey::DeleteTopics, 5, 5, &dt_req).await?;
+        assert_eq!(dt_ok.responses[0].error_code, 0);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
