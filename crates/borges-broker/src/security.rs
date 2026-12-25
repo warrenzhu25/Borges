@@ -1,6 +1,6 @@
 //! TLS (`tokio-rustls`) and SASL/PLAIN (RFC 4616) security primitives for Borges.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -10,17 +10,45 @@ use anyhow::{Context, Result};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-/// SASL/PLAIN credential verifier with constant-time password comparison.
+/// SASL/PLAIN credential verifier with constant-time password comparison and
+/// optional minimal Admin ACL principal allowlist.
 #[derive(Clone, Default)]
 pub struct SaslPlainAuth {
     users: Arc<HashMap<String, String>>,
+    /// When `Some`, only listed principals may invoke cluster/topic admin APIs
+    /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
+    admins: Option<Arc<HashSet<String>>>,
 }
 
 impl SaslPlainAuth {
     pub fn new(users: HashMap<String, String>) -> Self {
         Self {
             users: Arc::new(users),
+            admins: None,
         }
+    }
+
+    /// Configures an explicit comma-separated allowlist of admin usernames (`--sasl-admins`).
+    pub fn with_admins(mut self, spec: &str) -> Result<Self> {
+        let set: HashSet<String> = spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if set.is_empty() {
+            anyhow::bail!("--sasl-admins must contain at least one username");
+        }
+        self.admins = Some(Arc::new(set));
+        Ok(self)
+    }
+
+    /// Returns `true` if `principal` is allowed to invoke Admin APIs.
+    pub fn is_admin(&self, principal: Option<&str>) -> bool {
+        let Some(ref admins) = self.admins else {
+            return true;
+        };
+        principal.is_some_and(|p| admins.contains(p))
     }
 
     /// Parses comma-separated `user:pass,user2:pass2` entries into a `SaslPlainAuth`.

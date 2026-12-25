@@ -227,6 +227,7 @@ where
     let mut in_flight = FuturesOrdered::new();
     let mut eof = false;
     let mut authenticated = sasl_auth.is_none();
+    let mut is_admin = sasl_auth.is_none();
 
     loop {
         while in_flight.len() < MAX_IN_FLIGHT
@@ -260,12 +261,15 @@ where
                             &mut frame,
                             header.request_api_version,
                         )?;
-                        let ok = sasl_auth
+                        let verified_user = sasl_auth
                             .as_ref()
-                            .and_then(|a| a.verify_plain(&req.auth_bytes))
-                            .is_some();
-                        let (code, err_msg) = if ok {
+                            .and_then(|a| a.verify_plain(&req.auth_bytes));
+                        let ok = verified_user.is_some();
+                        let (code, err_msg) = if let Some(ref user) = verified_user {
                             authenticated = true;
+                            is_admin = sasl_auth
+                                .as_ref()
+                                .is_none_or(|a| a.is_admin(Some(user.as_str())));
                             (0, None)
                         } else {
                             (
@@ -304,6 +308,7 @@ where
                 coordinator.clone(),
                 cluster.clone(),
                 Arc::clone(&metrics),
+                is_admin,
             ));
         }
 
@@ -353,6 +358,7 @@ async fn dispatch_request_owned(
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
     metrics: Arc<BrokerMetrics>,
+    is_admin: bool,
 ) -> Result<Bytes> {
     let body_len = body.len() as u64;
     let res = dispatch_request(
@@ -364,6 +370,7 @@ async fn dispatch_request_owned(
         &storage,
         &coordinator,
         cluster.as_deref(),
+        is_admin,
     )
     .await;
     match api_key {
@@ -463,6 +470,7 @@ async fn dispatch_request(
     storage: &StorageManager,
     coordinator: &GroupCoordinator,
     cluster: Option<&dyn ClusterMeta>,
+    is_admin: bool,
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {
@@ -755,6 +763,14 @@ async fn dispatch_request(
             let mut results = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let name = t.name.to_string();
+                if !is_admin {
+                    results.push(
+                        CreatableTopicResult::default()
+                            .with_name(TopicName(StrBytes::from_string(name)))
+                            .with_error_code(31), // CLUSTER_AUTHORIZATION_FAILED
+                    );
+                    continue;
+                }
                 let num_parts = if t.num_partitions > 0 {
                     t.num_partitions
                 } else {
@@ -783,6 +799,14 @@ async fn dispatch_request(
             }
             let mut results = Vec::with_capacity(names.len());
             for name in names {
+                if !is_admin {
+                    results.push(
+                        DeletableTopicResult::default()
+                            .with_name(Some(TopicName(StrBytes::from_string(name))))
+                            .with_error_code(31), // CLUSTER_AUTHORIZATION_FAILED
+                    );
+                    continue;
+                }
                 let existed = storage
                     .delete_topic(&name, std::time::Duration::from_secs(300))
                     .await;
@@ -864,6 +888,14 @@ async fn dispatch_request(
             let req = DeleteGroupsRequest::decode(body, api_version)?;
             let mut results = Vec::with_capacity(req.groups_names.len());
             for gid in req.groups_names {
+                if !is_admin {
+                    results.push(
+                        DeletableGroupResult::default()
+                            .with_group_id(gid)
+                            .with_error_code(31), // CLUSTER_AUTHORIZATION_FAILED
+                    );
+                    continue;
+                }
                 let gid_str = gid.as_str();
                 if !is_group_coordinator(cluster, gid_str) {
                     coordinator.evict_group(gid_str).await;
@@ -1592,6 +1624,14 @@ async fn dispatch_request(
             let req = CreatePartitionsRequest::decode(body, api_version)?;
             let mut results = Vec::with_capacity(req.topics.len());
             for t in req.topics {
+                if !is_admin {
+                    results.push(
+                        CreatePartitionsTopicResult::default()
+                            .with_name(t.name)
+                            .with_error_code(31), // CLUSTER_AUTHORIZATION_FAILED
+                    );
+                    continue;
+                }
                 let tname = t.name.to_string();
                 let code = if req.validate_only {
                     match storage
@@ -1626,7 +1666,7 @@ async fn dispatch_request(
                 .into_iter()
                 .map(|r| {
                     AlterConfigsResourceResponse::default()
-                        .with_error_code(0)
+                        .with_error_code(if is_admin { 0 } else { 31 })
                         .with_resource_type(r.resource_type)
                         .with_resource_name(r.resource_name)
                 })
@@ -3058,7 +3098,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
-        let auth = SaslPlainAuth::parse_users("alice:s3cr3t,bob:pw2")?;
+        let auth = SaslPlainAuth::parse_users("alice:s3cr3t,bob:pw2")?.with_admins("alice")?;
         let broker = BorgesBroker::new(
             BrokerConfig {
                 listen_addr: addr,
@@ -3135,6 +3175,59 @@ mod tests {
         )
         .await?;
         assert_eq!(md.brokers.len(), 1);
+
+        // 3b. Admin user `alice` can CreateTopics (0); non-admin `bob` gets CLUSTER_AUTHORIZATION_FAILED (31).
+        let ct_req = CreateTopicsRequest::default().with_topics(vec![
+            kafka_protocol::messages::create_topics_request::CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("acl-topic")))
+                .with_num_partitions(2)
+                .with_replication_factor(1),
+        ]);
+        let ct_admin: CreateTopicsResponse =
+            round_trip(&mut s_ok, ApiKey::CreateTopics, 7, 4, &ct_req).await?;
+        assert_eq!(ct_admin.topics[0].error_code, 0);
+
+        let mut s_bob = tokio::net::TcpStream::connect(addr).await?;
+        let _: SaslHandshakeResponse = round_trip(
+            &mut s_bob,
+            ApiKey::SaslHandshake,
+            1,
+            1,
+            &SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+        )
+        .await?;
+        let bob_auth: SaslAuthenticateResponse = round_trip(
+            &mut s_bob,
+            ApiKey::SaslAuthenticate,
+            2,
+            2,
+            &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from_static(b"\0bob\0pw2")),
+        )
+        .await?;
+        assert_eq!(bob_auth.error_code, 0);
+        // Non-admin bob can read Metadata, but Admin APIs return 31 (CLUSTER_AUTHORIZATION_FAILED).
+        let md_bob: MetadataResponse = round_trip(
+            &mut s_bob,
+            ApiKey::Metadata,
+            9,
+            3,
+            &MetadataRequest::default(),
+        )
+        .await?;
+        assert_eq!(md_bob.brokers.len(), 1);
+        let ct_bob: CreateTopicsResponse =
+            round_trip(&mut s_bob, ApiKey::CreateTopics, 7, 4, &ct_req).await?;
+        assert_eq!(ct_bob.topics[0].error_code, 31);
+        let dt_bob: DeleteTopicsResponse = round_trip(
+            &mut s_bob,
+            ApiKey::DeleteTopics,
+            5,
+            5,
+            &DeleteTopicsRequest::default()
+                .with_topic_names(vec![TopicName(StrBytes::from_static_str("acl-topic"))]),
+        )
+        .await?;
+        assert_eq!(dt_bob.responses[0].error_code, 31);
 
         // 4. Oversized frame length prefix (> 4096B) -> immediately closes connection without OOM.
         let mut s_oom = tokio::net::TcpStream::connect(addr).await?;

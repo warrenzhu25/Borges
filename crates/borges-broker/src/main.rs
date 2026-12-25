@@ -179,6 +179,10 @@ enum Command {
         /// Optional comma-separated `user:password` list to enforce SASL/PLAIN authentication.
         #[arg(long)]
         sasl_users: Option<String>,
+        /// Optional comma-separated allowlist of SASL usernames permitted to execute Admin APIs
+        /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
+        #[arg(long)]
+        sasl_admins: Option<String>,
         /// Maximum concurrent Kafka client TCP connections per broker (default 4096).
         #[arg(long, default_value_t = borges_broker::DEFAULT_MAX_CONNECTIONS)]
         max_connections: usize,
@@ -425,6 +429,7 @@ async fn async_main() -> Result<()> {
             tls_cert,
             tls_key,
             sasl_users,
+            sasl_admins,
             max_connections,
             max_request_bytes,
         } => {
@@ -671,7 +676,10 @@ async fn async_main() -> Result<()> {
                 anyhow::bail!("both --tls-cert and --tls-key must be specified together");
             }
             if let Some(ref spec) = sasl_users {
-                let auth = borges_broker::security::SaslPlainAuth::parse_users(spec)?;
+                let mut auth = borges_broker::security::SaslPlainAuth::parse_users(spec)?;
+                if let Some(ref admins) = sasl_admins {
+                    auth = auth.with_admins(admins)?;
+                }
                 broker = broker.with_sasl_plain(auth);
             }
             let metrics_cluster = cluster_store.clone();
