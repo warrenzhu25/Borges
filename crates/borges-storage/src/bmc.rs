@@ -969,3 +969,172 @@ async fn meta_state_replica_determinism_and_redb_restart_equivalence() {
         "RedbRaftStateMachine lost semantic state across restart (e.g. next_topic_id / topic_ids / pending_gc)"
     );
 }
+
+/// Wave C.1 — Rolling-Upgrade N-1 / N+1 Golden Snapshot Compatibility Test:
+///   1. Deserializes a frozen legacy `v0` JSON snapshot (omitting `schema_version`,
+///      `topic_configs`, `log_start_offset`, `segment_max_timestamps`) AND tolerates
+///      extra unknown future `vN+1` fields without panicking.
+///   2. Verifies semantic fields survive untouched and `apply()` continues working cleanly.
+#[test]
+fn meta_state_golden_v0_snapshot_backward_compatibility_and_unknown_field_tolerance() {
+    let golden_v0_with_future_fields = r#"{
+        "last_applied": null,
+        "last_membership": { "log_id": null, "membership": { "configs": [], "nodes": {} } },
+        "next_streamset_id": 42,
+        "next_topic_id": 3,
+        "brokers": {
+            "1": {
+                "broker_id": 1,
+                "incarnation_id": 99,
+                "advertised_host": "10.0.0.1",
+                "advertised_port": 9092,
+                "raft_addr": "10.0.0.1:19101",
+                "alive": true
+            }
+        },
+        "topics": { "orders": 1 },
+        "topic_ids": { "orders": 1 },
+        "partitions": {
+            "orders:0": {
+                "topic_id": 1,
+                "lease_epoch": 5,
+                "next_offset": 100,
+                "leader_id": 1,
+                "segments": [
+                    {
+                        "base_offset": 0,
+                        "next_offset": 100,
+                        "object_key": "streamsets/aa/seg-legacy.bst",
+                        "byte_offset": 0,
+                        "byte_len": 1024
+                    }
+                ],
+                "producer_states": {
+                    "777": { "producer_epoch": 1, "last_sequence": 9, "last_base_offset": 90 }
+                }
+            }
+        },
+        "consumer_offsets": { "grp1:orders:0": 50 },
+        "recent_commit_ids": ["legacy-cid-1"],
+        "pending_gc_objects": { "streamsets/bb/old.bst": 123456 },
+        "future_v2_experimental_field": { "enabled": true, "version": 2 }
+    }"#;
+
+    let mut state: MetaStateData = serde_json::from_str(golden_v0_with_future_fields)
+        .expect("v0 golden snapshot with future unknown fields MUST deserialize cleanly");
+    assert_eq!(state.schema_version, 0);
+    assert_eq!(state.next_streamset_id, 42);
+    assert_eq!(state.topics.get("orders"), Some(&1));
+    assert_eq!(state.partitions["orders:0"].lease_epoch, 5);
+    assert_eq!(state.partitions["orders:0"].log_start_offset, 0);
+    assert!(state.topic_configs.is_empty());
+    assert_eq!(
+        state.pending_gc_objects.get("streamsets/bb/old.bst"),
+        Some(&123456)
+    );
+
+    // State machine MUST continue applying new commands cleanly after upgrading from v0.
+    let resp = state.apply(MetaCommand::AlterTopicConfig {
+        topic: "orders".into(),
+        config: crate::meta::TopicConfig::default(),
+    });
+    assert!(matches!(resp, MetaResponse::Bool(true)));
+}
+
+/// Wave C.2 — Controller S3 Backup & Full-Wipe Disaster Recovery Test:
+/// Populates a `RedbRaftStateMachine`, backs up to S3, wipes the entire local `redb` file,
+/// restores into a brand-new `RedbRaftStateMachine`, and verifies bit-identical `state_digest()`.
+#[tokio::test]
+async fn controller_s3_backup_and_full_wipe_restore_preserves_state_digest() {
+    use crate::raft_persistent::RedbRaftStateMachine;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use openraft::storage::RaftStateMachine;
+    use openraft::{Entry, EntryPayload, LeaderId, LogId};
+    use std::sync::Arc;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = std::env::temp_dir().join(format!(
+        "borges-dr-backup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig_db = dir.join("controller-orig.redb");
+    let backup_key = "backups/meta-snap-001.json";
+
+    let expected_digest = {
+        let mut sm = RedbRaftStateMachine::open(&orig_db).unwrap();
+        let cmds = vec![
+            MetaCommand::RegisterBroker(broker_info(1, 1)),
+            MetaCommand::CreateTopic {
+                topic: "payments".into(),
+                num_partitions: 2,
+            },
+            MetaCommand::AlterTopicConfig {
+                topic: "payments".into(),
+                config: crate::meta::TopicConfig {
+                    retention_ms: 86_400_000,
+                    retention_bytes: 10_000_000,
+                    max_message_bytes: 1_048_576,
+                    cleanup_policy: "delete".into(),
+                },
+            },
+            MetaCommand::CommitStreamset {
+                commit_id: Some("dr-1".into()),
+                commits: vec![RaftSegmentCommit {
+                    topic: "payments".into(),
+                    partition: 0,
+                    expected_epoch: 1,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 10,
+                        object_key: "streamsets/aa/seg-dr.bst".into(),
+                        byte_offset: 0,
+                        byte_len: 512,
+                    },
+                    producer_updates: vec![(
+                        55,
+                        ProducerSeqState {
+                            producer_epoch: 0,
+                            last_sequence: 9,
+                            last_base_offset: 0,
+                        },
+                    )],
+                }],
+            },
+        ];
+        let entries: Vec<Entry<crate::raft_meta::TypeConfig>> = cmds
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| Entry {
+                log_id: LogId::new(LeaderId::new(1, 1), (i + 1) as u64),
+                payload: EntryPayload::Normal(c),
+            })
+            .collect();
+        sm.apply(entries).await.unwrap();
+        let bytes_written = sm.backup_to_object_store(&store, backup_key).await.unwrap();
+        assert!(bytes_written > 100);
+        sm.snapshot_data().state_digest()
+    };
+
+    // Simulate total loss of all controller local disks!
+    let _ = std::fs::remove_dir_all(&orig_db);
+    let _ = std::fs::remove_file(&orig_db);
+
+    // Restore from S3 into a brand-new `redb` database and verify bit-identical state + reopen!
+    let restored_db = dir.join("controller-restored.redb");
+    let restored =
+        RedbRaftStateMachine::restore_from_object_store(&store, backup_key, &restored_db)
+            .await
+            .unwrap();
+    assert_eq!(restored.snapshot_data().state_digest(), expected_digest);
+    drop(restored);
+
+    let reopened = RedbRaftStateMachine::open(&restored_db).unwrap();
+    assert_eq!(reopened.snapshot_data().state_digest(), expected_digest);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

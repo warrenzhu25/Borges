@@ -546,6 +546,46 @@ impl RedbRaftStateMachine {
         self.state.read().unwrap().clone()
     }
 
+    /// Exports the full replicated `MetaStateData` snapshot (stamped with `META_SCHEMA_VERSION`)
+    /// to object storage (S3) for disaster recovery against 2-of-3 controller PVC loss.
+    pub async fn backup_to_object_store(
+        &self,
+        store: &Arc<dyn object_store::ObjectStore>,
+        key: &str,
+    ) -> Result<usize> {
+        let mut data = self.snapshot_data();
+        data.schema_version = crate::raft_meta::META_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec(&data)?;
+        let len = bytes.len();
+        store
+            .put(
+                &object_store::path::Path::from(key),
+                object_store::PutPayload::from(bytes),
+            )
+            .await?;
+        Ok(len)
+    }
+
+    /// Restores a fresh `RedbRaftStateMachine` at `db_path` directly from an S3 backup snapshot.
+    pub async fn restore_from_object_store(
+        store: &Arc<dyn object_store::ObjectStore>,
+        key: &str,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let raw = store
+            .get(&object_store::path::Path::from(key))
+            .await?
+            .bytes()
+            .await?;
+        let data: MetaStateData = serde_json::from_slice(&raw)?;
+        let sm = Self::open(db_path)?;
+        Self::persist_full_snapshot_state(Arc::clone(&sm.db), data.clone(), Vec::new())
+            .await
+            .map_err(|e| anyhow::anyhow!("persisting restored snapshot: {e}"))?;
+        *sm.state.write().unwrap() = data;
+        Ok(sm)
+    }
+
     async fn persist_delta(
         db: Arc<Database>,
         delta: SmDelta,

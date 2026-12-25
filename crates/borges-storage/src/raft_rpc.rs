@@ -912,6 +912,19 @@ mod mtls_tests {
             BasicNode { addr: addr.clone() },
         )]))
         .await?;
+        for _ in 0..50 {
+            if raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|id| id == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let srv = tokio::spawn(serve_raft_rpc_full_with_mtls(
             listener,

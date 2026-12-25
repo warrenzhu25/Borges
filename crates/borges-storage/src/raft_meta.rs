@@ -141,8 +141,18 @@ openraft::declare_raft_types!(
         SnapshotData = Cursor<Vec<u8>>,
 );
 
+pub(crate) const META_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct MetaStateData {
+    /// Explicit metadata schema version for N / N-1 rolling-upgrade compatibility.
+    /// Legacy v0 snapshots lacking this field deserialize cleanly as `0`.
+    #[serde(default = "default_schema_version")]
+    pub(crate) schema_version: u32,
     pub(crate) last_applied: Option<LogId<NodeId>>,
     pub(crate) last_membership: StoredMembership<NodeId, BasicNode>,
     pub(crate) next_streamset_id: u64,

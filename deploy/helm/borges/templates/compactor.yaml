@@ -1,0 +1,47 @@
+{{- if .Values.compactor.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: borges-compactor
+spec:
+  replicas: {{ .Values.compactor.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: borges-compactor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: borges-compactor
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: compactor
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - compactor
+            - --controller-addrs=borges-controller-0.borges-controllers-headless:19100,borges-controller-1.borges-controllers-headless:19100,borges-controller-2.borges-controllers-headless:19100
+            - --raft-tls-cert=/etc/borges/raft-mtls/tls.crt
+            - --raft-tls-key=/etc/borges/raft-mtls/tls.key
+            - --raft-tls-ca=/etc/borges/raft-mtls/ca.crt
+            - --s3-endpoint={{ .Values.s3.endpoint }}
+            - --s3-bucket={{ .Values.s3.bucket }}
+            - --s3-region={{ .Values.s3.region }}
+            - --gc-interval-secs={{ .Values.compactor.gcIntervalSecs }}
+            - --gc-grace-secs={{ .Values.compactor.gcGraceSecs }}
+            - --compactor-threads={{ .Values.compactor.threads }}
+          env:
+            - name: BORGES_RAFT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.raftTokenSecretName }}
+                  key: token
+          volumeMounts:
+            - name: raft-mtls
+              mountPath: /etc/borges/raft-mtls
+              readOnly: true
+      volumes:
+        - name: raft-mtls
+          secret:
+            secretName: {{ .Values.security.raftMtlsSecretName }}
+{{- end }}

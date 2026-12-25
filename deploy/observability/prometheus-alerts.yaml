@@ -1,0 +1,47 @@
+groups:
+  - name: borges-production-alerts
+    rules:
+      - alert: BorgesNoRaftLeader
+        expr: sum(borges_raft_is_leader) < 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Borges metadata cluster has no active Raft leader"
+          description: "Zero Raft controller nodes report borges_raft_is_leader == 1 for 30s. Check controller quorum health and mTLS certificates."
+
+      - alert: BorgesBrokerLeaseExpired
+        expr: borges_broker_lease_valid == 0 and borges_draining == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Borges broker {{ $labels.instance }} lost controller lease"
+          description: "Non-draining broker has borges_broker_lease_valid == 0 for 30s; it is self-fencing Produce/Fetch traffic."
+
+      - alert: BorgesFlusherBackpressureRejects
+        expr: increase(borges_flusher_backpressure_rejects_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Borges flusher byte-budget exhausted on {{ $labels.instance }}"
+          description: "StreamsetFlusher rejected Produce batches due to max_buffered_bytes backpressure. Inspect S3 latency/503 SlowDown."
+
+      - alert: BorgesProduceP99High
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(borges_produce_duration_seconds_bucket[5m]))) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Borges Produce P99 latency > 250ms on {{ $labels.instance }}"
+          description: "Sustained high Produce tail latency. Check S3 PUT RTT, flusher buffered bytes, and Raft commit latency."
+
+      - alert: BorgesFetchP99High
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(borges_fetch_duration_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Borges Fetch P99 latency > 500ms on {{ $labels.instance }}"
+          description: "Sustained high Fetch tail latency. Check cold S3 GET rate and WarmSegmentCache hit ratio."

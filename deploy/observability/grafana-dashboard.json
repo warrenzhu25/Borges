@@ -1,0 +1,87 @@
+{
+  "title": "Borges Production Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Alive Brokers",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "max(borges_alive_brokers)" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Raft Leaders (Expect 1)",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(borges_raft_is_leader)" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active TCP Connections",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(borges_active_connections)" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Backpressure Rejects (5m)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(increase(borges_flusher_backpressure_rejects_total[5m]))" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Produce Latency P50 / P99 (s)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(borges_produce_duration_seconds_bucket[1m])))",
+          "legendFormat": "P50"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(borges_produce_duration_seconds_bucket[1m])))",
+          "legendFormat": "P99"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Fetch Latency P50 / P99 (s)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(borges_fetch_duration_seconds_bucket[1m])))",
+          "legendFormat": "P50"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(borges_fetch_duration_seconds_bucket[1m])))",
+          "legendFormat": "P99"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Produce & Fetch Throughput (bytes/s)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(rate(borges_produce_bytes_total[1m]))", "legendFormat": "Produce B/s" },
+        { "expr": "sum(rate(borges_fetch_bytes_total[1m]))", "legendFormat": "Fetch B/s" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Flusher Buffered Bytes",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "borges_flusher_buffered_bytes", "legendFormat": "{{ instance }}" }
+      ]
+    }
+  ]
+}

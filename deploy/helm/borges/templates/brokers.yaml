@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: borges-broker
+spec:
+  selector:
+    app.kubernetes.io/name: borges-broker
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+    - name: metrics
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: borges-broker
+spec:
+  replicas: {{ .Values.brokers.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: borges-broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: borges-broker
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.brokers.terminationGracePeriodSeconds }}
+      containers:
+        - name: broker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --listen=0.0.0.0:9092
+            - --metrics-listen=0.0.0.0:9100
+            - --controller-addrs=borges-controller-0.borges-controllers-headless:19100,borges-controller-1.borges-controllers-headless:19100,borges-controller-2.borges-controllers-headless:19100
+            - --raft-tls-cert=/etc/borges/raft-mtls/tls.crt
+            - --raft-tls-key=/etc/borges/raft-mtls/tls.key
+            - --raft-tls-ca=/etc/borges/raft-mtls/ca.crt
+            - --tls-cert=/etc/borges/kafka-tls/tls.crt
+            - --tls-key=/etc/borges/kafka-tls/tls.key
+            - --sasl-users-file=/etc/borges/sasl/users.secret
+            - --sasl-admins={{ .Values.security.saslAdmins }}
+            - --s3-endpoint={{ .Values.s3.endpoint }}
+            - --s3-bucket={{ .Values.s3.bucket }}
+            - --s3-region={{ .Values.s3.region }}
+            - --sync-s3-acks
+            - --s3-sync-coalesce-ms={{ .Values.s3.syncCoalesceMs }}
+            - --s3-sync-flush-bytes={{ .Values.s3.syncFlushBytes }}
+            - --s3-max-in-flight={{ .Values.s3.maxInFlight }}
+            - --s3-max-buffered-bytes={{ .Values.s3.maxBufferedBytes }}
+            - --drain-timeout-secs={{ .Values.brokers.drainTimeoutSecs }}
+          env:
+            - name: BORGES_RAFT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.raftTokenSecretName }}
+                  key: token
+          ports:
+            - containerPort: 9092
+              name: kafka
+            - containerPort: 9100
+              name: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9100
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.brokers.resources | nindent 12 }}
+          volumeMounts:
+            - name: raft-mtls
+              mountPath: /etc/borges/raft-mtls
+              readOnly: true
+            - name: kafka-tls
+              mountPath: /etc/borges/kafka-tls
+              readOnly: true
+            - name: sasl-users
+              mountPath: /etc/borges/sasl
+              readOnly: true
+      volumes:
+        - name: raft-mtls
+          secret:
+            secretName: {{ .Values.security.raftMtlsSecretName }}
+        - name: kafka-tls
+          secret:
+            secretName: {{ .Values.security.kafkaTlsSecretName }}
+        - name: sasl-users
+          secret:
+            secretName: {{ .Values.security.saslUsersSecretName }}

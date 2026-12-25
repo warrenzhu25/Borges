@@ -1,0 +1,116 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: borges-controllers-pdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: borges-controller
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: borges-controllers-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: borges-controller
+  ports:
+    - name: raft
+      port: 19100
+      targetPort: 19100
+    - name: metrics
+      port: 9100
+      targetPort: 9100
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: borges-controller
+spec:
+  serviceName: borges-controllers-headless
+  replicas: {{ .Values.controllers.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: borges-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: borges-controller
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: borges-controller
+              topologyKey: topology.kubernetes.io/zone
+      terminationGracePeriodSeconds: 35
+      containers:
+        - name: controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --listen=0.0.0.0:9092
+            - --metrics-listen=0.0.0.0:9100
+            - --raft-listen=0.0.0.0:19100
+            - --raft-dir=/var/lib/borges/raft
+            - --raft-peers=1=borges-controller-0.borges-controllers-headless:19100,2=borges-controller-1.borges-controllers-headless:19100,3=borges-controller-2.borges-controllers-headless:19100
+            - --raft-tls-cert=/etc/borges/raft-mtls/tls.crt
+            - --raft-tls-key=/etc/borges/raft-mtls/tls.key
+            - --raft-tls-ca=/etc/borges/raft-mtls/ca.crt
+            - --s3-endpoint={{ .Values.s3.endpoint }}
+            - --s3-bucket={{ .Values.s3.bucket }}
+            - --s3-region={{ .Values.s3.region }}
+            - --sync-s3-acks
+            - --s3-max-buffered-bytes={{ .Values.s3.maxBufferedBytes }}
+          env:
+            - name: BORGES_RAFT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.raftTokenSecretName }}
+                  key: token
+          ports:
+            - containerPort: 19100
+              name: raft
+            - containerPort: 9100
+              name: metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9100
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.controllers.resources | nindent 12 }}
+          volumeMounts:
+            - name: raft-data
+              mountPath: /var/lib/borges/raft
+            - name: raft-mtls
+              mountPath: /etc/borges/raft-mtls
+              readOnly: true
+      volumes:
+        - name: raft-mtls
+          secret:
+            secretName: {{ .Values.security.raftMtlsSecretName }}
+  volumeClaimTemplates:
+    - metadata:
+        name: raft-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.controllers.storageClassName }}
+        storageClassName: {{ .Values.controllers.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.controllers.storageSize }}

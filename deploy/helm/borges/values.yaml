@@ -1,0 +1,51 @@
+image:
+  repository: ghcr.io/warrenzhu25/borges
+  tag: latest
+  pullPolicy: IfNotPresent
+
+s3:
+  endpoint: "https://s3.us-east-1.amazonaws.com"
+  bucket: "borges-prod"
+  region: "us-east-1"
+  syncCoalesceMs: 15
+  syncFlushBytes: 4194304
+  maxInFlight: 16
+  maxBufferedBytes: 134217728
+
+security:
+  raftTokenSecretName: "borges-raft-token"
+  raftMtlsSecretName: "borges-raft-mtls"
+  kafkaTlsSecretName: "borges-kafka-tls"
+  saslUsersSecretName: "borges-sasl-users"
+  saslAdmins: "admin"
+
+controllers:
+  replicas: 3
+  storageSize: "20Gi"
+  storageClassName: ""
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+
+brokers:
+  replicas: 3
+  drainTimeoutSecs: 25
+  terminationGracePeriodSeconds: 35
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+compactor:
+  enabled: true
+  replicas: 1
+  gcIntervalSecs: 60
+  gcGraceSecs: 300
+  threads: 2
