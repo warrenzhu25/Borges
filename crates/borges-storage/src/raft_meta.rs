@@ -171,6 +171,52 @@ impl MetaStateData {
     }
 
     pub(crate) fn apply(&mut self, cmd: MetaCommand) -> MetaResponse {
+        let resp = self.apply_inner(cmd);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        resp
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_invariants(&self) {
+        let mut live_keys = std::collections::HashSet::<&str>::new();
+        for (pk, meta) in &self.partitions {
+            let mut prev_end: Option<i64> = None;
+            for seg in &meta.segments {
+                debug_assert!(
+                    seg.base_offset <= seg.next_offset,
+                    "inverted segment offsets on {pk}: {} > {}",
+                    seg.base_offset,
+                    seg.next_offset
+                );
+                debug_assert!(
+                    meta.next_offset >= seg.next_offset,
+                    "partition {pk} next_offset {} < seg.next_offset {}",
+                    meta.next_offset,
+                    seg.next_offset
+                );
+                if let Some(pe) = prev_end {
+                    debug_assert!(
+                        pe <= seg.base_offset,
+                        "overlapping/unsorted segments on {pk}: prev_end={pe} > base={}",
+                        seg.base_offset
+                    );
+                }
+                prev_end = Some(seg.next_offset);
+                live_keys.insert(seg.object_key.as_str());
+            }
+        }
+        // Critical GC safety invariant: a tombstoned S3 object MUST NEVER still be
+        // referenced by any live partition's segment list.
+        for gc_key in self.pending_gc_objects.keys() {
+            debug_assert!(
+                !live_keys.contains(gc_key.as_str()),
+                "GC SAFETY VIOLATION: object {gc_key} is in pending_gc_objects while still referenced!"
+            );
+        }
+    }
+
+    fn apply_inner(&mut self, cmd: MetaCommand) -> MetaResponse {
         match cmd {
             MetaCommand::RegisterBroker(info) => {
                 self.brokers.insert(info.broker_id, info);

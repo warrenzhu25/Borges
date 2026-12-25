@@ -8,6 +8,10 @@ use thiserror::Error;
 /// Minimum byte length of a Kafka `RecordBatch` v2 header (baseOffset..recordsCount).
 pub const RECORD_BATCH_V2_HEADER_LEN: usize = 61;
 
+/// Maximum allowed decompressed payload size for a single Kafka `RecordBatch` v2
+/// (64 MiB) to guard against compression bombs.
+pub const MAX_DECOMPRESSED_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("invalid RecordBatch: {0}")]
@@ -295,37 +299,34 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
         let records_buf: &[u8] = match compression {
             0 => body_raw,
             1 => {
-                // Kafka RecordBatch v2 codec 1 = Gzip.
-                use std::io::Read;
-                let mut dec = flate2::read::GzDecoder::new(body_raw);
-                let mut out_buf = Vec::new();
-                dec.read_to_end(&mut out_buf).map_err(|e| {
-                    ProtoError::InvalidRecordBatch(format!("gzip decode failed: {e}"))
-                })?;
-                decompressed = out_buf;
+                // Kafka RecordBatch v2 codec 1 = Gzip (bounded against decompression bombs).
+                decompressed = read_bounded(
+                    flate2::read::GzDecoder::new(body_raw),
+                    MAX_DECOMPRESSED_BATCH_BYTES,
+                    "gzip",
+                )?;
                 &decompressed
             }
             2 => {
-                // Kafka RecordBatch v2 codec 2 = Snappy (raw or xerial framed).
+                // Kafka RecordBatch v2 codec 2 = Snappy (raw or xerial framed, bounded).
                 decompressed = decode_kafka_snappy(body_raw)?;
                 &decompressed
             }
             3 => {
-                // Kafka RecordBatch v2 codec 3 = LZ4 frame.
-                use std::io::Read;
-                let mut dec = lz4_flex::frame::FrameDecoder::new(body_raw);
-                let mut out_buf = Vec::new();
-                dec.read_to_end(&mut out_buf).map_err(|e| {
-                    ProtoError::InvalidRecordBatch(format!("lz4 decode failed: {e}"))
-                })?;
-                decompressed = out_buf;
+                // Kafka RecordBatch v2 codec 3 = LZ4 frame (bounded against decompression bombs).
+                decompressed = read_bounded(
+                    lz4_flex::frame::FrameDecoder::new(body_raw),
+                    MAX_DECOMPRESSED_BATCH_BYTES,
+                    "lz4",
+                )?;
                 &decompressed
             }
             4 => {
-                // Kafka RecordBatch v2 codec 4 = Zstd.
-                decompressed = zstd::stream::decode_all(body_raw).map_err(|e| {
-                    ProtoError::InvalidRecordBatch(format!("zstd decode failed: {e}"))
+                // Kafka RecordBatch v2 codec 4 = Zstd (bounded against decompression bombs).
+                let dec = zstd::stream::Decoder::new(body_raw).map_err(|e| {
+                    ProtoError::InvalidRecordBatch(format!("zstd init failed: {e}"))
                 })?;
+                decompressed = read_bounded(dec, MAX_DECOMPRESSED_BATCH_BYTES, "zstd")?;
                 &decompressed
             }
             other => {
@@ -336,13 +337,24 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
         let mut rec_pos = 0usize;
         let rec_buf_end = records_buf.len();
         for _ in 0..records_count {
-            let rec_len = read_varint(records_buf, &mut rec_pos)? as usize;
-            if rec_pos + rec_len > rec_buf_end {
+            let rec_len_i = read_varint(records_buf, &mut rec_pos)?;
+            if rec_len_i < 0 {
+                return Err(ProtoError::InvalidRecordBatch(format!(
+                    "negative record length {rec_len_i}"
+                )));
+            }
+            let rec_len = rec_len_i as usize;
+            if rec_pos.saturating_add(rec_len) > rec_buf_end {
                 return Err(ProtoError::InvalidRecordBatch(
                     "truncated record body".into(),
                 ));
             }
             let rec_end = rec_pos + rec_len;
+            if rec_pos >= rec_end {
+                return Err(ProtoError::InvalidRecordBatch(
+                    "truncated record attributes".into(),
+                ));
+            }
             rec_pos += 1; // attributes
             let ts_delta = read_varint(records_buf, &mut rec_pos)?;
             let offset_delta = read_varint(records_buf, &mut rec_pos)?;
@@ -351,6 +363,11 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
                 None
             } else {
                 let klen = key_len as usize;
+                if rec_pos.saturating_add(klen) > rec_end {
+                    return Err(ProtoError::InvalidRecordBatch(
+                        "record key exceeds record bounds".into(),
+                    ));
+                }
                 let slice = Bytes::copy_from_slice(&records_buf[rec_pos..rec_pos + klen]);
                 rec_pos += klen;
                 Some(slice)
@@ -360,6 +377,11 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
                 None
             } else {
                 let vlen = val_len as usize;
+                if rec_pos.saturating_add(vlen) > rec_end {
+                    return Err(ProtoError::InvalidRecordBatch(
+                        "record value exceeds record bounds".into(),
+                    ));
+                }
                 let slice = Bytes::copy_from_slice(&records_buf[rec_pos..rec_pos + vlen]);
                 Some(slice)
             };
@@ -374,6 +396,25 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<DecodedRecord>, ProtoErro
         pos += total_len;
     }
 
+    Ok(out)
+}
+
+fn read_bounded<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+    codec: &str,
+) -> Result<Vec<u8>, ProtoError> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| ProtoError::InvalidRecordBatch(format!("{codec} decode failed: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(ProtoError::InvalidRecordBatch(format!(
+            "{codec} decompressed payload exceeds {max_bytes} byte cap"
+        )));
+    }
     Ok(out)
 }
 
@@ -393,21 +434,36 @@ fn decode_kafka_snappy(input: &[u8]) -> Result<Vec<u8>, ProtoError> {
             }
             let chunk_len = u32::from_be_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if pos + chunk_len > input.len() {
+            if pos.saturating_add(chunk_len) > input.len() {
                 return Err(ProtoError::InvalidRecordBatch(
                     "truncated xerial snappy chunk body".into(),
                 ));
             }
-            let chunk = dec
-                .decompress_vec(&input[pos..pos + chunk_len])
-                .map_err(|e| {
-                    ProtoError::InvalidRecordBatch(format!("snappy decode failed: {e}"))
-                })?;
+            let raw_chunk = &input[pos..pos + chunk_len];
+            let expected = snap::raw::decompress_len(raw_chunk).map_err(|e| {
+                ProtoError::InvalidRecordBatch(format!("snappy length header invalid: {e}"))
+            })?;
+            if out.len().saturating_add(expected) > MAX_DECOMPRESSED_BATCH_BYTES {
+                return Err(ProtoError::InvalidRecordBatch(format!(
+                    "snappy decompressed payload exceeds {MAX_DECOMPRESSED_BATCH_BYTES} byte cap"
+                )));
+            }
+            let chunk = dec.decompress_vec(raw_chunk).map_err(|e| {
+                ProtoError::InvalidRecordBatch(format!("snappy decode failed: {e}"))
+            })?;
             out.extend_from_slice(&chunk);
             pos += chunk_len;
         }
         Ok(out)
     } else {
+        let expected = snap::raw::decompress_len(input).map_err(|e| {
+            ProtoError::InvalidRecordBatch(format!("snappy length header invalid: {e}"))
+        })?;
+        if expected > MAX_DECOMPRESSED_BATCH_BYTES {
+            return Err(ProtoError::InvalidRecordBatch(format!(
+                "snappy decompressed payload exceeds {MAX_DECOMPRESSED_BATCH_BYTES} byte cap"
+            )));
+        }
         snap::raw::Decoder::new()
             .decompress_vec(input)
             .map_err(|e| ProtoError::InvalidRecordBatch(format!("snappy decode failed: {e}")))
@@ -523,5 +579,136 @@ mod tests {
         raw[last] ^= 0x01;
         let err = patch_record_batch_offsets(raw.freeze(), 0).unwrap_err();
         assert!(err.to_string().contains("CRC32C mismatch"));
+    }
+
+    /// Helper to construct a valid compressed `RecordBatch` v2 for any of the 5 standard codecs.
+    fn build_compressed_batch(codec: i16, xerial_snappy: bool, key: &[u8], value: &[u8]) -> Bytes {
+        use std::io::Write;
+        let uncompressed = build_single_record_batch(0, key, value);
+        let raw_records = &uncompressed[RECORD_BATCH_V2_HEADER_LEN..];
+        let compressed: Vec<u8> = match codec {
+            0 => raw_records.to_vec(),
+            1 => {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(raw_records).unwrap();
+                enc.finish().unwrap()
+            }
+            2 if xerial_snappy => {
+                let chunk = snap::raw::Encoder::new().compress_vec(raw_records).unwrap();
+                let mut out = Vec::new();
+                out.extend_from_slice(b"\x82SNAPPY\x00");
+                out.extend_from_slice(&1u32.to_be_bytes());
+                out.extend_from_slice(&1u32.to_be_bytes());
+                out.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+                out.extend_from_slice(&chunk);
+                out
+            }
+            2 => snap::raw::Encoder::new().compress_vec(raw_records).unwrap(),
+            3 => {
+                let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                enc.write_all(raw_records).unwrap();
+                enc.finish().unwrap()
+            }
+            4 => zstd::stream::encode_all(raw_records, 1).unwrap(),
+            _ => unreachable!(),
+        };
+
+        let mut crc_body = BytesMut::with_capacity(40 + compressed.len());
+        crc_body.put_i16(codec);
+        crc_body.put_i32(0); // lastOffsetDelta
+        crc_body.put_i64(12345); // baseTimestamp
+        crc_body.put_i64(12345); // maxTimestamp
+        crc_body.put_i64(-1); // producerId
+        crc_body.put_i16(-1); // producerEpoch
+        crc_body.put_i32(-1); // baseSequence
+        crc_body.put_i32(1); // recordsCount
+        crc_body.put_slice(&compressed);
+
+        let crc = crc32c::crc32c(&crc_body);
+        let batch_len = (4 + 1 + 4 + crc_body.len()) as i32;
+        let mut out = BytesMut::with_capacity(12 + batch_len as usize);
+        out.put_i64(0);
+        out.put_i32(batch_len);
+        out.put_i32(0);
+        out.put_u8(2);
+        out.put_u32(crc);
+        out.put_slice(&crc_body);
+        out.freeze()
+    }
+
+    #[test]
+    fn all_five_codecs_round_trip_and_malformed_inputs_never_panic() {
+        let cases = [
+            (0, false, "none"),
+            (1, false, "gzip"),
+            (2, false, "snappy-raw"),
+            (2, true, "snappy-xerial"),
+            (3, false, "lz4"),
+            (4, false, "zstd"),
+        ];
+        for (codec, xerial, label) in cases {
+            let val = format!("payload-{label}-{}", "x".repeat(256));
+            let batch = build_compressed_batch(codec, xerial, b"k", val.as_bytes());
+            let (patched, count) = patch_record_batch_offsets(batch, 42).unwrap();
+            assert_eq!(count, 1, "codec {label}");
+            let decoded = decode_record_batches(&patched).unwrap();
+            assert_eq!(decoded.len(), 1, "codec {label}");
+            assert_eq!(decoded[0].offset, 42, "codec {label}");
+            assert_eq!(decoded[0].key.as_deref(), Some(b"k".as_slice()));
+            assert_eq!(decoded[0].value.as_deref(), Some(val.as_bytes()));
+        }
+
+        // Malformed varint key_len exceeding record bounds must return Err, never panic.
+        let mut bad_rec_body = BytesMut::new();
+        bad_rec_body.put_u8(0); // attributes
+        put_varint(&mut bad_rec_body, 0); // ts_delta
+        put_varint(&mut bad_rec_body, 0); // offset_delta
+        put_varint(&mut bad_rec_body, 999_999); // bogus key_len > rec_end
+        let mut bad_rec = BytesMut::new();
+        put_varint(&mut bad_rec, bad_rec_body.len() as i64);
+        bad_rec.put_slice(&bad_rec_body);
+        let mut crc_body = BytesMut::new();
+        crc_body.put_i16(0);
+        crc_body.put_i32(0);
+        crc_body.put_i64(0);
+        crc_body.put_i64(0);
+        crc_body.put_i64(-1);
+        crc_body.put_i16(-1);
+        crc_body.put_i32(-1);
+        crc_body.put_i32(1);
+        crc_body.put_slice(&bad_rec);
+        let crc = crc32c::crc32c(&crc_body);
+        let mut frame = BytesMut::new();
+        frame.put_i64(0);
+        frame.put_i32((4 + 1 + 4 + crc_body.len()) as i32);
+        frame.put_i32(0);
+        frame.put_u8(2);
+        frame.put_u32(crc);
+        frame.put_slice(&crc_body);
+        assert!(decode_record_batches(&frame).is_err());
+
+        // Truncated/corrupt compressed payloads must return Err, never panic.
+        for codec in [1i16, 2, 3, 4] {
+            let mut crc_body = BytesMut::new();
+            crc_body.put_i16(codec);
+            crc_body.put_i32(0);
+            crc_body.put_i64(0);
+            crc_body.put_i64(0);
+            crc_body.put_i64(-1);
+            crc_body.put_i16(-1);
+            crc_body.put_i32(-1);
+            crc_body.put_i32(1);
+            crc_body.put_slice(b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01\xff\xff\xff\xff");
+            let crc = crc32c::crc32c(&crc_body);
+            let mut frame = BytesMut::new();
+            frame.put_i64(0);
+            frame.put_i32((4 + 1 + 4 + crc_body.len()) as i32);
+            frame.put_i32(0);
+            frame.put_u8(2);
+            frame.put_u32(crc);
+            frame.put_slice(&crc_body);
+            assert!(decode_record_batches(&frame).is_err());
+        }
     }
 }

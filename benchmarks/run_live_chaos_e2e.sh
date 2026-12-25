@@ -211,15 +211,17 @@ echo "Waiting for VerifiableProducer to complete all 1,200 messages..."
 wait "$PRODPID"
 PRODPID=""
 
-echo "=== [4/5] Running Kafka 4.x VerifiableConsumer + History Oracle ==="
-timeout 30 "$KAFKA_BIN/kafka-verifiable-consumer.sh" \
+echo "=== [4/5] Running Kafka 4.x ConsoleConsumer + Exact Value-Set History Oracle ==="
+"$KAFKA_BIN/kafka-console-consumer.sh" \
   --bootstrap-server 127.0.0.1:19691,127.0.0.1:19692,127.0.0.1:19693 \
   --topic chaos-verify \
-  --group-id chaos-oracle-cg \
-  --max-messages 1200 \
-  >"$WORK/consumer.jsonl" 2>"$WORK/consumer.err" || true
+  --from-beginning \
+  --property print.partition=true \
+  --property print.offset=true \
+  --timeout-ms 10000 \
+  >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
 
-python3 - "$WORK/producer.jsonl" "$WORK/consumer.jsonl" <<'PY'
+python3 - "$WORK/producer.jsonl" "$WORK/consumed.tsv" <<'PY'
 import json, sys
 
 acked = set()
@@ -240,44 +242,59 @@ with open(sys.argv[1]) as f:
 if error_types:
     print("PRODUCER ERROR BREAKDOWN:", error_types)
 
-consumed = []
-part_last_offset = {}
-out_of_order = 0
+# Parse exact (partition, offset, value) tuples emitted by kafka-console-consumer.sh
+# Format: "Partition:3\tOffset:42\t123"
+records = []
 with open(sys.argv[2]) as f:
     for line in f:
         line = line.strip()
-        if not line.startswith("{"):
+        if not line.startswith("Partition:"):
             continue
-        ev = json.loads(line)
-        if ev.get("name") == "records_consumed":
-            for p in ev.get("partitions", []):
-                pid = p["partition"]
-                min_off = p["minOffset"]
-                max_off = p["maxOffset"]
-                prev = part_last_offset.get(pid, -1)
-                if min_off <= prev:
-                    out_of_order += 1
-                part_last_offset[pid] = max_off
-            # Note: verifiable-consumer emits aggregate counts; value-level check below via count/offsets.
-        elif ev.get("name") == "record_data":
-            consumed.append(int(ev["value"]))
-
-# Also verify total consumed count from records_consumed
-total_consumed_count = 0
-with open(sys.argv[2]) as f:
-    for line in f:
-        line = line.strip()
-        if not line.startswith("{"):
+        parts = line.split("\t")
+        if len(parts) < 3:
             continue
-        ev = json.loads(line)
-        if ev.get("name") == "records_consumed":
-            total_consumed_count += int(ev.get("count", 0))
+        pid = int(parts[0].split(":", 1)[1])
+        off = int(parts[1].split(":", 1)[1])
+        val = int(parts[2])
+        records.append((pid, off, val))
 
-print(f"ORACLE SUMMARY: acked={len(acked)}, producer_errors={errors}, consumed_count={total_consumed_count}, out_of_order={out_of_order}")
+def verify_exact_oracle(acked_set, recs):
+    consumed_vals = [v for (_, _, v) in recs]
+    consumed_set = set(consumed_vals)
+    missing = acked_set - consumed_set
+    dups = len(consumed_vals) - len(consumed_set)
+    # Per-partition offset contiguity & monotonicity check (no silent gaps or regressions)
+    per_part = {}
+    for pid, off, val in recs:
+        per_part.setdefault(pid, []).append((off, val))
+    non_contiguous = 0
+    for pid, items in per_part.items():
+        items.sort(key=lambda x: x[0])
+        for i, (off, _) in enumerate(items):
+            if off != i:
+                non_contiguous += 1
+                break
+    return missing, dups, non_contiguous
+
+# Negative self-test: prove this oracle REJECTS "1 lost + 1 duplicate" (same total count!)
+if len(records) >= 2:
+    corrupted = list(records)
+    corrupted[0] = (corrupted[0][0], corrupted[0][1], corrupted[1][2])
+    neg_missing, neg_dups, _ = verify_exact_oracle(acked, corrupted)
+    assert len(neg_missing) == 1 and neg_dups == 1, (
+        f"ORACLE SELF-TEST FAILED: must catch 1-lost+1-dup (got missing={len(neg_missing)}, dups={neg_dups})"
+    )
+
+missing, dups, non_contiguous = verify_exact_oracle(acked, records)
+print(
+    f"EXACT VALUE-SET ORACLE: acked={len(acked)}, producer_errors={errors}, "
+    f"consumed={len(records)}, missing={len(missing)}, dups={dups}, non_contiguous_parts={non_contiguous}"
+)
 assert len(acked) == 1200, f"Expected 1200 acked messages, got {len(acked)} (errors={errors})"
-assert total_consumed_count == len(acked), f"DATA LOSS OR DUPLICATES: consumed={total_consumed_count} != acked={len(acked)}"
-assert out_of_order == 0, f"OUT-OF-ORDER OFFSETS DETECTED: {out_of_order}"
-print("ORACLE PASS: 0 data loss, 0 duplicates, 0 out-of-order offsets across 3 live faults!")
+assert len(missing) == 0, f"DATA LOSS: {len(missing)} acked messages missing: {sorted(missing)[:10]}"
+assert dups == 0, f"IDEMPOTENT DUPLICATES DETECTED: {dups}"
+assert non_contiguous == 0, f"NON-CONTIGUOUS OFFSETS DETECTED in {non_contiguous} partitions"
+print("ORACLE PASS (incl. negative self-test): exact value-set equality, 0 loss, 0 dups, contiguous offsets!")
 PY
 
 # Verify Prometheus counters incremented on surviving brokers

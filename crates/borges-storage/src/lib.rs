@@ -777,6 +777,20 @@ async fn partition_actor_loop(
                             }
                             let _ = hwm_tx.send(next_offset);
                         }
+                        #[cfg(debug_assertions)]
+                        {
+                            let actual_tail_bytes: usize =
+                                tail_cache.iter().map(|b| b.payload.len()).sum();
+                            debug_assert_eq!(
+                                tail_bytes.local, actual_tail_bytes,
+                                "TailCache byte accounting drift: tracked={} actual={}",
+                                tail_bytes.local, actual_tail_bytes
+                            );
+                            debug_assert!(
+                                flushed_s3_offset.load(Ordering::Acquire) <= next_offset,
+                                "flushed_s3_offset exceeded next_offset"
+                            );
+                        }
                     }
                     Err(e) => {
                         let msg = e.to_string();

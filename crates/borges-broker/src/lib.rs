@@ -3104,4 +3104,438 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn self_differential_four_read_paths_and_two_write_paths_match_byte_for_byte()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-self-diff-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let obj_dir = root.join("obj");
+        std::fs::create_dir_all(&obj_dir)?;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(&obj_dir)?,
+        );
+        let meta: Arc<dyn borges_storage::MetaStore> =
+            Arc::new(borges_storage::RedbMetaStore::open(root.join("meta.redb"))?);
+        meta.create_topic("diff-t", 2)?;
+
+        // Broker 1: writes via BOTH single-partition fast path and multi-partition path.
+        let s1 = StorageManager::with_shared_storage(
+            WalBackend::open(root.join("b1.wal"), WalMode::Null)?,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            std::time::Duration::from_secs(60),
+        );
+        let l1 = TcpListener::bind("127.0.0.1:0").await?;
+        let a1 = l1.local_addr()?;
+        let srv1 = tokio::spawn(
+            BorgesBroker::new(
+                BrokerConfig {
+                    listen_addr: a1,
+                    advertised_host: "127.0.0.1".into(),
+                    advertised_port: a1.port() as i32,
+                },
+                s1.clone(),
+            )
+            .serve(l1),
+        );
+        let mut c1 = TcpStream::connect(a1).await?;
+
+        // Single-partition fast path: 5 batches to p0, 5 batches to p1.
+        for i in 0..5i64 {
+            for pid in 0..2i32 {
+                let batch = build_single_record_batch(
+                    0,
+                    format!("k-{pid}-{i}").as_bytes(),
+                    format!("fast-{pid}-{i}").as_bytes(),
+                );
+                let req = ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(TopicName(StrBytes::from_static_str("diff-t")))
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(pid)
+                                    .with_records(Some(batch)),
+                            ]),
+                    ]);
+                let resp: ProduceResponse = round_trip(
+                    &mut c1,
+                    ApiKey::Produce,
+                    8,
+                    (i * 2 + pid as i64) as i32,
+                    &req,
+                )
+                .await?;
+                assert_eq!(resp.responses[0].partition_responses[0].error_code, 0);
+            }
+        }
+        // Multi-partition path: 5 combined requests writing p0 + p1 together.
+        for i in 5..10i64 {
+            let b0 = build_single_record_batch(
+                0,
+                format!("k-0-{i}").as_bytes(),
+                format!("multi-0-{i}").as_bytes(),
+            );
+            let b1 = build_single_record_batch(
+                0,
+                format!("k-1-{i}").as_bytes(),
+                format!("multi-1-{i}").as_bytes(),
+            );
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("diff-t")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(b0)),
+                            PartitionProduceData::default()
+                                .with_index(1)
+                                .with_records(Some(b1)),
+                        ]),
+                ]);
+            let resp: ProduceResponse =
+                round_trip(&mut c1, ApiKey::Produce, 8, 100 + i as i32, &req).await?;
+            assert_eq!(resp.responses[0].partition_responses[0].error_code, 0);
+            assert_eq!(resp.responses[0].partition_responses[1].error_code, 0);
+        }
+
+        let fetch_all = |h: borges_storage::PartitionHandle| async move {
+            let f = h.fetch(0, 4 * 1024 * 1024).await.unwrap();
+            borges_proto::decode_record_batches(&f.records)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.offset, r.key, r.value))
+                .collect::<Vec<_>>()
+        };
+
+        // Read Path 1: Hot TailCache on Broker 1.
+        let hot_p0 = fetch_all(s1.get_or_create_partition("diff-t", 0).await.unwrap()).await;
+        let hot_p1 = fetch_all(s1.get_or_create_partition("diff-t", 1).await.unwrap()).await;
+        assert_eq!(hot_p0.len(), 10);
+        assert_eq!(hot_p1.len(), 10);
+
+        // Flush to S3 + MetaStore, then compact to Parquet.
+        s1.flush_streamsets().await?;
+        let compactor = Arc::new(borges_lakehouse::LakehouseCompactor::new(
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            2,
+        )?);
+        let report = compactor.compact_topic("diff-t").await?;
+        assert_eq!(report.rows_compacted, 20);
+
+        // Broker 2 (fresh, empty TailCache): Read Path 2 (Cold S3 get_range) & Path 3 (WarmSegmentCache).
+        let s2 = StorageManager::with_shared_storage(
+            WalBackend::open(root.join("b2.wal"), WalMode::Null)?,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            std::time::Duration::from_secs(60),
+        )
+        .with_cold_reader(Arc::clone(&compactor) as Arc<dyn borges_storage::ColdReader>);
+        let h2_p0 = s2.get_or_create_partition("diff-t", 0).await.unwrap();
+        let h2_p1 = s2.get_or_create_partition("diff-t", 1).await.unwrap();
+        let cold_s3_p0 = fetch_all(h2_p0.clone()).await;
+        let cold_s3_p1 = fetch_all(h2_p1.clone()).await;
+        let warm_p0 = fetch_all(h2_p0).await;
+        let warm_p1 = fetch_all(h2_p1).await;
+
+        assert_eq!(
+            cold_s3_p0, hot_p0,
+            "Cold S3 p0 must match Hot TailCache byte-for-byte"
+        );
+        assert_eq!(
+            cold_s3_p1, hot_p1,
+            "Cold S3 p1 must match Hot TailCache byte-for-byte"
+        );
+        assert_eq!(
+            warm_p0, hot_p0,
+            "WarmSegmentCache p0 must match Hot TailCache byte-for-byte"
+        );
+        assert_eq!(
+            warm_p1, hot_p1,
+            "WarmSegmentCache p1 must match Hot TailCache byte-for-byte"
+        );
+
+        // Delete raw S3 Streamsets so Broker 3 MUST replay via Read Path 4 (Parquet cold fallback).
+        let segs0 = meta.get_partition_meta("diff-t", 0)?.segments;
+        for seg in segs0 {
+            let _ = store
+                .delete(&object_store::path::Path::from(seg.object_key))
+                .await;
+        }
+        let s3 = StorageManager::with_shared_storage(
+            WalBackend::open(root.join("b3.wal"), WalMode::Null)?,
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            1024 * 1024,
+            std::time::Duration::from_secs(60),
+        )
+        .with_cold_reader(compactor);
+        let parquet_p0 = fetch_all(s3.get_or_create_partition("diff-t", 0).await.unwrap()).await;
+        let parquet_p1 = fetch_all(s3.get_or_create_partition("diff-t", 1).await.unwrap()).await;
+        assert_eq!(
+            parquet_p0, hot_p0,
+            "Parquet fallback p0 must match Hot TailCache byte-for-byte"
+        );
+        assert_eq!(
+            parquet_p1, hot_p1,
+            "Parquet fallback p1 must match Hot TailCache byte-for-byte"
+        );
+
+        srv1.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_connections_permit_release_metrics_probes_and_pipelined_idempotent_produce()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-limits-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mlistener = TcpListener::bind("127.0.0.1:0").await?;
+        let maddr = mlistener.local_addr()?;
+
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        storage.create_topic("pipe".into(), 1).await;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        )
+        .with_limits(2, 1024 * 1024);
+        let metrics = broker.metrics();
+        let msrv = tokio::spawn(crate::metrics::serve_metrics_http(mlistener, metrics, None));
+        let srv = tokio::spawn(broker.serve(listener));
+
+        // 1. Verify /healthz, /readyz, and /metrics HTTP responses.
+        async fn http_get(addr: SocketAddr, path: &str) -> Result<String> {
+            let mut s = TcpStream::connect(addr).await?;
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await?;
+            let mut out = String::new();
+            s.read_to_string(&mut out).await?;
+            Ok(out)
+        }
+        assert!(http_get(maddr, "/healthz").await?.contains("200 OK"));
+        assert!(http_get(maddr, "/readyz").await?.contains("200 OK"));
+
+        // 2. Verify max_connections=2 rejects 3rd concurrent connection AND releases permits
+        // cleanly across 10 cycles (20 total connections > limit).
+        for _ in 0..10 {
+            let mut c1 = TcpStream::connect(addr).await?;
+            let mut c2 = TcpStream::connect(addr).await?;
+            let _: MetadataResponse =
+                round_trip(&mut c1, ApiKey::Metadata, 9, 1, &MetadataRequest::default()).await?;
+            let _: MetadataResponse =
+                round_trip(&mut c2, ApiKey::Metadata, 9, 1, &MetadataRequest::default()).await?;
+            // 3rd connection while 2 are active must be dropped immediately.
+            let mut c3 = TcpStream::connect(addr).await?;
+            let r3: Result<MetadataResponse> =
+                round_trip(&mut c3, ApiKey::Metadata, 9, 1, &MetadataRequest::default()).await;
+            assert!(
+                r3.is_err(),
+                "3rd concurrent connection must be rejected when max_connections=2"
+            );
+            drop(c1);
+            drop(c2);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 3. Single-connection pipelined `in_flight=8` idempotent Produce to the SAME partition.
+        let mut s = TcpStream::connect(addr).await?;
+        let mut wire = BytesMut::new();
+        for seq in 0..8i32 {
+            let batch = borges_proto::build_idempotent_record_batch(
+                0,
+                b"k",
+                format!("v-{seq}").as_bytes(),
+                55,
+                1,
+                seq,
+                0,
+            );
+            let req = ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("pipe")))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(8)
+                .with_correlation_id(seq + 1);
+            let mut frame = BytesMut::new();
+            frame.put_i32(0);
+            hdr.encode(&mut frame, ApiKey::Produce.request_header_version(8))?;
+            req.encode(&mut frame, 8)?;
+            let flen = (frame.len() - 4) as i32;
+            frame[0..4].copy_from_slice(&flen.to_be_bytes());
+            wire.extend_from_slice(&frame);
+        }
+        s.write_all(&wire).await?;
+        for seq in 0..8i32 {
+            let mut lbuf = [0u8; 4];
+            s.read_exact(&mut lbuf).await?;
+            let rlen = i32::from_be_bytes(lbuf) as usize;
+            let mut rbuf = vec![0u8; rlen];
+            s.read_exact(&mut rbuf).await?;
+            let mut b = Bytes::from(rbuf);
+            let rh = ResponseHeader::decode(&mut b, ProduceResponse::header_version(8))?;
+            assert_eq!(rh.correlation_id, seq + 1);
+            let resp = ProduceResponse::decode(&mut b, 8)?;
+            let pr = &resp.responses[0].partition_responses[0];
+            assert_eq!(pr.error_code, 0, "pipelined seq={seq} failed");
+            assert_eq!(pr.base_offset, i64::from(seq));
+        }
+
+        let metrics_body = http_get(maddr, "/metrics").await?;
+        assert!(metrics_body.contains("borges_produce_requests_total 8"));
+
+        srv.abort();
+        msrv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_and_plaintext_rejection_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-tls-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-days",
+                "1",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(
+            status.success(),
+            "openssl self-signed cert generation failed"
+        );
+
+        let acceptor = crate::security::load_tls_acceptor(&cert_path, &key_path)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        )
+        .with_tls(acceptor);
+        let srv = tokio::spawn(broker.serve(listener));
+
+        // 1. Plaintext Kafka request sent to TLS port MUST be rejected.
+        let mut plain = TcpStream::connect(addr).await?;
+        let plain_res: Result<MetadataResponse> = round_trip(
+            &mut plain,
+            ApiKey::Metadata,
+            9,
+            1,
+            &MetadataRequest::default(),
+        )
+        .await;
+        assert!(
+            plain_res.is_err(),
+            "plaintext traffic to TLS port must fail"
+        );
+
+        // 2. Real TLS handshake + Kafka Metadata round-trip MUST succeed.
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        let mut cert_reader = std::io::BufReader::new(std::fs::File::open(&cert_path)?);
+        for cert in rustls_pemfile::certs(&mut cert_reader) {
+            root_store.add(cert?)?;
+        }
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let client_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = TcpStream::connect(addr).await?;
+        let domain = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost")?;
+        let mut tls = connector.connect(domain, tcp).await?;
+
+        let hdr = RequestHeader::default()
+            .with_request_api_key(ApiKey::Metadata as i16)
+            .with_request_api_version(9)
+            .with_correlation_id(7);
+        let req = MetadataRequest::default();
+        let mut buf = BytesMut::new();
+        buf.put_i32(0);
+        hdr.encode(&mut buf, ApiKey::Metadata.request_header_version(9))?;
+        req.encode(&mut buf, 9)?;
+        let len = (buf.len() - 4) as i32;
+        buf[0..4].copy_from_slice(&len.to_be_bytes());
+        tls.write_all(&buf).await?;
+
+        let mut lbuf = [0u8; 4];
+        tls.read_exact(&mut lbuf).await?;
+        let rlen = i32::from_be_bytes(lbuf) as usize;
+        let mut rbuf = vec![0u8; rlen];
+        tls.read_exact(&mut rbuf).await?;
+        let mut bytes = Bytes::from(rbuf);
+        let rh = ResponseHeader::decode(&mut bytes, MetadataResponse::header_version(9))?;
+        assert_eq!(rh.correlation_id, 7);
+        let md = MetadataResponse::decode(&mut bytes, 9)?;
+        assert_eq!(md.brokers.len(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
