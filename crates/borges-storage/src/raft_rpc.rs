@@ -717,10 +717,7 @@ pub async fn raft_change_membership_rpc(
     Err(last_err)
 }
 
-/// Safely replaces a dead Raft controller online:
-/// 1. Queries the current voter set from a healthy controller;
-/// 2. Adds `add_id` (`add_addr`) as a learner and waits for log/snapshot catch-up;
-/// 3. Atomically updates Raft voting membership to `(voters - {remove_id}) U {add_id}` with `retain=false`.
+/// Safely replaces a dead Raft controller online over plaintext TCP.
 pub async fn raft_replace_controller_rpc(
     controller_addrs: &[String],
     auth_token: &str,
@@ -728,7 +725,30 @@ pub async fn raft_replace_controller_rpc(
     add_addr: String,
     remove_id: Option<NodeId>,
 ) -> Result<BTreeSet<NodeId>> {
-    let pool = RpcConnPool::default();
+    raft_replace_controller_rpc_with_mtls(
+        controller_addrs,
+        auth_token,
+        add_id,
+        add_addr,
+        remove_id,
+        None,
+    )
+    .await
+}
+
+/// Safely replaces a dead Raft controller online over optional mutual TLS (`mTLS`):
+/// 1. Queries the current voter set from a healthy controller;
+/// 2. Adds `add_id` (`add_addr`) as a learner and waits for log/snapshot catch-up;
+/// 3. Atomically updates Raft voting membership to `(voters - {remove_id}) U {add_id}` with `retain=false`.
+pub async fn raft_replace_controller_rpc_with_mtls(
+    controller_addrs: &[String],
+    auth_token: &str,
+    add_id: NodeId,
+    add_addr: String,
+    remove_id: Option<NodeId>,
+    mtls: Option<RaftMtlsConfig>,
+) -> Result<BTreeSet<NodeId>> {
+    let pool = RpcConnPool::with_mtls(mtls);
     let mut voters: Option<BTreeSet<NodeId>> = None;
     let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetMembership");
     for caddr in controller_addrs {
@@ -749,12 +769,64 @@ pub async fn raft_replace_controller_rpc(
         }
     }
     let mut new_voters = voters.ok_or(last_err)?;
-    raft_add_learner_rpc(controller_addrs, auth_token, add_id, add_addr).await?;
+
+    let add_req = RaftRpcReq::AddLearner {
+        token: auth_token.to_string(),
+        node_id: add_id,
+        addr: add_addr,
+    };
+    let mut added = false;
+    let mut add_err = anyhow::anyhow!("no Raft leader accepted add_learner");
+    for caddr in controller_addrs {
+        match pool.call(caddr, &add_req, Duration::from_secs(30)).await {
+            Ok(RaftRpcResp::AdminOk(Ok(()))) => {
+                added = true;
+                break;
+            }
+            Ok(RaftRpcResp::AdminOk(Err(e))) => {
+                add_err = anyhow::anyhow!("controller {caddr} add_learner error: {e}");
+            }
+            Ok(RaftRpcResp::Unauthorized) => {
+                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
+            }
+            Ok(_) => add_err = anyhow::anyhow!("unexpected response from {caddr}"),
+            Err(e) => add_err = e,
+        }
+    }
+    if !added {
+        return Err(add_err);
+    }
+
     new_voters.insert(add_id);
     if let Some(rem) = remove_id {
         new_voters.remove(&rem);
     }
-    raft_change_membership_rpc(controller_addrs, auth_token, new_voters.clone(), false).await?;
+    let cm_req = RaftRpcReq::ChangeMembership {
+        token: auth_token.to_string(),
+        voters: new_voters.clone(),
+        retain: false,
+    };
+    let mut changed = false;
+    let mut cm_err = anyhow::anyhow!("no Raft leader accepted change_membership");
+    for caddr in controller_addrs {
+        match pool.call(caddr, &cm_req, Duration::from_secs(30)).await {
+            Ok(RaftRpcResp::AdminOk(Ok(()))) => {
+                changed = true;
+                break;
+            }
+            Ok(RaftRpcResp::AdminOk(Err(e))) => {
+                cm_err = anyhow::anyhow!("controller {caddr} change_membership error: {e}");
+            }
+            Ok(RaftRpcResp::Unauthorized) => {
+                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
+            }
+            Ok(_) => cm_err = anyhow::anyhow!("unexpected response from {caddr}"),
+            Err(e) => cm_err = e,
+        }
+    }
+    if !changed {
+        return Err(cm_err);
+    }
     Ok(new_voters)
 }
 

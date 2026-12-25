@@ -45,7 +45,10 @@ pub use raft_persistent::{
     raft_change_membership_rpc, raft_replace_controller_rpc, serve_raft_rpc_full,
     serve_raft_rpc_with_heartbeats,
 };
-pub use raft_rpc::{RaftMtlsConfig, load_raft_mtls, serve_raft_rpc_full_with_mtls};
+pub use raft_rpc::{
+    RaftMtlsConfig, load_raft_mtls, raft_replace_controller_rpc_with_mtls,
+    serve_raft_rpc_full_with_mtls,
+};
 pub use streamset::{
     FlushStats, GcStats, OrphanSweepStats, PendingBatch, StreamsetConfig, StreamsetFlusher,
     run_orphan_s3_sweeper_once, run_streamset_gc_once,

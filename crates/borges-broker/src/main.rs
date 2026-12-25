@@ -10,11 +10,11 @@ use borges_proto::build_single_record_batch;
 use borges_storage::{
     ClusterMeta, FileMetaStore, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId,
     RedbMetaStore, RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore,
-    StorageManager, StreamsetConfig, TcpRaftNetworkFactory, raft_replace_controller_rpc,
+    StorageManager, StreamsetConfig, TcpRaftNetworkFactory,
 };
 use borges_wal::{SyncPolicy, WalBackend, WalMode};
 use bytes::{BufMut, Bytes, BytesMut};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use kafka_protocol::messages::{
     ApiKey, CreateTopicsRequest, CreateTopicsResponse, FetchRequest, FetchResponse,
     ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse, ProduceRequest,
@@ -83,6 +83,44 @@ enum BenchKafkaMode {
     Fetch,
 }
 
+/// Shared mutual-TLS (`mTLS`) flags for all internal Raft & controller RPC commands.
+#[derive(Args, Debug, Clone)]
+struct RaftTlsArgs {
+    /// Optional PEM certificate path to enable mandatory mutual TLS (mTLS) on internal Raft/Controller RPCs.
+    #[arg(long)]
+    raft_tls_cert: Option<PathBuf>,
+    /// Optional PEM private key path for internal Raft/Controller mTLS.
+    #[arg(long)]
+    raft_tls_key: Option<PathBuf>,
+    /// Optional PEM CA certificate path for internal Raft/Controller mTLS peer verification.
+    #[arg(long)]
+    raft_tls_ca: Option<PathBuf>,
+    /// Expected TLS server name (SAN) for internal Raft/Controller mTLS (default `localhost`).
+    #[arg(long, default_value = "localhost")]
+    raft_tls_server_name: String,
+}
+
+impl RaftTlsArgs {
+    fn build(&self) -> Result<Option<borges_storage::RaftMtlsConfig>> {
+        match (
+            self.raft_tls_cert.as_ref(),
+            self.raft_tls_key.as_ref(),
+            self.raft_tls_ca.as_ref(),
+        ) {
+            (Some(c), Some(k), Some(ca)) => Ok(Some(borges_storage::load_raft_mtls(
+                c,
+                k,
+                ca,
+                self.raft_tls_server_name.clone(),
+            )?)),
+            (None, None, None) => Ok(None),
+            _ => anyhow::bail!(
+                "--raft-tls-cert, --raft-tls-key, and --raft-tls-ca must all be specified together"
+            ),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
@@ -142,18 +180,8 @@ enum Command {
         /// (prefer `BORGES_RAFT_TOKEN` env var in production to avoid CLI argv exposure).
         #[arg(long)]
         raft_token: Option<String>,
-        /// Optional PEM certificate path to enable mandatory mutual TLS (mTLS) on internal Raft/Controller RPCs.
-        #[arg(long)]
-        raft_tls_cert: Option<PathBuf>,
-        /// Optional PEM private key path for internal Raft/Controller mTLS.
-        #[arg(long)]
-        raft_tls_key: Option<PathBuf>,
-        /// Optional PEM CA certificate path for internal Raft/Controller mTLS peer verification.
-        #[arg(long)]
-        raft_tls_ca: Option<PathBuf>,
-        /// Expected TLS server name (SAN) for internal Raft/Controller mTLS (default `localhost`).
-        #[arg(long, default_value = "localhost")]
-        raft_tls_server_name: String,
+        #[command(flatten)]
+        raft_tls: RaftTlsArgs,
         /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`)
         /// to join as a 100% stateless Data Broker (zero local Raft/redb state).
         #[arg(long)]
@@ -339,22 +367,14 @@ enum Command {
         /// (prefer `BORGES_RAFT_TOKEN` env var in production to avoid CLI argv exposure).
         #[arg(long)]
         raft_token: Option<String>,
+        #[command(flatten)]
+        raft_tls: RaftTlsArgs,
     },
     /// Dedicated stateless Lakehouse Parquet Compactor & Two-Phase S3 GC worker
     /// (decouples heavy CPU/I/O Parquet encoding completely off Raft Controller Leaders).
     Compactor {
-        /// Optional PEM certificate path to enable mandatory mutual TLS (mTLS) on internal Raft/Controller RPCs.
-        #[arg(long)]
-        raft_tls_cert: Option<PathBuf>,
-        /// Optional PEM private key path for internal Raft/Controller mTLS.
-        #[arg(long)]
-        raft_tls_key: Option<PathBuf>,
-        /// Optional PEM CA certificate path for internal Raft/Controller mTLS peer verification.
-        #[arg(long)]
-        raft_tls_ca: Option<PathBuf>,
-        /// Expected TLS server name (SAN) for internal Raft/Controller mTLS (default `localhost`).
-        #[arg(long, default_value = "localhost")]
-        raft_tls_server_name: String,
+        #[command(flatten)]
+        raft_tls: RaftTlsArgs,
         /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`).
         #[arg(long)]
         controller_addrs: String,
@@ -452,10 +472,7 @@ async fn async_main() -> Result<()> {
             raft_dir,
             raft_bootstrap,
             raft_token,
-            raft_tls_cert,
-            raft_tls_key,
-            raft_tls_ca,
-            raft_tls_server_name,
+            raft_tls,
             controller_addrs,
             sync_s3_acks,
             s3_sync_coalesce_ms,
@@ -478,22 +495,7 @@ async fn async_main() -> Result<()> {
             let raft_token = raft_token
                 .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
                 .unwrap_or_else(|| "borges-raft-dev-token".to_string());
-            let raft_mtls = match (
-                raft_tls_cert.as_ref(),
-                raft_tls_key.as_ref(),
-                raft_tls_ca.as_ref(),
-            ) {
-                (Some(c), Some(k), Some(ca)) => Some(borges_storage::load_raft_mtls(
-                    c,
-                    k,
-                    ca,
-                    raft_tls_server_name.clone(),
-                )?),
-                (None, None, None) => None,
-                _ => anyhow::bail!(
-                    "--raft-tls-cert, --raft-tls-key, and --raft-tls-ca must all be specified together"
-                ),
-            };
+            let raft_mtls = raft_tls.build()?;
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
             let recovered_frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
@@ -864,6 +866,7 @@ async fn async_main() -> Result<()> {
             add_addr,
             remove_id,
             raft_token,
+            raft_tls,
         } => {
             let addrs: Vec<String> = controllers
                 .split(',')
@@ -874,12 +877,20 @@ async fn async_main() -> Result<()> {
             let raft_token = raft_token
                 .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
                 .unwrap_or_else(|| "borges-raft-dev-token".to_string());
-            let voters =
-                raft_replace_controller_rpc(&addrs, &raft_token, add_id, add_addr, remove_id)
-                    .await?;
+            let raft_mtls = raft_tls.build()?;
+            let voters = borges_storage::raft_replace_controller_rpc_with_mtls(
+                &addrs,
+                &raft_token,
+                add_id,
+                add_addr,
+                remove_id,
+                raft_mtls,
+            )
+            .await?;
             println!("Raft controller membership updated cleanly: voters={voters:?}");
         }
         Command::Compactor {
+            raft_tls,
             controller_addrs,
             s3_endpoint,
             object_store_dir,
@@ -892,28 +903,8 @@ async fn async_main() -> Result<()> {
             gc_grace_secs,
             gc_dry_run,
             compactor_threads,
-            raft_tls_cert,
-            raft_tls_key,
-            raft_tls_ca,
-            raft_tls_server_name,
         } => {
-            let compactor_mtls = match (
-                raft_tls_cert.as_ref(),
-                raft_tls_key.as_ref(),
-                raft_tls_ca.as_ref(),
-            ) {
-                (Some(c), Some(k), Some(ca)) => Some(borges_storage::load_raft_mtls(
-                    c,
-                    k,
-                    ca,
-                    raft_tls_server_name.clone(),
-                )?),
-                (None, None, None) => None,
-                _ => anyhow::bail!(
-                    "--raft-tls-cert, --raft-tls-key, and --raft-tls-ca must all be specified together"
-                ),
-            };
-            let _ = &compactor_mtls;
+            let compactor_mtls = raft_tls.build()?;
             let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
                 let s3 = AmazonS3Builder::new()
                     .with_endpoint(&endpoint)
@@ -943,7 +934,8 @@ async fn async_main() -> Result<()> {
                 controllers,
                 raft_token,
                 Duration::from_secs(10),
-            )?;
+            )?
+            .with_mtls(compactor_mtls);
             stateless.refresh_state_async().await?;
             let meta: Arc<dyn MetaStore> = Arc::new(stateless.clone());
             let compactor = Arc::new(LakehouseCompactor::new(
