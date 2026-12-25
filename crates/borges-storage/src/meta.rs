@@ -54,6 +54,15 @@ pub struct SegmentCommit {
     pub entry: SegmentEntry,
 }
 
+/// Request to prune already-compacted (or expired) Streamset segment pointers up to
+/// `up_to_offset` (inclusive of segments whose `next_offset <= up_to_offset`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneSegmentEntry {
+    pub topic: String,
+    pub partition: i32,
+    pub up_to_offset: i64,
+}
+
 pub trait MetaStore: Send + Sync {
     /// Creates a topic if absent. Returns `true` if newly created.
     fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool>;
@@ -92,6 +101,28 @@ pub trait MetaStore: Send + Sync {
         topic: &str,
         partition: i32,
     ) -> Result<Option<i64>>;
+
+    /// Phase 1 of two-phase S3 Streamset GC: atomically prunes segment metadata whose
+    /// `next_offset <= up_to_offset` and schedules any Streamset object with zero
+    /// remaining cross-partition references for deletion after `delete_after_ms`.
+    fn prune_segments(
+        &self,
+        _entries: &[PruneSegmentEntry],
+        _delete_after_ms: u64,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Lists tombstoned Streamset object keys whose grace window (`delete_after_ms <= now_ms`)
+    /// has elapsed and are safe for physical S3 deletion.
+    fn list_gc_eligible_objects(&self, _now_ms: u64) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Phase 2 completion: removes physically deleted Streamset keys from the GC tombstone map.
+    fn complete_gc_objects(&self, _object_keys: &[String]) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

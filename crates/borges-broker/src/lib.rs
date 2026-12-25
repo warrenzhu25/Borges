@@ -12,7 +12,7 @@ use borges_proto::{
 };
 use borges_storage::{ClusterMeta, StorageManager};
 use bytes::{Bytes, BytesMut};
-use coordinator::GroupCoordinator;
+use coordinator::{GroupCoordinator, select_group_coordinator};
 use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreateTopicsRequest,
@@ -201,6 +201,18 @@ fn is_partition_leader(cluster: Option<&dyn ClusterMeta>, topic: &str, pid: i32)
     }
     let meta = c.partition_meta(topic, pid);
     meta.leader_id.is_none() || meta.leader_id == Some(c.broker_id())
+}
+
+/// Checks whether this broker is currently the valid Rendezvous coordinator for `group_id`.
+fn is_group_coordinator(cluster: Option<&dyn ClusterMeta>, group_id: &str) -> bool {
+    let Some(c) = cluster else {
+        return true;
+    };
+    if !c.is_local_lease_valid() {
+        return false;
+    }
+    let alive = c.list_alive_brokers();
+    select_group_coordinator(group_id, &alive).is_some_and(|b| b.broker_id == c.broker_id())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,6 +776,25 @@ async fn dispatch_request(
         }
         ApiKey::FindCoordinator => {
             let req = FindCoordinatorRequest::decode(body, api_version)?;
+            // Only Consumer Group coordinators (`key_type == 0`) are supported.
+            let unsupported_type = req.key_type != 0;
+            let resolve_coord = |group_key: &str| -> (i16, i32, String, i32) {
+                if unsupported_type {
+                    return (15, -1, String::new(), -1); // COORDINATOR_NOT_AVAILABLE
+                }
+                if let Some(c) = cluster {
+                    if !c.is_local_lease_valid() {
+                        return (15, -1, String::new(), -1);
+                    }
+                    let alive = c.list_alive_brokers();
+                    match select_group_coordinator(group_key, &alive) {
+                        Some(b) => (0, b.broker_id, b.advertised_host.clone(), b.advertised_port),
+                        None => (15, -1, String::new(), -1),
+                    }
+                } else {
+                    (0, 0, config.advertised_host.clone(), config.advertised_port)
+                }
+            };
             let resp = if api_version >= 4 {
                 let keys = if req.coordinator_keys.is_empty() {
                     vec![req.key]
@@ -773,26 +804,35 @@ async fn dispatch_request(
                 FindCoordinatorResponse::default().with_coordinators(
                     keys.into_iter()
                         .map(|k| {
+                            let (err, nid, host, port) = resolve_coord(k.as_str());
                             Coordinator::default()
                                 .with_key(k)
-                                .with_node_id(BrokerId(0))
-                                .with_host(StrBytes::from_string(config.advertised_host.clone()))
-                                .with_port(config.advertised_port)
-                                .with_error_code(0)
+                                .with_node_id(BrokerId(nid))
+                                .with_host(StrBytes::from_string(host))
+                                .with_port(port)
+                                .with_error_code(err)
                         })
                         .collect(),
                 )
             } else {
+                let (err, nid, host, port) = resolve_coord(req.key.as_str());
                 FindCoordinatorResponse::default()
-                    .with_error_code(0)
-                    .with_node_id(BrokerId(0))
-                    .with_host(StrBytes::from_string(config.advertised_host.clone()))
-                    .with_port(config.advertised_port)
+                    .with_error_code(err)
+                    .with_node_id(BrokerId(nid))
+                    .with_host(StrBytes::from_string(host))
+                    .with_port(port)
             };
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(body, api_version)?;
+            if !is_group_coordinator(cluster, req.group_id.as_str()) {
+                coordinator.evict_group(req.group_id.as_str()).await;
+                let resp = JoinGroupResponse::default()
+                    .with_error_code(16) // NOT_COORDINATOR
+                    .with_generation_id(-1);
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             let (proto_name, proto_meta) = req
                 .protocols
                 .first()
@@ -828,6 +868,11 @@ async fn dispatch_request(
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(body, api_version)?;
+            if !is_group_coordinator(cluster, req.group_id.as_str()) {
+                coordinator.evict_group(req.group_id.as_str()).await;
+                let resp = SyncGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             let assignments = req
                 .assignments
                 .into_iter()
@@ -846,6 +891,11 @@ async fn dispatch_request(
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(body, api_version)?;
+            if !is_group_coordinator(cluster, req.group_id.as_str()) {
+                coordinator.evict_group(req.group_id.as_str()).await;
+                let resp = HeartbeatResponse::default().with_error_code(16); // NOT_COORDINATOR
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             let code = coordinator
                 .heartbeat(
                     req.group_id.as_str(),
@@ -858,6 +908,11 @@ async fn dispatch_request(
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(body, api_version)?;
+            if !is_group_coordinator(cluster, req.group_id.as_str()) {
+                coordinator.evict_group(req.group_id.as_str()).await;
+                let resp = LeaveGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             let member_ids: Vec<String> = if req.members.is_empty() {
                 vec![req.member_id.to_string()]
             } else {
@@ -886,22 +941,30 @@ async fn dispatch_request(
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(body, api_version)?;
             let group_id = req.group_id.to_string();
+            let is_coord = is_group_coordinator(cluster, &group_id);
+            if !is_coord {
+                coordinator.evict_group(&group_id).await;
+            }
             let mut topic_resps = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let topic_name = t.name.to_string();
                 let mut part_resps = Vec::with_capacity(t.partitions.len());
                 for p in t.partitions {
-                    let code = match storage
-                        .commit_consumer_offset(
-                            &group_id,
-                            &topic_name,
-                            p.partition_index,
-                            p.committed_offset,
-                        )
-                        .await
-                    {
-                        Ok(()) => 0,
-                        Err(_) => -1,
+                    let code = if !is_coord {
+                        16 // NOT_COORDINATOR
+                    } else {
+                        match storage
+                            .commit_consumer_offset(
+                                &group_id,
+                                &topic_name,
+                                p.partition_index,
+                                p.committed_offset,
+                            )
+                            .await
+                        {
+                            Ok(()) => 0,
+                            Err(_) => -1,
+                        }
                     };
                     part_resps.push(
                         OffsetCommitResponsePartition::default()
@@ -924,6 +987,15 @@ async fn dispatch_request(
                 let mut group_resps = Vec::with_capacity(req.groups.len());
                 for g in req.groups {
                     let gid = g.group_id.to_string();
+                    if !is_group_coordinator(cluster, &gid) {
+                        coordinator.evict_group(&gid).await;
+                        group_resps.push(
+                            OffsetFetchResponseGroup::default()
+                                .with_group_id(g.group_id)
+                                .with_error_code(16), // NOT_COORDINATOR
+                        );
+                        continue;
+                    }
                     let mut topics_out = Vec::new();
                     for t in g.topics.unwrap_or_default() {
                         let tname = t.name.to_string();
@@ -958,6 +1030,11 @@ async fn dispatch_request(
                 OffsetFetchResponse::default().with_groups(group_resps)
             } else {
                 let gid = req.group_id.to_string();
+                if !is_group_coordinator(cluster, &gid) {
+                    coordinator.evict_group(&gid).await;
+                    let resp = OffsetFetchResponse::default().with_error_code(16); // NOT_COORDINATOR
+                    return Ok(encode_response(correlation_id, api_version, &resp)?);
+                }
                 let mut topics_out = Vec::new();
                 for t in req.topics.unwrap_or_default() {
                     let tname = t.name.to_string();

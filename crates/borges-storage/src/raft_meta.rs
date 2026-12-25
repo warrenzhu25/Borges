@@ -22,7 +22,9 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit, SegmentEntry};
+use crate::meta::{
+    MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit, SegmentEntry,
+};
 
 pub type NodeId = u64;
 
@@ -75,6 +77,16 @@ pub enum MetaCommand {
         partition: i32,
         offset: i64,
     },
+    /// Phase 1 of two-phase S3 Streamset GC: prunes compacted segment entries and
+    /// tombstones unreferenced Streamset objects with a `delete_after_ms` grace deadline.
+    PruneSegments {
+        entries: Vec<PruneSegmentEntry>,
+        delete_after_ms: u64,
+    },
+    /// Phase 2 completion: clears physically deleted object keys from `pending_gc_objects`.
+    CompleteGcObjects {
+        object_keys: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +130,10 @@ pub(crate) struct MetaStateData {
     /// Bounded ring of recently committed `commit_id`s for idempotent retries.
     #[serde(default)]
     pub(crate) recent_commit_ids: VecDeque<String>,
+    /// Tombstoned S3 Streamset objects (`object_key -> delete_after_ms`) with zero
+    /// remaining cross-partition references, awaiting grace-window expiration.
+    #[serde(default)]
+    pub(crate) pending_gc_objects: BTreeMap<String, u64>,
 }
 
 const MAX_RECENT_COMMIT_IDS: usize = 4096;
@@ -349,6 +365,52 @@ impl MetaStateData {
             } => {
                 self.consumer_offsets
                     .insert(Self::offset_key(&group_id, &topic, partition), offset);
+                MetaResponse::Unit
+            }
+            MetaCommand::PruneSegments {
+                entries,
+                delete_after_ms,
+            } => {
+                let mut candidate_keys = std::collections::HashSet::<String>::new();
+                let mut pruned = 0u64;
+                for e in entries {
+                    let key = Self::part_key(&e.topic, e.partition);
+                    if let Some(meta) = self.partitions.get_mut(&key) {
+                        let before = meta.segments.len();
+                        meta.segments.retain(|seg| {
+                            if seg.next_offset <= e.up_to_offset {
+                                candidate_keys.insert(seg.object_key.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        pruned += (before - meta.segments.len()) as u64;
+                    }
+                }
+                if !candidate_keys.is_empty() {
+                    // Cross-partition refcount check: a shared multi-partition Streamset is ONLY
+                    // eligible for GC once ZERO partitions still reference it.
+                    let mut live_keys = std::collections::HashSet::<&str>::new();
+                    for meta in self.partitions.values() {
+                        for seg in &meta.segments {
+                            live_keys.insert(seg.object_key.as_str());
+                        }
+                    }
+                    for obj_key in candidate_keys {
+                        if !live_keys.contains(obj_key.as_str()) {
+                            self.pending_gc_objects
+                                .entry(obj_key)
+                                .or_insert(delete_after_ms);
+                        }
+                    }
+                }
+                MetaResponse::StreamsetId(pruned)
+            }
+            MetaCommand::CompleteGcObjects { object_keys } => {
+                for k in object_keys {
+                    self.pending_gc_objects.remove(&k);
+                }
                 MetaResponse::Unit
             }
         }

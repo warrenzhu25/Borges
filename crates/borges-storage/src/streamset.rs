@@ -403,3 +403,65 @@ async fn flush_batches(
         bytes_flushed: total_bytes,
     })
 }
+
+/// Summary of a single Phase-2 S3 Streamset garbage-collection pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub eligible: usize,
+    pub deleted: usize,
+    pub dry_run: bool,
+}
+
+/// Phase 2 of two-phase S3 Streamset GC: lists tombstoned `.bst` objects whose
+/// Raft-committed `delete_after_ms <= now_ms` grace window has elapsed, deletes them
+/// idempotently from `ObjectStore` (treating `NotFound` as success), and clears them
+/// from `MetaStore::complete_gc_objects`.
+///
+/// Safe against Mode A in-flight uploads (only Raft-tombstoned objects are ever touched)
+/// and active cold Fetchers (grace window exceeds max metadata staleness + S3 fetch RTT).
+pub async fn run_streamset_gc_once(
+    store: &Arc<dyn ObjectStore>,
+    meta: &Arc<dyn MetaStore>,
+    now_ms: u64,
+    dry_run: bool,
+) -> Result<GcStats> {
+    let meta_list = Arc::clone(meta);
+    let eligible = tokio::task::spawn_blocking(move || meta_list.list_gc_eligible_objects(now_ms))
+        .await
+        .map_err(|e| anyhow::anyhow!("list_gc_eligible_objects task panicked: {e}"))??;
+
+    if eligible.is_empty() || dry_run {
+        return Ok(GcStats {
+            eligible: eligible.len(),
+            deleted: 0,
+            dry_run,
+        });
+    }
+
+    let mut deleted = Vec::with_capacity(eligible.len());
+    for key in &eligible {
+        let path = ObjectPath::from(key.as_str());
+        match store.delete(&path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                deleted.push(key.clone());
+            }
+            Err(e) => {
+                warn!(object_key = %key, error = %e, "failed to delete GC-eligible Streamset; will retry next pass");
+            }
+        }
+    }
+
+    if !deleted.is_empty() {
+        let meta_done = Arc::clone(meta);
+        let completed = deleted.clone();
+        tokio::task::spawn_blocking(move || meta_done.complete_gc_objects(&completed))
+            .await
+            .map_err(|e| anyhow::anyhow!("complete_gc_objects task panicked: {e}"))??;
+    }
+
+    Ok(GcStats {
+        eligible: eligible.len(),
+        deleted: deleted.len(),
+        dry_run: false,
+    })
+}

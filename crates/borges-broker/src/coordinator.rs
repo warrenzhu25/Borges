@@ -4,8 +4,46 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use borges_storage::BrokerInfo;
 use bytes::Bytes;
 use tokio::sync::RwLock;
+
+/// Fixed-seed 64-bit FNV-1a hash (deterministic across processes, OSes, and Rust versions).
+#[inline]
+fn fnv1a_64_pair(broker_id: i32, group_id: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET_BASIS;
+    for b in broker_id.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(PRIME);
+    for b in group_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(PRIME);
+    }
+    // Final avalanche mix (SplitMix64) for uniform Rendezvous weight distribution.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
+}
+
+/// Deterministic Rendezvous (Highest Random Weight) coordinator selection over alive
+/// brokers. Unlike `hash % N` (which remaps ~75% of groups on 3->4 scale-out), HRW
+/// remaps only `~1/(N+1)` groups and uses immutable `broker_id`s with deterministic
+/// tie-breaking so every broker agrees without extra Raft traffic.
+pub fn select_group_coordinator<'a>(
+    group_id: &str,
+    alive: &'a [BrokerInfo],
+) -> Option<&'a BrokerInfo> {
+    alive
+        .iter()
+        .max_by_key(|b| (fnv1a_64_pair(b.broker_id, group_id), b.broker_id))
+}
 
 #[derive(Debug, Clone)]
 pub struct MemberState {
@@ -148,5 +186,64 @@ impl GroupCoordinator {
             }
         }
         0
+    }
+
+    /// Evicts any cached in-memory group state when this broker is no longer the
+    /// Rendezvous coordinator for `group_id`.
+    pub async fn evict_group(&self, group_id: &str) {
+        self.groups.write().await.remove(group_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(id: i32) -> BrokerInfo {
+        BrokerInfo {
+            broker_id: id,
+            incarnation_id: 1,
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: 19090 + id,
+            raft_addr: String::new(),
+            alive: true,
+        }
+    }
+
+    #[test]
+    fn rendezvous_coordinator_is_deterministic_and_minimal_disruption() {
+        assert!(select_group_coordinator("g1", &[]).is_none());
+
+        let b3 = vec![broker(1), broker(2), broker(3)];
+        let b4 = vec![broker(1), broker(2), broker(3), broker(4)];
+
+        // Order-independent across different broker slice orderings.
+        let b3_rev = vec![broker(3), broker(1), broker(2)];
+        for i in 0..100 {
+            let gid = format!("consumer-group-{i}");
+            assert_eq!(
+                select_group_coordinator(&gid, &b3).unwrap().broker_id,
+                select_group_coordinator(&gid, &b3_rev).unwrap().broker_id
+            );
+        }
+
+        // Scaling 3 -> 4 should only move groups TO Broker #4 (~25%), NEVER between 1, 2, 3.
+        let mut moved = 0usize;
+        for i in 0..400 {
+            let gid = format!("svc-group-{i}");
+            let before = select_group_coordinator(&gid, &b3).unwrap().broker_id;
+            let after = select_group_coordinator(&gid, &b4).unwrap().broker_id;
+            if before != after {
+                assert_eq!(
+                    after, 4,
+                    "HRW must only move groups to newly added broker 4"
+                );
+                moved += 1;
+            }
+        }
+        assert!(
+            (60..=150).contains(&moved),
+            "expected ~25% (100/400) groups moved on 3->4, got {moved}"
+        );
     }
 }

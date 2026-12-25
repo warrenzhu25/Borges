@@ -38,7 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit};
+use crate::meta::{MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit};
 use crate::raft_meta::{
     BrokerInfo, MetaCommand, MetaResponse, MetaStateData, NodeId, RaftSegmentCommit, TypeConfig,
 };
@@ -67,6 +67,8 @@ struct SmHeader {
     last_membership: StoredMembership<NodeId, BasicNode>,
     next_streamset_id: u64,
     recent_commit_ids: std::collections::VecDeque<String>,
+    #[serde(default)]
+    pending_gc_objects: BTreeMap<String, u64>,
 }
 
 struct SmDelta {
@@ -439,6 +441,7 @@ impl RedbRaftStateMachine {
                     last_membership: hdr.last_membership,
                     next_streamset_id: hdr.next_streamset_id,
                     recent_commit_ids: hdr.recent_commit_ids,
+                    pending_gc_objects: hdr.pending_gc_objects,
                     ..Default::default()
                 };
                 for entry in rtxn.open_table(SM_TOPICS_TABLE)?.iter()? {
@@ -509,6 +512,15 @@ impl RedbRaftStateMachine {
     pub fn list_all_brokers(&self) -> Vec<BrokerInfo> {
         let g = self.state.read().unwrap();
         g.brokers.values().cloned().collect()
+    }
+
+    pub fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
+        let g = self.state.read().unwrap();
+        g.pending_gc_objects
+            .iter()
+            .filter(|(_, delete_after)| **delete_after <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     pub(crate) fn snapshot_data(&self) -> MetaStateData {
@@ -586,6 +598,7 @@ impl RedbRaftStateMachine {
             last_membership: data.last_membership,
             next_streamset_id: data.next_streamset_id,
             recent_commit_ids: data.recent_commit_ids,
+            pending_gc_objects: data.pending_gc_objects,
         })
         .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
         let partitions: Vec<(String, Vec<u8>)> = data
@@ -844,6 +857,13 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                 dirty_offsets
                                     .insert(MetaStateData::offset_key(group_id, topic, *partition));
                             }
+                            MetaCommand::PruneSegments { entries, .. } => {
+                                for e in entries {
+                                    dirty_partitions
+                                        .insert(MetaStateData::part_key(&e.topic, e.partition));
+                                }
+                            }
+                            MetaCommand::CompleteGcObjects { .. } => {}
                         }
                         resps.push(g.apply(cmd));
                     }
@@ -859,6 +879,7 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 last_membership: g.last_membership.clone(),
                 next_streamset_id: g.next_streamset_id,
                 recent_commit_ids: g.recent_commit_ids.clone(),
+                pending_gc_objects: g.pending_gc_objects.clone(),
             })
             .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
 
@@ -1649,6 +1670,27 @@ impl MetaStore for NetworkRaftMetaStore {
         partition: i32,
     ) -> Result<Option<i64>> {
         Ok(self.sm.fetch_consumer_offset(group_id, topic, partition))
+    }
+
+    fn prune_segments(&self, entries: &[PruneSegmentEntry], delete_after_ms: u64) -> Result<usize> {
+        match self.write_blocking(MetaCommand::PruneSegments {
+            entries: entries.to_vec(),
+            delete_after_ms,
+        })? {
+            MetaResponse::StreamsetId(n) => Ok(n as usize),
+            _ => anyhow::bail!("unexpected raft response for prune_segments"),
+        }
+    }
+
+    fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
+        Ok(self.sm.list_gc_eligible_objects(now_ms))
+    }
+
+    fn complete_gc_objects(&self, object_keys: &[String]) -> Result<()> {
+        self.write_blocking(MetaCommand::CompleteGcObjects {
+            object_keys: object_keys.to_vec(),
+        })?;
+        Ok(())
     }
 }
 
@@ -2479,6 +2521,175 @@ mod tests {
         for r in rafts {
             let _ = r.shutdown().await;
         }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_phase_streamset_gc_respects_cross_partition_refcount_and_grace_window()
+    -> Result<()> {
+        use crate::meta::SegmentEntry;
+        use crate::streamset::run_streamset_gc_once;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let shared_key = "streamsets/shared-p0-p1.bst".to_string();
+        store
+            .put(
+                &ObjectPath::from(shared_key.as_str()),
+                bytes::Bytes::from_static(b"payload").into(),
+            )
+            .await?;
+
+        // Build a 1-node persistent Raft MetaStore backed by redb.
+        let root = std::env::temp_dir().join(format!(
+            "borges-gc-raft-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let token = "gc-test-token";
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let cfg = Arc::new(
+            openraft::Config {
+                heartbeat_interval: 50,
+                election_timeout_min: 120,
+                election_timeout_max: 240,
+                ..Default::default()
+            }
+            .validate()?,
+        );
+        let log_store = RedbRaftLogStore::open(root.join("raft-log.redb"))?;
+        let sm = RedbRaftStateMachine::open(&root)?;
+        let raft = Raft::new(
+            1,
+            cfg,
+            TcpRaftNetworkFactory::new(token),
+            log_store,
+            sm.clone(),
+        )
+        .await?;
+        let rpc = tokio::spawn(serve_raft_rpc_full(
+            listener,
+            raft.clone(),
+            sm.clone(),
+            token.to_string(),
+            HeartbeatTracker::default(),
+        ));
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, BasicNode { addr: addr.clone() });
+        raft.initialize(nodes).await?;
+        for _ in 0..40 {
+            if raft.metrics().borrow().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut peers = BTreeMap::new();
+        peers.insert(1, addr);
+        let meta: Arc<dyn MetaStore> = Arc::new(NetworkRaftMetaStore::new(
+            1,
+            1,
+            raft.clone(),
+            sm.clone(),
+            peers,
+            token.to_string(),
+            HeartbeatTracker::default(),
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+        ));
+
+        meta.create_topic("orders", 2)?;
+        let e0 = meta.acquire_partition_lease("orders", 0)?.lease_epoch;
+        let e1 = meta.acquire_partition_lease("orders", 1)?.lease_epoch;
+        meta.commit_streamset(&[
+            SegmentCommit {
+                topic: "orders".into(),
+                partition: 0,
+                expected_epoch: e0,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 100,
+                    object_key: shared_key.clone(),
+                    byte_offset: 0,
+                    byte_len: 4,
+                },
+            },
+            SegmentCommit {
+                topic: "orders".into(),
+                partition: 1,
+                expected_epoch: e1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 50,
+                    object_key: shared_key.clone(),
+                    byte_offset: 4,
+                    byte_len: 3,
+                },
+            },
+        ])?;
+
+        // Prune ONLY partition 0: shared Streamset MUST NOT be tombstoned while partition 1 still references it!
+        let pruned_p0 = meta.prune_segments(
+            &[PruneSegmentEntry {
+                topic: "orders".into(),
+                partition: 0,
+                up_to_offset: 100,
+            }],
+            1_000,
+        )?;
+        assert_eq!(pruned_p0, 1);
+        assert!(meta.list_gc_eligible_objects(9_999)?.is_empty());
+
+        // Prune partition 1 past offset 50: refcount hits 0 -> tombstoned with delete_after_ms = 5_000.
+        let pruned_p1 = meta.prune_segments(
+            &[PruneSegmentEntry {
+                topic: "orders".into(),
+                partition: 1,
+                up_to_offset: 50,
+            }],
+            5_000,
+        )?;
+        assert_eq!(pruned_p1, 1);
+
+        // Before grace deadline (now = 4_999): NOT eligible for physical deletion yet.
+        let before = run_streamset_gc_once(&store, &meta, 4_999, false).await?;
+        assert_eq!(before.eligible, 0);
+        assert!(
+            store
+                .head(&ObjectPath::from(shared_key.as_str()))
+                .await
+                .is_ok()
+        );
+
+        // Dry-run at grace deadline (now = 5_000): reports 1 eligible, deletes 0.
+        let dry = run_streamset_gc_once(&store, &meta, 5_000, true).await?;
+        assert_eq!(dry.eligible, 1);
+        assert_eq!(dry.deleted, 0);
+        assert!(
+            store
+                .head(&ObjectPath::from(shared_key.as_str()))
+                .await
+                .is_ok()
+        );
+
+        // Live GC at grace deadline (now = 5_000): physically deletes S3 object & clears tombstone.
+        let live = run_streamset_gc_once(&store, &meta, 5_000, false).await?;
+        assert_eq!(live.eligible, 1);
+        assert_eq!(live.deleted, 1);
+        assert!(
+            store
+                .head(&ObjectPath::from(shared_key.as_str()))
+                .await
+                .is_err()
+        );
+        assert!(meta.list_gc_eligible_objects(9_999)?.is_empty());
+
+        rpc.abort();
+        let _ = raft.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

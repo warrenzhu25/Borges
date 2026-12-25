@@ -29,7 +29,8 @@ use object_store::path::Path as ObjectPath;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 pub use meta::{
-    FileMetaStore, MetaError, MetaStore, PartitionMeta, RedbMetaStore, SegmentCommit, SegmentEntry,
+    FileMetaStore, MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, RedbMetaStore,
+    SegmentCommit, SegmentEntry,
 };
 pub use raft_meta::{BrokerInfo, LocalRaftRouter, NodeId, RaftMetaStore, TypeConfig};
 pub use raft_persistent::{
@@ -37,7 +38,7 @@ pub use raft_persistent::{
     StatelessClusterMetaStore, TcpRaftNetworkFactory, serve_raft_rpc_full,
     serve_raft_rpc_with_heartbeats,
 };
-pub use streamset::{FlushStats, PendingBatch, StreamsetFlusher};
+pub use streamset::{FlushStats, GcStats, PendingBatch, StreamsetFlusher, run_streamset_gc_once};
 
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
 /// can transparently replay historical records from Parquet after raw Streamset
