@@ -693,6 +693,20 @@ async fn partition_actor_loop(
                                     let _ = hwm_tx.send(next_offset);
                                 }
                                 Err(e) => {
+                                    // Uncertain Mode-A commit outcome (e.g., Raft leader killed
+                                    // after quorum commit but before TCP reply): resync local
+                                    // `next_offset` and `producer_states` from MetaStore so the
+                                    // producer's retry is deduplicated cleanly instead of duplicating.
+                                    if let Some(ref ms) = meta_store
+                                        && let Ok(fresh) = ms.get_partition_meta(&topic, partition)
+                                    {
+                                        next_offset = next_offset.max(fresh.next_offset);
+                                        flushed_s3_offset
+                                            .fetch_max(fresh.next_offset, Ordering::Release);
+                                        for (pid, st) in fresh.producer_states {
+                                            producer_states.insert(pid, st);
+                                        }
+                                    }
                                     let msg = e.to_string();
                                     for (_, _, _, _, reply) in staged {
                                         let _ = reply.send(Err(anyhow::anyhow!("{msg}")));

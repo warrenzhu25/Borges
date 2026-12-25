@@ -166,6 +166,9 @@ enum Command {
         /// Dry-run mode for background S3 Streamset GC (reports eligible objects without deleting).
         #[arg(long, default_value_t = false)]
         gc_dry_run: bool,
+        /// Optional HTTP listen address for Prometheus `/metrics`, `/healthz`, and `/readyz` probes.
+        #[arg(long)]
+        metrics_listen: Option<SocketAddr>,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -332,6 +335,7 @@ async fn async_main() -> Result<()> {
             gc_interval_secs,
             gc_grace_secs,
             gc_dry_run,
+            metrics_listen,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
@@ -568,8 +572,21 @@ async fn async_main() -> Result<()> {
                 },
                 storage,
             );
+            let metrics_cluster = cluster_store.clone();
             if let Some(cluster) = cluster_store {
                 broker = broker.with_cluster(cluster);
+            }
+            if let Some(maddr) = metrics_listen {
+                let mlistener = TcpListener::bind(maddr).await?;
+                let m = broker.metrics();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        borges_broker::metrics::serve_metrics_http(mlistener, m, metrics_cluster)
+                            .await
+                    {
+                        tracing::error!(error = %e, "metrics HTTP server stopped");
+                    }
+                });
             }
             if let Some(stateless) = stateless_handle {
                 let mut sigterm =

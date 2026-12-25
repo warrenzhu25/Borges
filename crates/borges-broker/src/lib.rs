@@ -1,6 +1,7 @@
 //! Borges Kafka-compatible TCP broker server built on Tokio.
 
 pub mod coordinator;
+pub mod metrics;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use kafka_protocol::messages::{
     produce_response::{PartitionProduceResponse, TopicProduceResponse},
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
+use metrics::BrokerMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, info};
@@ -62,6 +64,7 @@ pub struct BorgesBroker {
     storage: StorageManager,
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
+    metrics: Arc<BrokerMetrics>,
 }
 
 impl BorgesBroker {
@@ -71,12 +74,17 @@ impl BorgesBroker {
             storage,
             coordinator: GroupCoordinator::new(),
             cluster: None,
+            metrics: Arc::new(BrokerMetrics::default()),
         }
     }
 
     pub fn with_cluster(mut self, cluster: Arc<dyn ClusterMeta>) -> Self {
         self.cluster = Some(cluster);
         self
+    }
+
+    pub fn metrics(&self) -> Arc<BrokerMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
@@ -92,14 +100,22 @@ impl BorgesBroker {
             let config = Arc::clone(&self.config);
             let coordinator = self.coordinator.clone();
             let cluster = self.cluster.clone();
+            let metrics = Arc::clone(&self.metrics);
             tokio::spawn(async move {
                 if let Err(e) =
-                    handle_connection(socket, config, storage, coordinator, cluster).await
+                    handle_connection(socket, config, storage, coordinator, cluster, metrics).await
                 {
                     debug!(%peer, error = %e, "connection closed");
                 }
             });
         }
+    }
+}
+
+struct ActiveConnGuard(Arc<BrokerMetrics>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -113,7 +129,10 @@ async fn handle_connection(
     storage: StorageManager,
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
+    metrics: Arc<BrokerMetrics>,
 ) -> Result<()> {
+    metrics.active_connections.fetch_add(1, Ordering::Relaxed);
+    let _conn_guard = ActiveConnGuard(Arc::clone(&metrics));
     const MAX_IN_FLIGHT: usize = 16;
     let (mut reader, mut writer) = socket.into_split();
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
@@ -135,6 +154,7 @@ async fn handle_connection(
                 storage.clone(),
                 coordinator.clone(),
                 cluster.clone(),
+                Arc::clone(&metrics),
             ));
         }
 
@@ -183,8 +203,10 @@ async fn dispatch_request_owned(
     storage: StorageManager,
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
+    metrics: Arc<BrokerMetrics>,
 ) -> Result<Bytes> {
-    dispatch_request(
+    let body_len = body.len() as u64;
+    let res = dispatch_request(
         api_key,
         api_version,
         correlation_id,
@@ -194,7 +216,35 @@ async fn dispatch_request_owned(
         &coordinator,
         cluster.as_deref(),
     )
-    .await
+    .await;
+    match api_key {
+        ApiKey::Produce => {
+            metrics
+                .produce_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .produce_bytes_total
+                .fetch_add(body_len, Ordering::Relaxed);
+            if res.is_err() {
+                metrics.produce_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ApiKey::Fetch => {
+            metrics.fetch_requests_total.fetch_add(1, Ordering::Relaxed);
+            match &res {
+                Ok(out) => {
+                    metrics
+                        .fetch_bytes_total
+                        .fetch_add(out.len() as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    metrics.fetch_errors_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        _ => {}
+    }
+    res
 }
 
 /// Checks whether this broker is currently the valid leased leader for `(topic, partition)`.
@@ -218,6 +268,20 @@ fn produce_error_code(e: &anyhow::Error) -> i16 {
         47 // INVALID_PRODUCER_EPOCH
     } else if msg.contains("unsupported compression codec") {
         76 // UNSUPPORTED_COMPRESSION_TYPE
+    } else if msg.contains("stale lease epoch")
+        || msg.contains("StaleLeaseEpoch")
+        || msg.contains("not leader")
+    {
+        6 // NOT_LEADER_OR_FOLLOWER (retriable + triggers Metadata refresh)
+    } else if msg.contains("S3 PUT failed")
+        || msg.contains("ForwardToLeader")
+        || msg.contains("no Raft")
+        || msg.contains("timeout")
+        || msg.contains("RPC")
+        || msg.contains("raft")
+        || msg.contains("closed")
+    {
+        7 // REQUEST_TIMED_OUT (retriable across transient S3/Raft faults)
     } else {
         -1 // UNKNOWN_SERVER_ERROR
     }

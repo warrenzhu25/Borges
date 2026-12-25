@@ -397,6 +397,19 @@ impl MetaStateData {
                 for c in commits {
                     let key = Self::part_key(&c.topic, c.partition);
                     let meta = self.partitions.entry(key).or_default();
+                    // Linearizable Raft-level idempotent producer dedup: if an uncertain
+                    // commit retry arrives after a Raft leader crash, skip re-appending any
+                    // segment whose producer sequence range is already committed.
+                    let is_idempotent_dup = !c.producer_updates.is_empty()
+                        && c.producer_updates.iter().all(|(pid, incoming)| {
+                            meta.producer_states.get(pid).is_some_and(|existing| {
+                                incoming.producer_epoch == existing.producer_epoch
+                                    && incoming.last_sequence <= existing.last_sequence
+                            })
+                        });
+                    if is_idempotent_dup {
+                        continue;
+                    }
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
