@@ -60,9 +60,11 @@ echo "=== 3 Raft Controller brokers online ==="
 echo "=== Initial 8-partition distribution across 3 brokers ==="
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --describe --topic elastic-e2e
 
-echo "=== Producing 10,000 records across 3 brokers ==="
-"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic elastic-e2e --num-records 10000 --record-size 256 --throughput -1 \
-  --producer-props bootstrap.servers=127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+echo "=== Producing 1,000 verifiable records across 3 brokers ==="
+"$KAFKA_BIN/kafka-verifiable-producer.sh" \
+  --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 \
+  --topic elastic-e2e --max-messages 1000 --value-prefix 100 \
+  >"$WORK/prod1.jsonl"
 
 echo "=== SCALE-OUT (3 -> 4): Starting 100% Stateless Data Broker #4 (zero Raft, zero redb!) ==="
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19194 --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
@@ -71,19 +73,39 @@ echo "=== SCALE-OUT (3 -> 4): Starting 100% Stateless Data Broker #4 (zero Raft,
 B4=$!
 for _ in $(seq 1 100); do ss -ltn "sport = :19194" | grep -q ":19194" && break; sleep 0.1; done
 
-echo "=== Post-scale-out 8-partition distribution across 4 brokers (expected 2 each!) ==="
-"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19194 --describe --topic elastic-e2e
+echo "=== Post-scale-out 8-partition distribution across 4 brokers (expected Broker #4 active!) ==="
+SCALE_OUT_DESC="$("$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19194 --describe --topic elastic-e2e)"
+echo "$SCALE_OUT_DESC"
+echo "$SCALE_OUT_DESC" | grep -q "Leader: 4" || { echo "ERROR: Broker #4 did not take over any partitions on scale-out!" >&2; exit 1; }
 
-echo "=== Producing 10,000 more records across 4 brokers (including Stateless Broker #4) ==="
-"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic elastic-e2e --num-records 10000 --record-size 256 --throughput -1 \
-  --producer-props bootstrap.servers=127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193,127.0.0.1:19194 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+echo "=== Producing 1,000 more verifiable records across 4 brokers (including Stateless Broker #4) ==="
+"$KAFKA_BIN/kafka-verifiable-producer.sh" \
+  --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193,127.0.0.1:19194 \
+  --topic elastic-e2e --max-messages 1000 --value-prefix 200 \
+  >"$WORK/prod2.jsonl"
 
 sleep 1.0
 echo "=== SCALE-IN (4 -> 3): Sending SIGTERM to Stateless Broker #4 (instant DrainBroker!) ==="
 kill -TERM "$B4"; wait "$B4" 2>/dev/null || true; B4=""
 
 echo "=== Post-drain 8-partition distribution across 3 brokers (Broker #4 must be gone!) ==="
-"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --describe --topic elastic-e2e
+SCALE_IN_DESC="$("$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --describe --topic elastic-e2e)"
+echo "$SCALE_IN_DESC"
+if echo "$SCALE_IN_DESC" | grep -q "Leader: 4"; then
+  echo "ERROR: Broker #4 still listed as partition leader after SIGTERM drain!" >&2
+  exit 1
+fi
 
-echo "=== Consuming all 20,000 records from surviving 3 brokers + S3 via official Kafka 4.x Java Consumer ==="
-"$KAFKA_BIN/kafka-consumer-perf-test.sh" --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 --topic elastic-e2e --messages 20000 --timeout 15000 2>/dev/null
+echo "=== Consuming all 2,000 verifiable records from surviving 3 brokers + S3 ==="
+"$KAFKA_BIN/kafka-console-consumer.sh" \
+  --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 \
+  --topic elastic-e2e --from-beginning \
+  --property print.partition=true --property print.offset=true \
+  --timeout-ms 10000 \
+  >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
+
+python3 benchmarks/verify_history.py \
+  --producer "$WORK/prod1.jsonl" \
+  --producer "$WORK/prod2.jsonl" \
+  --consumed "$WORK/consumed.tsv" \
+  --min-acked 2000

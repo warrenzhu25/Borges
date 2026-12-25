@@ -221,81 +221,11 @@ echo "=== [4/5] Running Kafka 4.x ConsoleConsumer + Exact Value-Set History Orac
   --timeout-ms 10000 \
   >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
 
-python3 - "$WORK/producer.jsonl" "$WORK/consumed.tsv" <<'PY'
-import json, sys
-
-acked = set()
-errors = 0
-error_types = {}
-with open(sys.argv[1]) as f:
-    for line in f:
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        ev = json.loads(line)
-        if ev.get("name") == "producer_send_success":
-            acked.add(int(ev["value"]))
-        elif ev.get("name") == "producer_send_error":
-            errors += 1
-            k = f"{ev.get('exception')}: {ev.get('message', '')[:120]}"
-            error_types[k] = error_types.get(k, 0) + 1
-if error_types:
-    print("PRODUCER ERROR BREAKDOWN:", error_types)
-
-# Parse exact (partition, offset, value) tuples emitted by kafka-console-consumer.sh
-# Format: "Partition:3\tOffset:42\t123"
-records = []
-with open(sys.argv[2]) as f:
-    for line in f:
-        line = line.strip()
-        if not line.startswith("Partition:"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        pid = int(parts[0].split(":", 1)[1])
-        off = int(parts[1].split(":", 1)[1])
-        val = int(parts[2])
-        records.append((pid, off, val))
-
-def verify_exact_oracle(acked_set, recs):
-    consumed_vals = [v for (_, _, v) in recs]
-    consumed_set = set(consumed_vals)
-    missing = acked_set - consumed_set
-    dups = len(consumed_vals) - len(consumed_set)
-    # Per-partition offset contiguity & monotonicity check (no silent gaps or regressions)
-    per_part = {}
-    for pid, off, val in recs:
-        per_part.setdefault(pid, []).append((off, val))
-    non_contiguous = 0
-    for pid, items in per_part.items():
-        items.sort(key=lambda x: x[0])
-        for i, (off, _) in enumerate(items):
-            if off != i:
-                non_contiguous += 1
-                break
-    return missing, dups, non_contiguous
-
-# Negative self-test: prove this oracle REJECTS "1 lost + 1 duplicate" (same total count!)
-if len(records) >= 2:
-    corrupted = list(records)
-    corrupted[0] = (corrupted[0][0], corrupted[0][1], corrupted[1][2])
-    neg_missing, neg_dups, _ = verify_exact_oracle(acked, corrupted)
-    assert len(neg_missing) == 1 and neg_dups == 1, (
-        f"ORACLE SELF-TEST FAILED: must catch 1-lost+1-dup (got missing={len(neg_missing)}, dups={neg_dups})"
-    )
-
-missing, dups, non_contiguous = verify_exact_oracle(acked, records)
-print(
-    f"EXACT VALUE-SET ORACLE: acked={len(acked)}, producer_errors={errors}, "
-    f"consumed={len(records)}, missing={len(missing)}, dups={dups}, non_contiguous_parts={non_contiguous}"
-)
-assert len(acked) == 1200, f"Expected 1200 acked messages, got {len(acked)} (errors={errors})"
-assert len(missing) == 0, f"DATA LOSS: {len(missing)} acked messages missing: {sorted(missing)[:10]}"
-assert dups == 0, f"IDEMPOTENT DUPLICATES DETECTED: {dups}"
-assert non_contiguous == 0, f"NON-CONTIGUOUS OFFSETS DETECTED in {non_contiguous} partitions"
-print("ORACLE PASS (incl. negative self-test): exact value-set equality, 0 loss, 0 dups, contiguous offsets!")
-PY
+python3 benchmarks/verify_history.py --self-test
+python3 benchmarks/verify_history.py \
+  --producer "$WORK/producer.jsonl" \
+  --consumed "$WORK/consumed.tsv" \
+  --min-acked 1200
 
 # Verify Prometheus counters incremented on surviving brokers
 TOTAL_PRODUCE=$(

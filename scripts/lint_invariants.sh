@@ -31,6 +31,9 @@ elif [[ "${CI:-}" == "true" ]]; then
   fail=1
 fi
 
+# 4. Run shared E2E history verifier negative self-test (<0.05s).
+python3 benchmarks/verify_history.py --self-test || fail=1
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

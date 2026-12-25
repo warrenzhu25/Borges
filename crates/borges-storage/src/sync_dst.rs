@@ -413,6 +413,12 @@ enum SimDefect {
     /// Swaps the stored `record_id` of two adjacent offsets in S3 payload (invisible to
     /// set-equality + contiguous-offset checks, caught immediately by Ordered-History Oracle!).
     SwapAdjacentRecordOrder,
+    /// Drops a live S3 object during GC without checking `is_object_referenced`.
+    GcDeleteLiveObject,
+    /// Drops a committed record payload from the uploaded S3 object.
+    DropCommittedRecord,
+    /// Overwrites the new record payload with the previous offset's `record_id` (duplicate + loss).
+    DuplicatePreviousRecord,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +600,22 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                             *prev_rec = cur_rec;
                             obj_records.insert((p, off), old_prev);
                         }
+                    } else if defect == SimDefect::DropCommittedRecord && !obj_records.is_empty() {
+                        let first_key = *obj_records.keys().next().unwrap();
+                        obj_records.remove(&first_key);
+                    } else if defect == SimDefect::DuplicatePreviousRecord && obj_records.len() == 1
+                    {
+                        let (&(p, off), _) = obj_records.iter().next().unwrap();
+                        if off > 0
+                            && let Some(prev_seg) = meta.partitions
+                                [&MetaStateData::part_key("sim-topic", p)]
+                                .segments
+                                .last()
+                            && let Some(prev_obj) = s3_payloads.get(&prev_seg.object_key)
+                            && let Some(&prev_rec) = prev_obj.get(&(p, off - 1))
+                        {
+                            obj_records.insert((p, off), prev_rec);
+                        }
                     }
 
                     s3_payloads.insert(obj_key.clone(), obj_records);
@@ -601,6 +623,11 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                         commit_id: Some(commit_id.clone()),
                         commits: commits.clone(),
                     });
+                    if defect == SimDefect::GcDeleteLiveObject
+                        && matches!(resp, MetaResponse::CommitResult(Ok(())))
+                    {
+                        s3_payloads.remove(&obj_key);
+                    }
                     if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
                         if *lose_reply {
                             milestones.commit_applied_response_lost += 1;
@@ -1097,4 +1124,27 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
         err.contains("REJECTED WRITE LEAKED"),
         "expected REJECTED WRITE LEAKED, got: {err}"
     );
+}
+
+#[test]
+fn layer3a_sync_dst_mutation_self_test_catches_all_four_defects() {
+    let trace = generate_action_trace(42, 80, SwarmProfile::full());
+    let cases = [
+        (SimDefect::SwapAdjacentRecordOrder, "ORDERING VIOLATION"),
+        (SimDefect::GcDeleteLiveObject, "GC DATA LOSS"),
+        (SimDefect::DropCommittedRecord, "S3 CORRUPTION"),
+        (
+            SimDefect::DuplicatePreviousRecord,
+            "DURABILITY/DUP VIOLATION",
+        ),
+    ];
+    for (defect, expected_substr) in cases {
+        let err = run_sync_dst_trace(&trace, defect).expect_err(&format!(
+            "Sync DST oracle MUST catch injected defect {defect:?}"
+        ));
+        assert!(
+            err.contains(expected_substr),
+            "defect {defect:?}: expected error containing {expected_substr:?}, got: {err}"
+        );
+    }
 }

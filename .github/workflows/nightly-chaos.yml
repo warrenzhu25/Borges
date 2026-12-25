@@ -36,7 +36,11 @@ jobs:
         run: cargo build --release --bin borges-broker --bin borges-bench
       - name: Run 4-broker live chaos E2E (exact value-set oracle + negative self-test + 3-broker franz-go)
         run: ./benchmarks/run_live_chaos_e2e.sh
-      - name: Run 3->4->3 stateless autoscaling E2E (20,000/20,000 zero loss)
+      - name: Run 3->4->3 stateless autoscaling E2E (exact value-set + Broker #4 handover evidence)
         run: ./benchmarks/run_stateless_autoscale_e2e.sh
+      - name: Run 3-node Raft cluster failover E2E
+        run: ./benchmarks/run_3node_cluster_failover.sh
+      - name: Run multi-broker Consumer Group + Lakehouse GC E2E
+        run: ./benchmarks/run_multibroker_cg_and_gc_e2e.sh
       - name: Run 50ms high-RTT cold-takeover handover benchmark
         run: ./target/release/borges-bench bench-autoscale-handover --s3-rtt-ms 50 --jitter-ms 10
