@@ -2,6 +2,7 @@
 
 pub mod coordinator;
 pub mod metrics;
+pub mod security;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
 use borges_proto::{
-    decode_request_header, encode_response, encode_response_with_capacity, try_split_frame,
+    decode_request_header, encode_response, encode_response_with_capacity, try_split_frame_bounded,
 };
 use borges_storage::{ClusterMeta, StorageManager};
 use bytes::{Bytes, BytesMut};
@@ -27,8 +28,9 @@ use kafka_protocol::messages::{
     LeaveGroupResponse, ListGroupsRequest, ListGroupsResponse, ListOffsetsRequest,
     ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
     OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, OffsetForLeaderEpochRequest,
-    OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, ProducerId, SyncGroupRequest,
-    SyncGroupResponse, TopicName,
+    OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, ProducerId,
+    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    SyncGroupRequest, SyncGroupResponse, TopicName,
     api_versions_response::ApiVersion,
     create_partitions_response::CreatePartitionsTopicResult,
     create_topics_response::CreatableTopicResult,
@@ -55,9 +57,17 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
 use metrics::BrokerMetrics;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use security::SaslPlainAuth;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info};
+
+/// Default maximum Kafka request frame size (64 MiB) to guard against length-prefix OOM.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum concurrent client TCP connections per broker.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
 #[derive(Clone)]
 pub struct BrokerConfig {
@@ -72,6 +82,10 @@ pub struct BorgesBroker {
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
     metrics: Arc<BrokerMetrics>,
+    tls_acceptor: Option<TlsAcceptor>,
+    sasl_auth: Option<SaslPlainAuth>,
+    max_connections: usize,
+    max_request_bytes: usize,
 }
 
 impl BorgesBroker {
@@ -82,11 +96,31 @@ impl BorgesBroker {
             coordinator: GroupCoordinator::new(),
             cluster: None,
             metrics: Arc::new(BrokerMetrics::default()),
+            tls_acceptor: None,
+            sasl_auth: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
         }
     }
 
     pub fn with_cluster(mut self, cluster: Arc<dyn ClusterMeta>) -> Self {
         self.cluster = Some(cluster);
+        self
+    }
+
+    pub fn with_tls(mut self, acceptor: TlsAcceptor) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self
+    }
+
+    pub fn with_sasl_plain(mut self, auth: SaslPlainAuth) -> Self {
+        self.sasl_auth = Some(auth);
+        self
+    }
+
+    pub fn with_limits(mut self, max_connections: usize, max_request_bytes: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self.max_request_bytes = max_request_bytes.max(1024);
         self
     }
 
@@ -98,20 +132,62 @@ impl BorgesBroker {
         info!(
             addr = %listener.local_addr()?,
             wal = self.storage.wal_backend_name(),
+            tls = self.tls_acceptor.is_some(),
+            sasl = self.sasl_auth.is_some(),
+            max_connections = self.max_connections,
+            max_request_bytes = self.max_request_bytes,
             "Borges broker listening"
         );
+        let conn_sem = Arc::new(Semaphore::new(self.max_connections));
         loop {
             let (socket, peer) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                debug!(%peer, max = self.max_connections, "rejecting connection: max_connections reached");
+                drop(socket);
+                continue;
+            };
             let _ = socket.set_nodelay(true);
             let storage = self.storage.clone();
             let config = Arc::clone(&self.config);
             let coordinator = self.coordinator.clone();
             let cluster = self.cluster.clone();
             let metrics = Arc::clone(&self.metrics);
+            let tls_acceptor = self.tls_acceptor.clone();
+            let sasl_auth = self.sasl_auth.clone();
+            let max_request_bytes = self.max_request_bytes;
             tokio::spawn(async move {
-                if let Err(e) =
-                    handle_connection(socket, config, storage, coordinator, cluster, metrics).await
-                {
+                let _permit = permit;
+                let res = if let Some(acceptor) = tls_acceptor {
+                    match acceptor.accept(socket).await {
+                        Ok(tls_stream) => {
+                            handle_connection(
+                                tls_stream,
+                                config,
+                                storage,
+                                coordinator,
+                                cluster,
+                                metrics,
+                                sasl_auth,
+                                max_request_bytes,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(anyhow::anyhow!("TLS handshake failed: {e}")),
+                    }
+                } else {
+                    handle_connection(
+                        socket,
+                        config,
+                        storage,
+                        coordinator,
+                        cluster,
+                        metrics,
+                        sasl_auth,
+                        max_request_bytes,
+                    )
+                    .await
+                };
+                if let Err(e) = res {
                     debug!(%peer, error = %e, "connection closed");
                 }
             });
@@ -126,32 +202,98 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-/// Handles a single Kafka TCP connection with zero-spawn in-connection pipelining:
-/// up to `MAX_IN_FLIGHT` requests execute concurrently inside a single `FuturesOrdered`
-/// without per-request `tokio::spawn` or `oneshot` allocations, while responses are
-/// coalesced and written back in strict FIFO wire order.
-async fn handle_connection(
-    socket: TcpStream,
+/// Handles a single Kafka connection (plain TCP or TLS) with zero-spawn in-connection
+/// pipelining, bounded frame size protection, and optional SASL/PLAIN authentication.
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection<S>(
+    socket: S,
     config: Arc<BrokerConfig>,
     storage: StorageManager,
     coordinator: GroupCoordinator,
     cluster: Option<Arc<dyn ClusterMeta>>,
     metrics: Arc<BrokerMetrics>,
-) -> Result<()> {
+    sasl_auth: Option<SaslPlainAuth>,
+    max_request_bytes: usize,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     metrics.active_connections.fetch_add(1, Ordering::Relaxed);
     let _conn_guard = ActiveConnGuard(Arc::clone(&metrics));
     const MAX_IN_FLIGHT: usize = 16;
-    let (mut reader, mut writer) = socket.into_split();
+    let (mut reader, mut writer) = tokio::io::split(socket);
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     let mut coalesced = BytesMut::with_capacity(64 * 1024);
     let mut in_flight = FuturesOrdered::new();
     let mut eof = false;
+    let mut authenticated = sasl_auth.is_none();
 
     loop {
         while in_flight.len() < MAX_IN_FLIGHT
-            && let Some(mut frame) = try_split_frame(&mut read_buf)
+            && let Some(mut frame) = try_split_frame_bounded(&mut read_buf, max_request_bytes)?
         {
             let (api_key, header) = decode_request_header(&mut frame)?;
+            if !authenticated {
+                match api_key {
+                    ApiKey::ApiVersions => {}
+                    ApiKey::SaslHandshake => {
+                        let req =
+                            SaslHandshakeRequest::decode(&mut frame, header.request_api_version)?;
+                        let code = if req.mechanism.as_str() == "PLAIN" {
+                            0
+                        } else {
+                            33 // UNSUPPORTED_SASL_MECHANISM
+                        };
+                        let resp = SaslHandshakeResponse::default()
+                            .with_error_code(code)
+                            .with_mechanisms(vec![StrBytes::from_static_str("PLAIN")]);
+                        let wire = encode_response(
+                            header.correlation_id,
+                            header.request_api_version,
+                            &resp,
+                        )?;
+                        writer.write_all(&wire).await?;
+                        continue;
+                    }
+                    ApiKey::SaslAuthenticate => {
+                        let req = SaslAuthenticateRequest::decode(
+                            &mut frame,
+                            header.request_api_version,
+                        )?;
+                        let ok = sasl_auth
+                            .as_ref()
+                            .and_then(|a| a.verify_plain(&req.auth_bytes))
+                            .is_some();
+                        let (code, err_msg) = if ok {
+                            authenticated = true;
+                            (0, None)
+                        } else {
+                            (
+                                58, // SASL_AUTHENTICATION_FAILED
+                                Some(StrBytes::from_static_str(
+                                    "SASL/PLAIN authentication failed",
+                                )),
+                            )
+                        };
+                        let resp = SaslAuthenticateResponse::default()
+                            .with_error_code(code)
+                            .with_error_message(err_msg);
+                        let wire = encode_response(
+                            header.correlation_id,
+                            header.request_api_version,
+                            &resp,
+                        )?;
+                        writer.write_all(&wire).await?;
+                        if !ok {
+                            anyhow::bail!("SASL/PLAIN authentication failed");
+                        }
+                        continue;
+                    }
+                    other => {
+                        anyhow::bail!("rejecting unauthenticated Kafka request {other:?}");
+                    }
+                }
+            }
             in_flight.push_back(dispatch_request_owned(
                 api_key,
                 header.request_api_version,
@@ -386,6 +528,14 @@ async fn dispatch_request(
                     .with_api_key(ApiKey::IncrementalAlterConfigs as i16)
                     .with_min_version(0)
                     .with_max_version(1),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::SaslHandshake as i16)
+                    .with_min_version(0)
+                    .with_max_version(1),
+                ApiVersion::default()
+                    .with_api_key(ApiKey::SaslAuthenticate as i16)
+                    .with_min_version(0)
+                    .with_max_version(2),
                 ApiVersion::default()
                     .with_api_key(ApiKey::OffsetCommit as i16)
                     .with_min_version(0)
@@ -1457,6 +1607,7 @@ mod tests {
         produce_request::{PartitionProduceData, TopicProduceData},
     };
     use kafka_protocol::protocol::{Encodable, HeaderVersion};
+    use tokio::net::TcpStream;
 
     async fn round_trip<Req, Resp>(
         stream: &mut TcpStream,
@@ -2846,6 +2997,108 @@ mod tests {
         let iac_resp: IncrementalAlterConfigsResponse =
             round_trip(&mut s, ApiKey::IncrementalAlterConfigs, 1, 6, &iac_req).await?;
         assert_eq!(iac_resp.responses[0].error_code, 0);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sasl_plain_auth_and_max_frame_guard_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-sasl-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+        let auth = SaslPlainAuth::parse_users("alice:s3cr3t,bob:pw2")?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            storage,
+        )
+        .with_sasl_plain(auth)
+        .with_limits(64, 4096);
+        let srv = tokio::spawn(broker.serve(listener));
+
+        // 1. Unauthenticated Metadata MUST be rejected (connection closed).
+        let mut s_unauth = tokio::net::TcpStream::connect(addr).await?;
+        let unauth_res: Result<MetadataResponse> = round_trip(
+            &mut s_unauth,
+            ApiKey::Metadata,
+            9,
+            1,
+            &MetadataRequest::default(),
+        )
+        .await;
+        assert!(unauth_res.is_err());
+
+        // 2. Wrong password -> SASL_AUTHENTICATION_FAILED (58).
+        let mut s_bad = tokio::net::TcpStream::connect(addr).await?;
+        let hs: SaslHandshakeResponse = round_trip(
+            &mut s_bad,
+            ApiKey::SaslHandshake,
+            1,
+            1,
+            &SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+        )
+        .await?;
+        assert_eq!(hs.error_code, 0);
+        let auth_bad: SaslAuthenticateResponse = round_trip(
+            &mut s_bad,
+            ApiKey::SaslAuthenticate,
+            2,
+            2,
+            &SaslAuthenticateRequest::default()
+                .with_auth_bytes(Bytes::from_static(b"\0alice\0wrong")),
+        )
+        .await?;
+        assert_eq!(auth_bad.error_code, 58);
+
+        // 3. Valid SASL/PLAIN -> succeeds (0), subsequent Metadata succeeds.
+        let mut s_ok = tokio::net::TcpStream::connect(addr).await?;
+        let hs2: SaslHandshakeResponse = round_trip(
+            &mut s_ok,
+            ApiKey::SaslHandshake,
+            1,
+            1,
+            &SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+        )
+        .await?;
+        assert_eq!(hs2.error_code, 0);
+        let auth_ok: SaslAuthenticateResponse = round_trip(
+            &mut s_ok,
+            ApiKey::SaslAuthenticate,
+            2,
+            2,
+            &SaslAuthenticateRequest::default()
+                .with_auth_bytes(Bytes::from_static(b"\0alice\0s3cr3t")),
+        )
+        .await?;
+        assert_eq!(auth_ok.error_code, 0);
+        let md: MetadataResponse = round_trip(
+            &mut s_ok,
+            ApiKey::Metadata,
+            9,
+            3,
+            &MetadataRequest::default(),
+        )
+        .await?;
+        assert_eq!(md.brokers.len(), 1);
+
+        // 4. Oversized frame length prefix (> 4096B) -> immediately closes connection without OOM.
+        let mut s_oom = tokio::net::TcpStream::connect(addr).await?;
+        s_oom.write_all(&(10_000_000i32).to_be_bytes()).await?;
+        let mut probe = [0u8; 1];
+        let n = s_oom.read(&mut probe).await?;
+        assert_eq!(n, 0, "oversized frame prefix must close connection");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);

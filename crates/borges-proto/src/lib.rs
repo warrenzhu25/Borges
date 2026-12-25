@@ -473,6 +473,28 @@ pub fn try_split_frame(buf: &mut BytesMut) -> Option<Bytes> {
     Some(buf.split_to(len as usize).freeze())
 }
 
+/// Bounded variant of [`try_split_frame`] that immediately rejects negative,
+/// zero, or oversized (`> max_bytes`) Kafka length prefixes to prevent OOM.
+pub fn try_split_frame_bounded(
+    buf: &mut BytesMut,
+    max_bytes: usize,
+) -> Result<Option<Bytes>, ProtoError> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if len <= 0 || (len as usize) > max_bytes {
+        return Err(ProtoError::Decode(format!(
+            "invalid Kafka frame length {len} (max {max_bytes})"
+        )));
+    }
+    if buf.len() < 4 + len as usize {
+        return Ok(None);
+    }
+    buf.advance(4);
+    Ok(Some(buf.split_to(len as usize).freeze()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

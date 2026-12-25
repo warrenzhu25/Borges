@@ -170,6 +170,21 @@ enum Command {
         /// Optional HTTP listen address for Prometheus `/metrics`, `/healthz`, and `/readyz` probes.
         #[arg(long)]
         metrics_listen: Option<SocketAddr>,
+        /// Optional PEM certificate chain path to enable TLS on the Kafka TCP listener.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Optional PEM private key path (required together with `--tls-cert`).
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Optional comma-separated `user:password` list to enforce SASL/PLAIN authentication.
+        #[arg(long)]
+        sasl_users: Option<String>,
+        /// Maximum concurrent Kafka client TCP connections per broker (default 4096).
+        #[arg(long, default_value_t = borges_broker::DEFAULT_MAX_CONNECTIONS)]
+        max_connections: usize,
+        /// Maximum Kafka request frame size in bytes (default 64 MiB).
+        #[arg(long, default_value_t = borges_broker::DEFAULT_MAX_REQUEST_BYTES)]
+        max_request_bytes: usize,
     },
     /// Run built-in Option A WAL + PartitionActor benchmark (measuring Tokio->WAL handoff vs disk I/O).
     BenchWal {
@@ -356,6 +371,11 @@ async fn async_main() -> Result<()> {
             gc_grace_secs,
             gc_dry_run,
             metrics_listen,
+            tls_cert,
+            tls_key,
+            sasl_users,
+            max_connections,
+            max_request_bytes,
         } => {
             // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
             // the fresh WAL generation so unflushed acknowledged writes are never lost.
@@ -591,7 +611,18 @@ async fn async_main() -> Result<()> {
                     advertised_port: adv_port,
                 },
                 storage,
-            );
+            )
+            .with_limits(max_connections, max_request_bytes);
+            if let (Some(cert), Some(key)) = (tls_cert.as_ref(), tls_key.as_ref()) {
+                let acceptor = borges_broker::security::load_tls_acceptor(cert, key)?;
+                broker = broker.with_tls(acceptor);
+            } else if tls_cert.is_some() || tls_key.is_some() {
+                anyhow::bail!("both --tls-cert and --tls-key must be specified together");
+            }
+            if let Some(ref spec) = sasl_users {
+                let auth = borges_broker::security::SaslPlainAuth::parse_users(spec)?;
+                broker = broker.with_sasl_plain(auth);
+            }
             let metrics_cluster = cluster_store.clone();
             if let Some(cluster) = cluster_store {
                 broker = broker.with_cluster(cluster);
