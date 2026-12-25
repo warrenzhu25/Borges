@@ -406,6 +406,54 @@ enum Command {
         /// Dedicated rayon CPU thread pool size for Parquet compression (default 2).
         #[arg(long, default_value_t = 2)]
         compactor_threads: usize,
+        /// Minimum age in seconds before an unreferenced `streamsets/` object is eligible for
+        /// orphan sweeping (default 3600s = 1h; strictly above any in-flight flush deadline).
+        #[arg(long, default_value_t = 3600)]
+        orphan_min_age_secs: u64,
+        /// Dry-run mode for orphan S3 sweeping (default true for safety; pass `--orphan-dry-run=false` to delete).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        orphan_dry_run: bool,
+    },
+    /// Exports a consistent Raft controller `MetaStateData` snapshot from local `redb` to S3/object storage.
+    MetaBackup {
+        /// Local Raft controller `--raft-dir` containing `raft-sm.redb`.
+        #[arg(long)]
+        raft_dir: PathBuf,
+        /// Optional S3-compatible endpoint URL (uses AWS env/IMDS/IRSA credential chain).
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// Optional local object-store directory (alternative to `--s3-endpoint`).
+        #[arg(long)]
+        object_store_dir: Option<PathBuf>,
+        #[arg(long, default_value = "borges")]
+        s3_bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        s3_region: String,
+        /// Object key under which to store the backup snapshot (e.g. `backups/meta-snap.json`).
+        #[arg(long, default_value = "backups/meta-latest.json")]
+        backup_key: String,
+    },
+    /// Restores a Raft controller `MetaStateData` snapshot from S3/object storage into a fresh `--raft-dir`.
+    MetaRestore {
+        /// Target local `--raft-dir` to initialize with the restored `raft-sm.redb`.
+        #[arg(long)]
+        raft_dir: PathBuf,
+        /// Optional S3-compatible endpoint URL (uses AWS env/IMDS/IRSA credential chain).
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// Optional local object-store directory (alternative to `--s3-endpoint`).
+        #[arg(long)]
+        object_store_dir: Option<PathBuf>,
+        #[arg(long, default_value = "borges")]
+        s3_bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        s3_region: String,
+        /// Object key of the backup snapshot to restore.
+        #[arg(long, default_value = "backups/meta-latest.json")]
+        backup_key: String,
+        /// Allow overwriting an existing non-empty `--raft-dir` (default false for safety).
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -903,10 +951,12 @@ async fn async_main() -> Result<()> {
             gc_grace_secs,
             gc_dry_run,
             compactor_threads,
+            orphan_min_age_secs,
+            orphan_dry_run,
         } => {
             let compactor_mtls = raft_tls.build()?;
             let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
-                let s3 = AmazonS3Builder::new()
+                let s3 = AmazonS3Builder::from_env()
                     .with_endpoint(&endpoint)
                     .with_bucket_name(&s3_bucket)
                     .with_region(&s3_region)
@@ -939,16 +989,18 @@ async fn async_main() -> Result<()> {
             stateless.refresh_state_async().await?;
             let meta: Arc<dyn MetaStore> = Arc::new(stateless.clone());
             let compactor = Arc::new(LakehouseCompactor::new(
-                store,
-                meta,
+                Arc::clone(&store),
+                Arc::clone(&meta),
                 compactor_threads.max(1),
             )?);
             tracing::info!(
                 gc_interval_secs,
                 gc_grace_secs,
                 gc_dry_run,
+                orphan_min_age_secs,
+                orphan_dry_run,
                 compactor_threads,
-                "dedicated stateless Lakehouse Compactor & Two-Phase S3 GC worker started"
+                "dedicated stateless Lakehouse Compactor, Retention & Two-Phase S3 GC worker started"
             );
             let mut ticker = tokio::time::interval(Duration::from_secs(gc_interval_secs.max(1)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -959,6 +1011,20 @@ async fn async_main() -> Result<()> {
                             tracing::warn!(error = %e, "compactor metadata refresh failed");
                             continue;
                         }
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        let delete_after_ms = now_ms.saturating_add(gc_grace_secs.saturating_mul(1000));
+                        let meta_ret = Arc::clone(&meta);
+                        match tokio::task::spawn_blocking(move || {
+                            meta_ret.enforce_retention(now_ms, delete_after_ms)
+                        }).await {
+                            Ok(Ok(expired)) if expired > 0 => {
+                                tracing::info!(expired_segments = expired, "retention expired segments");
+                            }
+                            Ok(Err(e)) => tracing::warn!(error = %e, "retention enforcement failed"),
+                            _ => {}
+                        }
                         if let Err(e) = compactor
                             .compact_and_gc_cycle(
                                 Duration::from_secs(gc_grace_secs),
@@ -968,6 +1034,27 @@ async fn async_main() -> Result<()> {
                         {
                             tracing::warn!(error = %e, "compactor pass failed");
                         }
+                        match borges_storage::run_orphan_s3_sweeper_once(
+                            &store,
+                            &meta,
+                            Duration::from_secs(orphan_min_age_secs),
+                            now_ms,
+                            orphan_dry_run,
+                        )
+                        .await
+                        {
+                            Ok(st) if st.orphans_found > 0 => {
+                                tracing::info!(
+                                    orphans_found = st.orphans_found,
+                                    deleted = st.deleted,
+                                    deleted_bytes = st.deleted_bytes,
+                                    dry_run = st.dry_run,
+                                    "orphan S3 sweep pass completed"
+                                );
+                            }
+                            Err(e) => tracing::warn!(error = %e, "orphan S3 sweep failed"),
+                            _ => {}
+                        }
                     }
                     _ = tokio::signal::ctrl_c() => {
                         tracing::info!("compactor worker shutting down cleanly");
@@ -975,6 +1062,74 @@ async fn async_main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::MetaBackup {
+            raft_dir,
+            s3_endpoint,
+            object_store_dir,
+            s3_bucket,
+            s3_region,
+            backup_key,
+        } => {
+            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
+                let s3 = AmazonS3Builder::from_env()
+                    .with_endpoint(&endpoint)
+                    .with_bucket_name(&s3_bucket)
+                    .with_region(&s3_region)
+                    .with_allow_http(endpoint.starts_with("http://"))
+                    .with_virtual_hosted_style_request(false)
+                    .build()?;
+                Arc::new(s3)
+            } else if let Some(dir) = object_store_dir {
+                std::fs::create_dir_all(&dir)?;
+                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
+            } else {
+                anyhow::bail!("meta-backup requires either --s3-endpoint or --object-store-dir");
+            };
+            let sm = RedbRaftStateMachine::open(&raft_dir)?;
+            let bytes = sm.backup_to_object_store(&store, &backup_key).await?;
+            println!(
+                "Backed up controller metadata snapshot ({bytes} bytes) from {} to {backup_key}",
+                raft_dir.display()
+            );
+        }
+        Command::MetaRestore {
+            raft_dir,
+            s3_endpoint,
+            object_store_dir,
+            s3_bucket,
+            s3_region,
+            backup_key,
+            force,
+        } => {
+            if raft_dir.exists() && std::fs::read_dir(&raft_dir)?.next().is_some() && !force {
+                anyhow::bail!(
+                    "target --raft-dir {} is non-empty; pass --force to overwrite",
+                    raft_dir.display()
+                );
+            }
+            std::fs::create_dir_all(&raft_dir)?;
+            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
+                let s3 = AmazonS3Builder::from_env()
+                    .with_endpoint(&endpoint)
+                    .with_bucket_name(&s3_bucket)
+                    .with_region(&s3_region)
+                    .with_allow_http(endpoint.starts_with("http://"))
+                    .with_virtual_hosted_style_request(false)
+                    .build()?;
+                Arc::new(s3)
+            } else if let Some(dir) = object_store_dir {
+                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
+            } else {
+                anyhow::bail!("meta-restore requires either --s3-endpoint or --object-store-dir");
+            };
+            let _sm =
+                RedbRaftStateMachine::restore_from_object_store(&store, &backup_key, &raft_dir)
+                    .await?;
+            println!(
+                "Restored controller metadata snapshot from {backup_key} into {}",
+                raft_dir.display()
+            );
         }
         Command::BenchS3Rtt {
             s3_rtt_ms,
