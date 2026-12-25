@@ -23,7 +23,8 @@ use openraft::{
 use serde::{Deserialize, Serialize};
 
 use crate::meta::{
-    MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit, SegmentEntry,
+    MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentCommit,
+    SegmentEntry,
 };
 
 pub type NodeId = u64;
@@ -99,6 +100,8 @@ pub struct RaftSegmentCommit {
     pub partition: i32,
     pub expected_epoch: u64,
     pub entry: SegmentEntry,
+    #[serde(default)]
+    pub producer_updates: Vec<(i64, ProducerSeqState)>,
 }
 
 /// Result returned by applying a `MetaCommand` to the Raft state machine.
@@ -127,8 +130,12 @@ pub(crate) struct MetaStateData {
     pub(crate) last_membership: StoredMembership<NodeId, BasicNode>,
     pub(crate) next_streamset_id: u64,
     #[serde(default)]
+    pub(crate) next_topic_id: u64,
+    #[serde(default)]
     pub(crate) brokers: BTreeMap<i32, BrokerInfo>,
     pub(crate) topics: HashMap<String, i32>,
+    #[serde(default)]
+    pub(crate) topic_ids: HashMap<String, u64>,
     pub(crate) partitions: HashMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: HashMap<String, i64>,
     /// Bounded ring of recently committed `commit_id`s for idempotent retries.
@@ -300,6 +307,9 @@ impl MetaStateData {
                     self.topics.entry(topic.clone())
                 {
                     e.insert(num_partitions);
+                    self.next_topic_id += 1;
+                    let tid = self.next_topic_id;
+                    self.topic_ids.insert(topic.clone(), tid);
                     let alive = self.alive_broker_ids();
                     for pid in 0..num_partitions.max(1) {
                         let key = Self::part_key(&topic, pid);
@@ -308,12 +318,17 @@ impl MetaStateData {
                         } else {
                             Some(alive[(pid as usize) % alive.len()])
                         };
-                        self.partitions.entry(key).or_insert_with(|| PartitionMeta {
-                            lease_epoch: if leader_id.is_some() { 1 } else { 0 },
-                            next_offset: 0,
-                            leader_id,
-                            segments: Vec::new(),
-                        });
+                        self.partitions.insert(
+                            key,
+                            PartitionMeta {
+                                topic_id: tid,
+                                lease_epoch: if leader_id.is_some() { 1 } else { 0 },
+                                next_offset: 0,
+                                leader_id,
+                                segments: Vec::new(),
+                                producer_states: HashMap::new(),
+                            },
+                        );
                     }
                     MetaResponse::Bool(true)
                 } else {
@@ -327,6 +342,7 @@ impl MetaStateData {
                 if self.topics.remove(&topic).is_none() {
                     return MetaResponse::Bool(false);
                 }
+                self.topic_ids.remove(&topic);
                 let prefix = format!("{topic}:");
                 let mut candidate_keys = std::collections::HashSet::<String>::new();
                 self.partitions.retain(|k, meta| {
@@ -384,6 +400,9 @@ impl MetaStateData {
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
+                    for (pid, pstate) in c.producer_updates {
+                        meta.producer_states.insert(pid, pstate);
+                    }
                 }
                 if let Some(cid) = commit_id {
                     self.recent_commit_ids.push_back(cid);
@@ -579,6 +598,27 @@ impl MetaStateMachine {
             .get(&MetaStateData::part_key(topic, partition))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn list_topics(&self) -> Vec<(String, i32)> {
+        self.state
+            .read()
+            .unwrap()
+            .topics
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    pub(crate) fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
+        self.state
+            .read()
+            .unwrap()
+            .pending_gc_objects
+            .iter()
+            .filter(|(_, delete_after)| **delete_after <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 }
 
@@ -873,6 +913,7 @@ impl MetaStore for RaftMetaStore {
                 partition: c.partition,
                 expected_epoch: c.expected_epoch,
                 entry: c.entry.clone(),
+                producer_updates: c.producer_updates.clone(),
             })
             .collect();
         let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
@@ -991,6 +1032,7 @@ mod tests {
                     byte_offset: 0,
                     byte_len: 4096,
                 },
+                producer_updates: vec![],
             }])
             .unwrap();
 
@@ -1008,6 +1050,7 @@ mod tests {
                 byte_offset: 0,
                 byte_len: 1024,
             },
+            producer_updates: vec![],
         }]);
         assert!(matches!(stale, Err(MetaError::StaleLeaseEpoch { .. })));
 

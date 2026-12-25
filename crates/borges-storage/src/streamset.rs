@@ -16,7 +16,7 @@ use object_store::{ObjectStore, PutPayload};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, warn};
 
-use crate::meta::{MetaStore, SegmentCommit, SegmentEntry};
+use crate::meta::{MetaStore, ProducerSeqState, SegmentCommit, SegmentEntry};
 
 #[derive(Debug)]
 pub struct PendingBatch {
@@ -26,6 +26,8 @@ pub struct PendingBatch {
     pub base_offset: i64,
     pub next_offset: i64,
     pub payload: Bytes,
+    /// Optional idempotent producer sequence update persisted atomically with this batch.
+    pub producer_update: Option<(i64, ProducerSeqState)>,
     /// Optional per-partition atomic flushed watermark updated strictly AFTER both
     /// S3 PUT and `MetaStore::commit_streamset` succeed (prevents `TailCache` read holes).
     pub flushed_watermark: Option<Arc<AtomicI64>>,
@@ -309,8 +311,12 @@ async fn flush_batches(
         let base_offset = part_batches.first().unwrap().base_offset;
         let next_offset = part_batches.last().unwrap().next_offset;
         let byte_offset = buf.len() as u64;
+        let mut producer_updates = Vec::new();
         for b in part_batches {
             buf.extend_from_slice(&b.payload);
+            if let Some(pu) = b.producer_update {
+                producer_updates.push(pu);
+            }
             if let Some(wm) = b.flushed_watermark {
                 watermarks.push((wm, next_offset));
             }
@@ -330,6 +336,7 @@ async fn flush_batches(
                 byte_offset,
                 byte_len,
             },
+            producer_updates,
         });
     }
 

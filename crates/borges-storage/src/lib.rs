@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use borges_proto::patch_record_batch_offsets;
+use borges_proto::{inspect_record_batch_meta, patch_record_batch_offsets};
 use borges_wal::{WalAppendResult, WalBackend};
 use bytes::{BufMut, Bytes, BytesMut};
 use object_store::ObjectStore;
@@ -29,8 +29,8 @@ use object_store::path::Path as ObjectPath;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 pub use meta::{
-    FileMetaStore, MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, RedbMetaStore,
-    SegmentCommit, SegmentEntry,
+    FileMetaStore, MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry,
+    RedbMetaStore, SegmentCommit, SegmentEntry,
 };
 pub use raft_meta::{BrokerInfo, LocalRaftRouter, NodeId, RaftMetaStore, TypeConfig};
 pub use raft_persistent::{
@@ -100,12 +100,20 @@ pub struct RecoveredWalBatch {
     pub payload: Bytes,
 }
 
+type PreparedProduce = (
+    i64,
+    i64,
+    Bytes,
+    Option<(i64, ProducerSeqState)>,
+    oneshot::Sender<Result<ProduceResult>>,
+);
+
 fn encode_wal_envelope(
     topic: &str,
     partition: i32,
     base_offset: i64,
     end_offset: i64,
-    payloads: &[(i64, i64, Bytes, oneshot::Sender<Result<ProduceResult>>)],
+    payloads: &[PreparedProduce],
     total_payload_bytes: usize,
 ) -> Bytes {
     let tbytes = topic.as_bytes();
@@ -118,7 +126,7 @@ fn encode_wal_envelope(
     buf.put_i64_le(base_offset);
     buf.put_i64_le(end_offset);
     buf.put_slice(tbytes);
-    for (_, _, patched, _) in payloads {
+    for (_, _, patched, _, _) in payloads {
         buf.put_slice(patched);
     }
     buf.freeze()
@@ -425,6 +433,7 @@ async fn partition_actor_loop(
     // Partition-local state: zero Mutex/RwLock needed.
     let lease_epoch = initial_meta.lease_epoch;
     let mut next_offset: i64 = initial_meta.next_offset;
+    let mut producer_states: HashMap<i64, ProducerSeqState> = initial_meta.producer_states;
     let flushed_s3_offset = Arc::new(AtomicI64::new(initial_meta.next_offset));
     let mut tail_cache: VecDeque<StoredBatch> = VecDeque::new();
     let mut tail_bytes = GlobalBytesGuard::new(tail_cache_global_bytes);
@@ -442,8 +451,7 @@ async fn partition_actor_loop(
     // Reusable scratch vectors across Produce iterations to avoid per-batch heap allocs.
     let mut batch_cmds: Vec<(Bytes, oneshot::Sender<Result<ProduceResult>>)> =
         Vec::with_capacity(32);
-    let mut prepared: Vec<(i64, i64, Bytes, oneshot::Sender<Result<ProduceResult>>)> =
-        Vec::with_capacity(32);
+    let mut prepared: Vec<PreparedProduce> = Vec::with_capacity(32);
 
     loop {
         let cmd = if let Some(c) = deferred_cmds.pop_front() {
@@ -477,13 +485,83 @@ async fn partition_actor_loop(
                 prepared.clear();
                 let mut cur_offset = next_offset;
                 let mut total_bytes = 0usize;
+                let mut pending_pstates: HashMap<i64, ProducerSeqState> = HashMap::new();
                 for (raw, reply) in batch_cmds.drain(..) {
+                    // Check idempotent producer sequence deduplication (`producer_id >= 0`).
+                    let batch_meta = inspect_record_batch_meta(&raw).ok();
+                    if let Some(bm) = batch_meta
+                        && bm.producer_id >= 0
+                        && bm.base_sequence >= 0
+                    {
+                        let existing = pending_pstates
+                            .get(&bm.producer_id)
+                            .or_else(|| producer_states.get(&bm.producer_id));
+                        if let Some(st) = existing {
+                            if bm.producer_epoch < st.producer_epoch {
+                                let _ = reply.send(Err(anyhow::anyhow!(
+                                    "INVALID_PRODUCER_EPOCH: pid={} epoch={} < {}",
+                                    bm.producer_id,
+                                    bm.producer_epoch,
+                                    st.producer_epoch
+                                )));
+                                continue;
+                            }
+                            if bm.producer_epoch == st.producer_epoch {
+                                let expected = if st.last_sequence == i32::MAX {
+                                    0
+                                } else {
+                                    st.last_sequence + 1
+                                };
+                                if bm.base_sequence <= st.last_sequence {
+                                    // Idempotent retry duplicate: return original base_offset without writing!
+                                    let _ = reply.send(Ok(ProduceResult {
+                                        base_offset: st.last_base_offset,
+                                        next_offset: cur_offset,
+                                        lease_epoch,
+                                        wal: WalAppendResult {
+                                            wal_offset: 0,
+                                            handoff_ns: 0,
+                                            io_ns: 0,
+                                            group_batch_size: 0,
+                                        },
+                                    }));
+                                    continue;
+                                }
+                                if bm.base_sequence != expected {
+                                    let _ = reply.send(Err(anyhow::anyhow!(
+                                        "OUT_OF_ORDER_SEQUENCE_NUMBER: pid={} got={} expected={}",
+                                        bm.producer_id,
+                                        bm.base_sequence,
+                                        expected
+                                    )));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     match patch_record_batch_offsets(raw, cur_offset) {
                         Ok((patched, count)) => {
                             let base_offset = cur_offset;
                             cur_offset += count;
                             total_bytes += patched.len();
-                            prepared.push((base_offset, cur_offset, patched, reply));
+                            let p_update = if let Some(bm) = batch_meta
+                                && bm.producer_id >= 0
+                                && bm.base_sequence >= 0
+                                && count > 0
+                            {
+                                let last_seq = bm.base_sequence.wrapping_add((count - 1) as i32);
+                                let st = ProducerSeqState {
+                                    producer_epoch: bm.producer_epoch,
+                                    last_sequence: last_seq,
+                                    last_base_offset: base_offset,
+                                };
+                                pending_pstates.insert(bm.producer_id, st.clone());
+                                Some((bm.producer_id, st))
+                            } else {
+                                None
+                            };
+                            prepared.push((base_offset, cur_offset, patched, p_update, reply));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e.into()));
@@ -518,7 +596,7 @@ async fn partition_actor_loop(
                             let mut staged = Vec::with_capacity(prepared.len());
                             let mut ack_rx = None;
                             let last_idx = prepared.len() - 1;
-                            for (idx, (base_offset, end_offset, patched, reply)) in
+                            for (idx, (base_offset, end_offset, patched, p_update, reply)) in
                                 prepared.drain(..).enumerate()
                             {
                                 let ack = if idx == last_idx {
@@ -536,11 +614,12 @@ async fn partition_actor_loop(
                                         base_offset,
                                         next_offset: end_offset,
                                         payload: patched.clone(),
+                                        producer_update: p_update.clone(),
                                         flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                         ack,
                                     })
                                     .await;
-                                staged.push((base_offset, end_offset, patched, reply));
+                                staged.push((base_offset, end_offset, patched, p_update, reply));
                             }
                             let commit_ok = match ack_rx {
                                 Some(rx) => rx
@@ -552,7 +631,12 @@ async fn partition_actor_loop(
                                 Ok(()) => {
                                     next_offset = cur_offset;
                                     let flushed_wm = flushed_s3_offset.load(Ordering::Acquire);
-                                    for (base_offset, end_offset, patched, reply) in staged {
+                                    for (base_offset, end_offset, patched, p_update, reply) in
+                                        staged
+                                    {
+                                        if let Some((pid, st)) = p_update {
+                                            producer_states.insert(pid, st);
+                                        }
                                         tail_bytes.add(patched.len());
                                         tail_cache.push_back(StoredBatch {
                                             base_offset,
@@ -582,7 +666,7 @@ async fn partition_actor_loop(
                                 }
                                 Err(e) => {
                                     let msg = e.to_string();
-                                    for (_, _, _, reply) in staged {
+                                    for (_, _, _, _, reply) in staged {
                                         let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
                                     }
                                 }
@@ -594,7 +678,12 @@ async fn partition_actor_loop(
                             // read-after-write holes between TailCache and S3.
                             next_offset = cur_offset;
                             let flushed_wm = flushed_s3_offset.load(Ordering::Acquire);
-                            for (base_offset, end_offset, patched, reply) in prepared.drain(..) {
+                            for (base_offset, end_offset, patched, p_update, reply) in
+                                prepared.drain(..)
+                            {
+                                if let Some((pid, st)) = &p_update {
+                                    producer_states.insert(*pid, st.clone());
+                                }
                                 tail_bytes.add(patched.len());
                                 tail_cache.push_back(StoredBatch {
                                     base_offset,
@@ -633,6 +722,7 @@ async fn partition_actor_loop(
                                             base_offset,
                                             next_offset: end_offset,
                                             payload: patched,
+                                            producer_update: p_update,
                                             flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                             ack: None,
                                         })
@@ -644,7 +734,7 @@ async fn partition_actor_loop(
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (_, _, _, reply) in prepared.drain(..) {
+                        for (_, _, _, _, reply) in prepared.drain(..) {
                             let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
                         }
                     }
@@ -675,6 +765,7 @@ async fn partition_actor_loop(
                                 base_offset,
                                 next_offset: end_offset,
                                 payload,
+                                producer_update: None,
                                 flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                 ack: None,
                             })

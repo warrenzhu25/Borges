@@ -921,6 +921,7 @@ async fn run_adversarial_suite() -> Result<()> {
                     base_offset: i,
                     next_offset: i + 1,
                     payload: chunk.clone(),
+                    producer_update: None,
                     flushed_watermark: None,
                     ack: None,
                 })
@@ -971,6 +972,7 @@ async fn run_adversarial_suite() -> Result<()> {
                             byte_offset: 0,
                             byte_len: 1024,
                         },
+                        producer_updates: vec![],
                     }])?;
                     if i >= target_n.saturating_sub(50) {
                         lats_us.push(t0.elapsed().as_micros() as u64);

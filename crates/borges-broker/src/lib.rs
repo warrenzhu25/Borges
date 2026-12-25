@@ -207,6 +207,20 @@ fn is_partition_leader(cluster: Option<&dyn ClusterMeta>, topic: &str, pid: i32)
     meta.leader_id.is_none() || meta.leader_id == Some(c.broker_id())
 }
 
+/// Maps internal storage/protocol Produce errors to standard Kafka protocol error codes.
+fn produce_error_code(e: &anyhow::Error) -> i16 {
+    let msg = e.to_string();
+    if msg.contains("OUT_OF_ORDER_SEQUENCE_NUMBER") {
+        45 // OUT_OF_ORDER_SEQUENCE_NUMBER
+    } else if msg.contains("INVALID_PRODUCER_EPOCH") {
+        47 // INVALID_PRODUCER_EPOCH
+    } else if msg.contains("unsupported compression codec") {
+        76 // UNSUPPORTED_COMPRESSION_TYPE
+    } else {
+        -1 // UNKNOWN_SERVER_ERROR
+    }
+}
+
 /// Checks whether this broker is currently the valid Rendezvous coordinator for `group_id`.
 fn is_group_coordinator(cluster: Option<&dyn ClusterMeta>, group_id: &str) -> bool {
     let Some(c) = cluster else {
@@ -579,10 +593,11 @@ async fn dispatch_request(
                                 .with_error_code(0)
                                 .with_base_offset(res.base_offset),
                             Err(e) => {
-                                error!(topic = %topic_name, partition = pid, error = %e, "produce failed");
+                                let code = produce_error_code(&e);
+                                error!(topic = %topic_name, partition = pid, error = %e, code, "produce failed");
                                 PartitionProduceResponse::default()
                                     .with_index(pid)
-                                    .with_error_code(-1)
+                                    .with_error_code(code)
                             }
                         },
                         None => PartitionProduceResponse::default()
@@ -1499,6 +1514,7 @@ mod tests {
                 byte_offset: 0,
                 byte_len: 10,
             },
+            producer_updates: vec![],
         }]);
         assert!(matches!(
             stale_commit,
@@ -2342,6 +2358,111 @@ mod tests {
         assert_eq!(dg.groups[0].error_code, 0);
         assert_eq!(dg.groups[0].group_state.as_str(), "Stable");
         assert_eq!(dg.groups[0].members.len(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idempotent_producer_dedup_and_codec_rejection_over_tcp() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "borges-idemp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let broker = BorgesBroker::new(
+            BrokerConfig {
+                listen_addr: addr,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: addr.port() as i32,
+            },
+            StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?),
+        );
+        let srv = tokio::spawn(broker.serve(listener));
+        let mut s = TcpStream::connect(addr).await?;
+
+        // Build a valid idempotent RecordBatch v2 (pid=77, epoch=1, base_seq=0) with valid CRC32C.
+        let make_batch = |pid: i64, epoch: i16, seq: i32, codec: i16| -> Bytes {
+            borges_proto::build_idempotent_record_batch(0, b"k", b"v", pid, epoch, seq, codec)
+        };
+
+        let send_produce = |records: Bytes| {
+            ProduceRequest::default()
+                .with_acks(-1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    kafka_protocol::messages::produce_request::TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_static_str("idemp")))
+                        .with_partition_data(vec![
+                            kafka_protocol::messages::produce_request::PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(records)),
+                        ]),
+                ])
+        };
+
+        // 1. First write (pid=77, epoch=1, seq=0) -> base_offset=0, error_code=0.
+        let b0 = make_batch(77, 1, 0, 0);
+        let r1: ProduceResponse =
+            round_trip(&mut s, ApiKey::Produce, 8, 1, &send_produce(b0.clone())).await?;
+        assert_eq!(r1.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(r1.responses[0].partition_responses[0].base_offset, 0);
+
+        // 2. Exact idempotent retry (pid=77, epoch=1, seq=0) -> deduped! Same base_offset=0!
+        let r2: ProduceResponse =
+            round_trip(&mut s, ApiKey::Produce, 8, 2, &send_produce(b0)).await?;
+        assert_eq!(r2.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(r2.responses[0].partition_responses[0].base_offset, 0);
+
+        // 3. Next valid sequence (seq=1) -> base_offset=1 (proving retry wrote 0 duplicates!).
+        let r3: ProduceResponse = round_trip(
+            &mut s,
+            ApiKey::Produce,
+            8,
+            3,
+            &send_produce(make_batch(77, 1, 1, 0)),
+        )
+        .await?;
+        assert_eq!(r3.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(r3.responses[0].partition_responses[0].base_offset, 1);
+
+        // 4. Out-of-order sequence gap (seq=5) -> OUT_OF_ORDER_SEQUENCE_NUMBER (45).
+        let r4: ProduceResponse = round_trip(
+            &mut s,
+            ApiKey::Produce,
+            8,
+            4,
+            &send_produce(make_batch(77, 1, 5, 0)),
+        )
+        .await?;
+        assert_eq!(r4.responses[0].partition_responses[0].error_code, 45);
+
+        // 5. Stale producer epoch (epoch=0 < 1) -> INVALID_PRODUCER_EPOCH (47).
+        let r5: ProduceResponse = round_trip(
+            &mut s,
+            ApiKey::Produce,
+            8,
+            5,
+            &send_produce(make_batch(77, 0, 0, 0)),
+        )
+        .await?;
+        assert_eq!(r5.responses[0].partition_responses[0].error_code, 47);
+
+        // 6. Unsupported compression codec (Snappy=2) -> UNSUPPORTED_COMPRESSION_TYPE (76).
+        let r6: ProduceResponse = round_trip(
+            &mut s,
+            ApiKey::Produce,
+            8,
+            6,
+            &send_produce(make_batch(-1, -1, -1, 2)),
+        )
+        .await?;
+        assert_eq!(r6.responses[0].partition_responses[0].error_code, 76);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);

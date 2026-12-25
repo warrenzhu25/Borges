@@ -369,6 +369,7 @@ mod tests {
                 byte_offset: 0,
                 byte_len: 512,
             },
+            producer_updates: vec![],
         }]);
         assert!(matches!(zombie_err, Err(MetaError::StaleLeaseEpoch { .. })));
 

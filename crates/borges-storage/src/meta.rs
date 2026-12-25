@@ -35,14 +35,29 @@ pub struct SegmentEntry {
     pub byte_len: u64,
 }
 
+/// Persisted per-producer sequence state for Kafka idempotent producer deduplication
+/// (`(producer_id, producer_epoch, partition) -> last_sequence`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProducerSeqState {
+    pub producer_epoch: i16,
+    pub last_sequence: i32,
+    pub last_base_offset: i64,
+}
+
 /// Durable metadata for a single partition.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartitionMeta {
+    #[serde(default)]
+    pub topic_id: u64,
     pub lease_epoch: u64,
     pub next_offset: i64,
     #[serde(default)]
     pub leader_id: Option<i32>,
     pub segments: Vec<SegmentEntry>,
+    /// Idempotent producer deduplication state (`producer_id -> ProducerSeqState`),
+    /// persisted across crashes and stateless broker takeovers.
+    #[serde(default)]
+    pub producer_states: HashMap<i64, ProducerSeqState>,
 }
 
 /// Pending segment commit produced by a `StreamsetFlusher`.
@@ -52,6 +67,7 @@ pub struct SegmentCommit {
     pub partition: i32,
     pub expected_epoch: u64,
     pub entry: SegmentEntry,
+    pub producer_updates: Vec<(i64, ProducerSeqState)>,
 }
 
 /// Request to prune already-compacted (or expired) Streamset segment pointers up to
@@ -422,10 +438,12 @@ impl MetaStore for RedbMetaStore {
             segments.push(entry);
         }
         Ok(PartitionMeta {
+            topic_id: 0,
             lease_epoch,
             next_offset,
             leader_id: None,
             segments,
+            producer_states: HashMap::new(),
         })
     }
 
@@ -446,10 +464,12 @@ impl MetaStore for RedbMetaStore {
             segments.push(entry);
         }
         Ok(PartitionMeta {
+            topic_id: 0,
             lease_epoch,
             next_offset,
             leader_id: None,
             segments,
+            producer_states: HashMap::new(),
         })
     }
 

@@ -12,12 +12,44 @@ pub const RECORD_BATCH_V2_HEADER_LEN: usize = 61;
 pub enum ProtoError {
     #[error("invalid RecordBatch: {0}")]
     InvalidRecordBatch(String),
+    #[error("unsupported compression codec: {0}")]
+    UnsupportedCompression(i16),
     #[error("unsupported API key: {0}")]
     UnsupportedApiKey(i16),
     #[error("protocol decode error: {0}")]
     Decode(String),
     #[error("protocol encode error: {0}")]
     Encode(String),
+}
+
+/// Header metadata extracted from the first Kafka `RecordBatch` v2 in a Produce payload
+/// (used for idempotent producer sequence deduplication and codec validation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordBatchMeta {
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub base_sequence: i32,
+    pub compression: i16,
+}
+
+/// Inspects the first Kafka `RecordBatch` v2 header without copying or decompressing.
+pub fn inspect_record_batch_meta(raw: &[u8]) -> Result<RecordBatchMeta, ProtoError> {
+    if raw.len() < RECORD_BATCH_V2_HEADER_LEN {
+        return Err(ProtoError::InvalidRecordBatch(format!(
+            "truncated header: {} bytes",
+            raw.len()
+        )));
+    }
+    let attributes = i16::from_be_bytes(raw[21..23].try_into().unwrap());
+    let producer_id = i64::from_be_bytes(raw[43..51].try_into().unwrap());
+    let producer_epoch = i16::from_be_bytes(raw[51..53].try_into().unwrap());
+    let base_sequence = i32::from_be_bytes(raw[53..57].try_into().unwrap());
+    Ok(RecordBatchMeta {
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        compression: attributes & 0x07,
+    })
 }
 
 /// Inspects a raw Kafka `RecordBatch` v2 buffer (which may contain one or more
@@ -69,6 +101,13 @@ pub fn patch_record_batch_offsets(
             return Err(ProtoError::InvalidRecordBatch(format!(
                 "CRC32C mismatch at offset {pos}: header={stored_crc:#010x}, computed={computed_crc:#010x}"
             )));
+        }
+        // Validate compression codec is supported by our decoder & Lakehouse compactor
+        // (0 = None, 4 = Zstd) before accepting into WAL/S3.
+        let attributes = i16::from_be_bytes(buf[pos + 21..pos + 23].try_into().unwrap());
+        let compression = attributes & 0x07;
+        if compression != 0 && compression != 4 {
+            return Err(ProtoError::UnsupportedCompression(compression));
         }
         let last_offset_delta = i32::from_be_bytes(buf[pos + 23..pos + 27].try_into().unwrap());
         if last_offset_delta < 0 {
@@ -176,6 +215,27 @@ pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> 
     out.put_u32(crc);
     out.put_slice(&crc_body);
     out.freeze()
+}
+
+/// Builds a valid single-record Kafka `RecordBatch` v2 with explicit idempotent
+/// `(producer_id, producer_epoch, base_sequence)` and compression codec attributes.
+pub fn build_idempotent_record_batch(
+    base_offset: i64,
+    key: &[u8],
+    value: &[u8],
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+    compression_codec: i16,
+) -> Bytes {
+    let mut b = BytesMut::from(build_single_record_batch(base_offset, key, value).as_ref());
+    b[21..23].copy_from_slice(&(compression_codec & 0x07).to_be_bytes());
+    b[43..51].copy_from_slice(&producer_id.to_be_bytes());
+    b[51..53].copy_from_slice(&producer_epoch.to_be_bytes());
+    b[53..57].copy_from_slice(&base_sequence.to_be_bytes());
+    let crc = crc32c::crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    b.freeze()
 }
 
 /// A single decoded record extracted from a Kafka `RecordBatch` v2.

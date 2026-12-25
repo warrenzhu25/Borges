@@ -1650,6 +1650,7 @@ impl MetaStore for NetworkRaftMetaStore {
                 partition: c.partition,
                 expected_epoch: c.expected_epoch,
                 entry: c.entry.clone(),
+                producer_updates: c.producer_updates.clone(),
             })
             .collect();
         let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
@@ -2048,6 +2049,7 @@ impl MetaStore for StatelessClusterMetaStore {
                 partition: c.partition,
                 expected_epoch: c.expected_epoch,
                 entry: c.entry.clone(),
+                producer_updates: c.producer_updates.clone(),
             })
             .collect();
         let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
@@ -2370,6 +2372,7 @@ mod tests {
                         byte_offset: 0,
                         byte_len: 4096,
                     },
+                    producer_updates: vec![],
                 }],
             })
             .await?;
@@ -2676,6 +2679,7 @@ mod tests {
                     byte_offset: 0,
                     byte_len: 4,
                 },
+                producer_updates: vec![],
             },
             SegmentCommit {
                 topic: "orders".into(),
@@ -2688,6 +2692,7 @@ mod tests {
                     byte_offset: 4,
                     byte_len: 3,
                 },
+                producer_updates: vec![],
             },
         ])?;
 

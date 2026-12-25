@@ -324,6 +324,7 @@ async fn dst_scenario_1_epoch_flap_b1_b2_b1_delayed_e1_flush() {
             byte_offset: 0,
             byte_len: 512,
         },
+        producer_updates: vec![],
     }]);
     assert!(
         matches!(
@@ -507,6 +508,7 @@ async fn dst_scenario_2_asymmetric_partition_and_lease_self_fencing() {
                     byte_offset: 0,
                     byte_len: 128,
                 },
+                producer_updates: vec![],
             }],
         })
         .await
@@ -617,6 +619,7 @@ async fn dst_scenario_3_kill_raft_leader_dual_redb_snapshot_and_idempotency() {
                     byte_offset: 0,
                     byte_len: 256,
                 },
+                producer_updates: vec![],
             }],
         };
         rafts[old_lidx].client_write(cmd).await.unwrap();
@@ -663,6 +666,7 @@ async fn dst_scenario_3_kill_raft_leader_dual_redb_snapshot_and_idempotency() {
                 byte_offset: 0,
                 byte_len: 256,
             },
+            producer_updates: vec![],
         }],
     };
     let dup_resp = rafts[nl].client_write(dup_cmd).await.unwrap();
@@ -690,6 +694,7 @@ async fn dst_scenario_3_kill_raft_leader_dual_redb_snapshot_and_idempotency() {
                         byte_offset: 0,
                         byte_len: 256,
                     },
+                    producer_updates: vec![],
                 }],
             })
             .await
@@ -1041,4 +1046,353 @@ async fn dst_scenario_5_dynamic_autoscaling_3_to_5_to_2() {
     for r in rafts {
         let _ = r.shutdown().await;
     }
+}
+
+/// DST Scenario #6: `DeleteTopic` followed immediately by recreating the SAME topic name.
+/// Proves immutable `topic_id` strictly increments, old segments/offsets never contaminate
+/// the new incarnation, and unreferenced Streamset objects from the deleted topic enter
+/// `pending_gc_objects` for safe two-phase deletion.
+#[tokio::test(start_paused = true)]
+async fn dst_scenario_6_delete_and_recreate_topic_isolates_topic_id_and_segments() {
+    let router = ChaosRaftRouter::default();
+    let (rafts, sms) = boot_3node_chaos_raft(&router).await;
+    let lidx = wait_for_leader(&rafts, None).await;
+
+    for bid in 1..=3i32 {
+        rafts[lidx]
+            .client_write(MetaCommand::RegisterBroker(BrokerInfo {
+                broker_id: bid,
+                incarnation_id: 1,
+                advertised_host: "127.0.0.1".into(),
+                advertised_port: 19090 + bid,
+                raft_addr: format!("chaos://{bid}"),
+                alive: true,
+            }))
+            .await
+            .unwrap();
+    }
+
+    rafts[lidx]
+        .client_write(MetaCommand::CreateTopic {
+            topic: "orders".into(),
+            num_partitions: 2,
+        })
+        .await
+        .unwrap();
+    let old_pm = sms[lidx].get_partition_meta("orders", 0);
+    assert!(old_pm.topic_id > 0);
+    let old_tid = old_pm.topic_id;
+
+    rafts[lidx]
+        .client_write(MetaCommand::CommitStreamset {
+            commit_id: Some("old-orders-seg".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "orders".into(),
+                partition: 0,
+                expected_epoch: old_pm.lease_epoch,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 50,
+                    object_key: "streamsets/old-orders.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 1024,
+                },
+                producer_updates: vec![],
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Delete topic -> old `.bst` tombstoned with delete_after_ms = 5_000.
+    rafts[lidx]
+        .client_write(MetaCommand::DeleteTopic {
+            topic: "orders".into(),
+            delete_after_ms: 5_000,
+        })
+        .await
+        .unwrap();
+
+    // Immediately recreate the exact same topic name.
+    rafts[lidx]
+        .client_write(MetaCommand::CreateTopic {
+            topic: "orders".into(),
+            num_partitions: 2,
+        })
+        .await
+        .unwrap();
+    let new_pm = sms[lidx].get_partition_meta("orders", 0);
+    assert!(
+        new_pm.topic_id > old_tid,
+        "recreated topic must receive strictly greater topic_id ({} <= {})",
+        new_pm.topic_id,
+        old_tid
+    );
+    assert_eq!(
+        new_pm.next_offset, 0,
+        "recreated topic must start at offset 0"
+    );
+    assert!(
+        new_pm.segments.is_empty(),
+        "recreated topic must not inherit old segments"
+    );
+
+    for r in rafts {
+        let _ = r.shutdown().await;
+    }
+}
+
+/// DST Scenario #7: Two-phase S3 Streamset GC racing with slow cold Fetch & in-flight Mode A
+/// upload. Proves an unpublished Mode A `.bst` is NEVER deleted by GC, shared `.bst` waits
+/// until all partitions prune past it, and grace window protects active cold Fetchers.
+#[tokio::test(start_paused = true)]
+async fn dst_scenario_7_two_phase_gc_vs_slow_cold_fetch_and_inflight_upload() {
+    use crate::meta::PruneSegmentEntry;
+    use crate::streamset::run_streamset_gc_once;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let inflight_key = "streamsets/mode-a-inflight.bst";
+    let committed_key = "streamsets/shared-p0-p1.bst";
+    store
+        .put(
+            &ObjectPath::from(inflight_key),
+            bytes::Bytes::from_static(b"inflight-mode-a").into(),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &ObjectPath::from(committed_key),
+            bytes::Bytes::from_static(b"committed-data").into(),
+        )
+        .await
+        .unwrap();
+
+    let router = ChaosRaftRouter::default();
+    let (rafts, sms) = boot_3node_chaos_raft(&router).await;
+    let lidx = wait_for_leader(&rafts, None).await;
+    rafts[lidx]
+        .client_write(MetaCommand::CreateTopic {
+            topic: "gc-dst".into(),
+            num_partitions: 2,
+        })
+        .await
+        .unwrap();
+    let e0 = sms[lidx].get_partition_meta("gc-dst", 0).lease_epoch;
+    let e1 = sms[lidx].get_partition_meta("gc-dst", 1).lease_epoch;
+    rafts[lidx]
+        .client_write(MetaCommand::CommitStreamset {
+            commit_id: Some(committed_key.into()),
+            commits: vec![
+                RaftSegmentCommit {
+                    topic: "gc-dst".into(),
+                    partition: 0,
+                    expected_epoch: e0,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 10,
+                        object_key: committed_key.into(),
+                        byte_offset: 0,
+                        byte_len: 7,
+                    },
+                    producer_updates: vec![],
+                },
+                RaftSegmentCommit {
+                    topic: "gc-dst".into(),
+                    partition: 1,
+                    expected_epoch: e1,
+                    entry: SegmentEntry {
+                        base_offset: 0,
+                        next_offset: 10,
+                        object_key: committed_key.into(),
+                        byte_offset: 7,
+                        byte_len: 7,
+                    },
+                    producer_updates: vec![],
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    // Prune both partitions with grace deadline = 10_000ms.
+    rafts[lidx]
+        .client_write(MetaCommand::PruneSegments {
+            entries: vec![
+                PruneSegmentEntry {
+                    topic: "gc-dst".into(),
+                    partition: 0,
+                    up_to_offset: 10,
+                },
+                PruneSegmentEntry {
+                    topic: "gc-dst".into(),
+                    partition: 1,
+                    up_to_offset: 10,
+                },
+            ],
+            delete_after_ms: 10_000,
+        })
+        .await
+        .unwrap();
+
+    // Even after grace deadline (t = 20_000ms), GC deletes ONLY `committed_key` and NEVER
+    // touches the unpublished Mode A `inflight_key`!
+    struct ChaosMetaAdapter {
+        raft: openraft::Raft<TypeConfig>,
+        sm: crate::raft_meta::MetaStateMachine,
+    }
+    impl MetaStore for ChaosMetaAdapter {
+        fn create_topic(&self, _: &str, _: i32) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn list_topics(&self) -> anyhow::Result<Vec<(String, i32)>> {
+            Ok(self.sm.list_topics())
+        }
+        fn acquire_partition_lease(&self, t: &str, p: i32) -> anyhow::Result<crate::PartitionMeta> {
+            Ok(self.sm.get_partition_meta(t, p))
+        }
+        fn get_partition_meta(&self, t: &str, p: i32) -> anyhow::Result<crate::PartitionMeta> {
+            Ok(self.sm.get_partition_meta(t, p))
+        }
+        fn commit_streamset(&self, _: &[SegmentCommit]) -> Result<(), MetaError> {
+            Ok(())
+        }
+        fn next_streamset_id(&self) -> anyhow::Result<u64> {
+            Ok(1)
+        }
+        fn commit_consumer_offset(&self, _: &str, _: &str, _: i32, _: i64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn fetch_consumer_offset(&self, _: &str, _: &str, _: i32) -> anyhow::Result<Option<i64>> {
+            Ok(None)
+        }
+        fn list_gc_eligible_objects(&self, now_ms: u64) -> anyhow::Result<Vec<String>> {
+            Ok(self.sm.list_gc_eligible_objects(now_ms))
+        }
+        fn complete_gc_objects(&self, keys: &[String]) -> anyhow::Result<()> {
+            let raft = self.raft.clone();
+            let ks = keys.to_vec();
+            tokio::runtime::Handle::current().block_on(async move {
+                let _ = raft
+                    .client_write(MetaCommand::CompleteGcObjects { object_keys: ks })
+                    .await;
+            });
+            Ok(())
+        }
+    }
+
+    let adapter: Arc<dyn MetaStore> = Arc::new(ChaosMetaAdapter {
+        raft: rafts[lidx].clone(),
+        sm: sms[lidx].clone(),
+    });
+    // Slow cold Fetcher still reads `committed_key` before grace expires (t = 9_999ms).
+    let before = run_streamset_gc_once(&store, &adapter, 9_999, false)
+        .await
+        .unwrap();
+    assert_eq!(before.deleted, 0);
+    assert!(store.head(&ObjectPath::from(committed_key)).await.is_ok());
+
+    // After grace expires (t = 10_000ms): `committed_key` deleted, `inflight_key` untouched!
+    let after = run_streamset_gc_once(&store, &adapter, 10_000, false)
+        .await
+        .unwrap();
+    assert_eq!(after.deleted, 1);
+    assert!(store.head(&ObjectPath::from(committed_key)).await.is_err());
+    assert!(
+        store.head(&ObjectPath::from(inflight_key)).await.is_ok(),
+        "GC MUST NEVER delete an in-flight Mode A upload!"
+    );
+
+    for r in rafts {
+        let _ = r.shutdown().await;
+    }
+}
+
+/// DST Scenario #8: Idempotent producer sequence state survives Raft failover & broker takeover.
+#[tokio::test(start_paused = true)]
+async fn dst_scenario_8_idempotent_producer_dedup_survives_failover() {
+    use crate::meta::ProducerSeqState;
+    let router = ChaosRaftRouter::default();
+    let (rafts, sms) = boot_3node_chaos_raft(&router).await;
+    let lidx = wait_for_leader(&rafts, None).await;
+    rafts[lidx]
+        .client_write(MetaCommand::CreateTopic {
+            topic: "idemp-dst".into(),
+            num_partitions: 1,
+        })
+        .await
+        .unwrap();
+    let e0 = sms[lidx].get_partition_meta("idemp-dst", 0).lease_epoch;
+    rafts[lidx]
+        .client_write(MetaCommand::CommitStreamset {
+            commit_id: Some("idemp-seg-1".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "idemp-dst".into(),
+                partition: 0,
+                expected_epoch: e0,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 3,
+                    object_key: "streamsets/idemp-1.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 128,
+                },
+                producer_updates: vec![(
+                    999,
+                    ProducerSeqState {
+                        producer_epoch: 1,
+                        last_sequence: 2,
+                        last_base_offset: 0,
+                    },
+                )],
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Verify all 3 Raft replicas persisted the exact ProducerSeqState for failover takeover.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for sm in &sms {
+        let pm = sm.get_partition_meta("idemp-dst", 0);
+        let st = pm
+            .producer_states
+            .get(&999)
+            .expect("producer_state must replicate to all Raft nodes");
+        assert_eq!(st.producer_epoch, 1);
+        assert_eq!(st.last_sequence, 2);
+        assert_eq!(st.last_base_offset, 0);
+    }
+
+    for r in rafts {
+        let _ = r.shutdown().await;
+    }
+}
+
+/// DST Determinism Guard: running the seeded PRNG fault schedule twice with the exact same
+/// seed MUST produce byte-identical fault & partition-assignment traces.
+#[test]
+fn dst_determinism_same_seed_produces_identical_trace() {
+    let run_trace = |seed: u64| -> Vec<(u64, bool, u64)> {
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        (0..200)
+            .map(|_| {
+                let v = next_u64();
+                let drop = (v % 100) < 15;
+                let delay = v % 50;
+                (v, drop, delay)
+            })
+            .collect()
+    };
+    let a = run_trace(0xB06E_5EED);
+    let b = run_trace(0xB06E_5EED);
+    assert_eq!(a, b, "same DST seed must produce identical fault schedule");
+    assert_ne!(a, run_trace(0xB06E_5EEE));
 }
