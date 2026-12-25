@@ -389,6 +389,47 @@ impl MetaStore for StatelessClusterMetaStore {
             .get(&MetaStateData::offset_key(group_id, topic, partition))
             .copied())
     }
+
+    fn prune_segments(
+        &self,
+        entries: &[crate::meta::PruneSegmentEntry],
+        delete_after_ms: u64,
+    ) -> Result<usize> {
+        let res = match self.write_blocking(MetaCommand::PruneSegments {
+            entries: entries.to_vec(),
+            delete_after_ms,
+        })? {
+            MetaResponse::StreamsetId(n) => n as usize,
+            _ => anyhow::bail!("unexpected controller response for prune_segments"),
+        };
+        self.refresh_state_blocking();
+        Ok(res)
+    }
+
+    fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
+        self.refresh_state_blocking();
+        let g = self.cache.read().unwrap();
+        Ok(g.pending_gc_objects
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
+    fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
+        let g = self.cache.read().unwrap();
+        Ok(g.partitions
+            .values()
+            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key)))
+    }
+
+    fn complete_gc_objects(&self, object_keys: &[String]) -> Result<()> {
+        self.write_blocking(MetaCommand::CompleteGcObjects {
+            object_keys: object_keys.to_vec(),
+        })?;
+        self.refresh_state_blocking();
+        Ok(())
+    }
 }
 
 impl ClusterMeta for StatelessClusterMetaStore {

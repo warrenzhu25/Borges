@@ -417,6 +417,11 @@ fn produce_error_code(e: &anyhow::Error) -> i16 {
         47 // INVALID_PRODUCER_EPOCH
     } else if msg.contains("unsupported compression codec") {
         76 // UNSUPPORTED_COMPRESSION_TYPE
+    } else if msg.contains("decompressed payload exceeds")
+        || msg.contains("MESSAGE_TOO_LARGE")
+        || msg.contains("RECORD_TOO_LARGE")
+    {
+        10 // MESSAGE_TOO_LARGE (non-retriable; prevents infinite retry storms)
     } else if msg.contains("stale lease epoch")
         || msg.contains("StaleLeaseEpoch")
         || msg.contains("not leader")
@@ -982,6 +987,7 @@ async fn dispatch_request(
                                     .with_partition_index(pid)
                                     .with_error_code(1) // OFFSET_OUT_OF_RANGE
                                     .with_high_watermark(cur_hwm)
+                                    .with_last_stable_offset(cur_hwm)
                             } else {
                                 // Race-free long-poll via watch::Receiver: only park when caught up.
                                 if want_long_poll && part.fetch_offset == cur_hwm {
@@ -1004,6 +1010,7 @@ async fn dispatch_request(
                                             .with_partition_index(pid)
                                             .with_error_code(0)
                                             .with_high_watermark(res.high_watermark)
+                                            .with_last_stable_offset(res.high_watermark)
                                             .with_records(Some(res.records))
                                     }
                                     Err(_) => FetchPartitionData::default()
@@ -1096,7 +1103,8 @@ async fn dispatch_request(
                                             FetchPartitionData::default()
                                                 .with_partition_index(pid)
                                                 .with_error_code(1) // OFFSET_OUT_OF_RANGE
-                                                .with_high_watermark(hwm),
+                                                .with_high_watermark(hwm)
+                                                .with_last_stable_offset(hwm),
                                         );
                                     }
                                     match handle.fetch(fetch_offset, p_max).await {
@@ -1108,6 +1116,7 @@ async fn dispatch_request(
                                                     .with_partition_index(pid)
                                                     .with_error_code(0)
                                                     .with_high_watermark(res.high_watermark)
+                                                    .with_last_stable_offset(res.high_watermark)
                                                     .with_records(Some(res.records)),
                                             )
                                         }
@@ -3164,14 +3173,20 @@ mod tests {
         );
         let mut c1 = TcpStream::connect(a1).await?;
 
-        // Single-partition fast path: 5 batches to p0, 5 batches to p1.
+        // Single-partition fast path: 5 batches to p0, 5 batches to p1
+        // (including custom non-zero timestamps, empty bytes Some(b""), and null/tombstone None).
         for i in 0..5i64 {
             for pid in 0..2i32 {
-                let batch = build_single_record_batch(
-                    0,
-                    format!("k-{pid}-{i}").as_bytes(),
-                    format!("fast-{pid}-{i}").as_bytes(),
-                );
+                let ts = 1_700_000_000_000 + i * 1000 + i64::from(pid);
+                let key_bytes = format!("k-{pid}-{i}");
+                let val_bytes = format!("fast-{pid}-{i}");
+                let (k_opt, v_opt): (Option<&[u8]>, Option<&[u8]>) = match i {
+                    0 => (None, Some(val_bytes.as_bytes())), // null key
+                    1 => (Some(key_bytes.as_bytes()), None), // tombstone null value
+                    2 => (Some(b""), Some(b"")),             // empty bytes != null
+                    _ => (Some(key_bytes.as_bytes()), Some(val_bytes.as_bytes())),
+                };
+                let batch = borges_proto::build_single_record_batch_full(0, ts, k_opt, v_opt);
                 let req = ProduceRequest::default()
                     .with_acks(-1)
                     .with_timeout_ms(5000)
@@ -3233,7 +3248,7 @@ mod tests {
             borges_proto::decode_record_batches(&f.records)
                 .unwrap()
                 .into_iter()
-                .map(|r| (r.offset, r.key, r.value))
+                .map(|r| (r.offset, r.timestamp, r.key, r.value))
                 .collect::<Vec<_>>()
         };
 

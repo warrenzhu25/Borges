@@ -21,7 +21,7 @@ use arrow::array::{
     RecordBatch,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use borges_proto::{DecodedRecord, build_single_record_batch, decode_record_batches};
+use borges_proto::{DecodedRecord, build_single_record_batch_full, decode_record_batches};
 use borges_storage::{ColdReader, GcStats, MetaStore, PruneSegmentEntry, run_streamset_gc_once};
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path as ObjectPath;
@@ -392,10 +392,11 @@ impl LakehouseCompactor {
                 .await
                 .map_err(|_| anyhow::anyhow!("lakehouse reader worker dropped"))??;
             for rec in records {
-                let batch = build_single_record_batch(
+                let batch = build_single_record_batch_full(
                     rec.offset,
-                    rec.key.as_deref().unwrap_or(&[]),
-                    rec.value.as_deref().unwrap_or(&[]),
+                    rec.timestamp,
+                    rec.key.as_deref(),
+                    rec.value.as_deref(),
                 );
                 if !out.is_empty() && out.len() + batch.len() > max_bytes {
                     return Ok(out.freeze());
@@ -556,6 +557,7 @@ fn read_parquet_partition_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use borges_proto::build_single_record_batch;
     use std::time::Duration;
 
     use borges_storage::{FileMetaStore, StorageManager};

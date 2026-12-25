@@ -147,6 +147,12 @@ pub trait MetaStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Release-mode fail-closed GC guard: returns `true` if `object_key` is STILL referenced
+    /// by any live partition's segment list (in which case GC MUST refuse physical deletion).
+    fn is_object_referenced(&self, _object_key: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Phase 2 completion: removes physically deleted Streamset keys from the GC tombstone map.
     fn complete_gc_objects(&self, _object_keys: &[String]) -> Result<()> {
         Ok(())

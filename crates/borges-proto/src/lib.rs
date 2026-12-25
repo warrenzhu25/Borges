@@ -186,29 +186,46 @@ pub fn encode_response_with_capacity<R: Encodable + HeaderVersion>(
 /// Builds a minimal valid `RecordBatch` v2 containing a single uncompressed record
 /// (useful for tests and built-in benchmarks).
 pub fn build_single_record_batch(base_offset: i64, key: &[u8], value: &[u8]) -> Bytes {
-    // Encode single v2 Record:
-    // length(varint), attributes(1B), timestampDelta(varint=0), offsetDelta(varint=0),
-    // keyLen(varint), key, valLen(varint), val, headersCount(varint=0)
+    build_single_record_batch_full(base_offset, 0, Some(key), Some(value))
+}
+
+/// Builds a valid `RecordBatch` v2 preserving exact `timestamp` and `Option<&[u8]>`
+/// null-vs-empty semantics for `key` and `value` (used by Parquet cold-read replay).
+pub fn build_single_record_batch_full(
+    base_offset: i64,
+    timestamp: i64,
+    key: Option<&[u8]>,
+    value: Option<&[u8]>,
+) -> Bytes {
     let mut rec_body = BytesMut::new();
     rec_body.put_u8(0); // attributes
     put_varint(&mut rec_body, 0); // timestampDelta
     put_varint(&mut rec_body, 0); // offsetDelta
-    put_varint(&mut rec_body, key.len() as i64);
-    rec_body.put_slice(key);
-    put_varint(&mut rec_body, value.len() as i64);
-    rec_body.put_slice(value);
+    match key {
+        Some(k) => {
+            put_varint(&mut rec_body, k.len() as i64);
+            rec_body.put_slice(k);
+        }
+        None => put_varint(&mut rec_body, -1),
+    }
+    match value {
+        Some(v) => {
+            put_varint(&mut rec_body, v.len() as i64);
+            rec_body.put_slice(v);
+        }
+        None => put_varint(&mut rec_body, -1),
+    }
     put_varint(&mut rec_body, 0); // headersCount
 
     let mut rec = BytesMut::new();
     put_varint(&mut rec, rec_body.len() as i64);
     rec.put_slice(&rec_body);
 
-    // Build CRC-covered body (attributes..end)
     let mut crc_body = BytesMut::with_capacity(40 + rec.len());
     crc_body.put_i16(0); // attributes (uncompressed)
     crc_body.put_i32(0); // lastOffsetDelta (1 record -> delta 0)
-    crc_body.put_i64(0); // baseTimestamp
-    crc_body.put_i64(0); // maxTimestamp
+    crc_body.put_i64(timestamp); // baseTimestamp
+    crc_body.put_i64(timestamp); // maxTimestamp
     crc_body.put_i64(-1); // producerId
     crc_body.put_i16(-1); // producerEpoch
     crc_body.put_i32(-1); // baseSequence

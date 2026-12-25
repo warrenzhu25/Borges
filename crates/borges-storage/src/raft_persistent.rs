@@ -524,6 +524,13 @@ impl RedbRaftStateMachine {
             .collect()
     }
 
+    pub fn is_object_referenced(&self, object_key: &str) -> bool {
+        let g = self.state.read().unwrap();
+        g.partitions
+            .values()
+            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key))
+    }
+
     pub(crate) fn snapshot_data(&self) -> MetaStateData {
         self.state.read().unwrap().clone()
     }
@@ -1481,6 +1488,10 @@ impl MetaStore for NetworkRaftMetaStore {
 
     fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
         Ok(self.sm.list_gc_eligible_objects(now_ms))
+    }
+
+    fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
+        Ok(self.sm.is_object_referenced(object_key))
     }
 
     fn complete_gc_objects(&self, object_keys: &[String]) -> Result<()> {

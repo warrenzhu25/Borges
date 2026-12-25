@@ -482,13 +482,15 @@ async fn flush_batches(
 pub struct GcStats {
     pub eligible: usize,
     pub deleted: usize,
+    pub skipped_live_ref: usize,
     pub dry_run: bool,
 }
 
 /// Phase 2 of two-phase S3 Streamset GC: lists tombstoned `.bst` objects whose
-/// Raft-committed `delete_after_ms <= now_ms` grace window has elapsed, deletes them
-/// idempotently from `ObjectStore` (treating `NotFound` as success), and clears them
-/// from `MetaStore::complete_gc_objects`.
+/// Raft-committed `delete_after_ms <= now_ms` grace window has elapsed, verifies
+/// fail-closed in Release mode that no live partition still references each key,
+/// deletes them idempotently from `ObjectStore` (treating `NotFound` as success),
+/// and clears them from `MetaStore::complete_gc_objects`.
 ///
 /// Safe against Mode A in-flight uploads (only Raft-tombstoned objects are ever touched)
 /// and active cold Fetchers (grace window exceeds max metadata staleness + S3 fetch RTT).
@@ -507,12 +509,30 @@ pub async fn run_streamset_gc_once(
         return Ok(GcStats {
             eligible: eligible.len(),
             deleted: 0,
+            skipped_live_ref: 0,
             dry_run,
         });
     }
 
     let mut deleted = Vec::with_capacity(eligible.len());
+    let mut skipped_live_ref = 0usize;
     for key in &eligible {
+        // Release-mode fail-closed guard: NEVER physically delete an object if any
+        // live partition still references it in metadata (even if tombstoned).
+        let meta_chk = Arc::clone(meta);
+        let key_chk = key.clone();
+        let still_referenced =
+            tokio::task::spawn_blocking(move || meta_chk.is_object_referenced(&key_chk))
+                .await
+                .map_err(|e| anyhow::anyhow!("is_object_referenced task panicked: {e}"))??;
+        if still_referenced {
+            warn!(
+                object_key = %key,
+                "GC FAIL-CLOSED: refusing to delete Streamset object still referenced by a live partition"
+            );
+            skipped_live_ref += 1;
+            continue;
+        }
         let path = ObjectPath::from(key.as_str());
         match store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {
@@ -535,6 +555,7 @@ pub async fn run_streamset_gc_once(
     Ok(GcStats {
         eligible: eligible.len(),
         deleted: deleted.len(),
+        skipped_live_ref,
         dry_run: false,
     })
 }

@@ -297,6 +297,41 @@ enum Command {
         #[arg(long, default_value = "borges-raft-dev-token")]
         raft_token: String,
     },
+    /// Dedicated stateless Lakehouse Parquet Compactor & Two-Phase S3 GC worker
+    /// (decouples heavy CPU/I/O Parquet encoding completely off Raft Controller Leaders).
+    Compactor {
+        /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`).
+        #[arg(long)]
+        controller_addrs: String,
+        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333`).
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// Optional local object-store directory (alternative to `--s3-endpoint`).
+        #[arg(long)]
+        object_store_dir: Option<PathBuf>,
+        #[arg(long, default_value = "borges")]
+        s3_bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        s3_region: String,
+        #[arg(long, default_value = "borges")]
+        s3_access_key: String,
+        #[arg(long, default_value = "borges123")]
+        s3_secret_key: String,
+        #[arg(long, default_value = "borges-raft-dev-token")]
+        raft_token: String,
+        /// Compaction & GC sweep interval in seconds (default 30s).
+        #[arg(long, default_value_t = 30)]
+        gc_interval_secs: u64,
+        /// Grace window in seconds after Raft segment pruning before physical S3 deletion.
+        #[arg(long, default_value_t = 300)]
+        gc_grace_secs: u64,
+        /// Dry-run mode for S3 Streamset GC (reports eligible objects without deleting).
+        #[arg(long, default_value_t = false)]
+        gc_dry_run: bool,
+        /// Dedicated rayon CPU thread pool size for Parquet compression (default 2).
+        #[arg(long, default_value_t = 2)]
+        compactor_threads: usize,
+    },
 }
 
 fn detect_worker_threads() -> usize {
@@ -709,6 +744,90 @@ async fn async_main() -> Result<()> {
                 raft_replace_controller_rpc(&addrs, &raft_token, add_id, add_addr, remove_id)
                     .await?;
             println!("Raft controller membership updated cleanly: voters={voters:?}");
+        }
+        Command::Compactor {
+            controller_addrs,
+            s3_endpoint,
+            object_store_dir,
+            s3_bucket,
+            s3_region,
+            s3_access_key,
+            s3_secret_key,
+            raft_token,
+            gc_interval_secs,
+            gc_grace_secs,
+            gc_dry_run,
+            compactor_threads,
+        } => {
+            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
+                let s3 = AmazonS3Builder::new()
+                    .with_endpoint(&endpoint)
+                    .with_bucket_name(&s3_bucket)
+                    .with_region(&s3_region)
+                    .with_access_key_id(&s3_access_key)
+                    .with_secret_access_key(&s3_secret_key)
+                    .with_allow_http(endpoint.starts_with("http://"))
+                    .with_virtual_hosted_style_request(false)
+                    .build()?;
+                Arc::new(s3)
+            } else if let Some(dir) = object_store_dir {
+                std::fs::create_dir_all(&dir)?;
+                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
+            } else {
+                anyhow::bail!("compactor requires either --s3-endpoint or --object-store-dir");
+            };
+            let controllers: Vec<String> = controller_addrs
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let stateless = StatelessClusterMetaStore::new(
+                -1,
+                0,
+                controllers,
+                raft_token,
+                Duration::from_secs(10),
+            )?;
+            stateless.refresh_state_async().await?;
+            let meta: Arc<dyn MetaStore> = Arc::new(stateless.clone());
+            let compactor = Arc::new(LakehouseCompactor::new(
+                store,
+                meta,
+                compactor_threads.max(1),
+            )?);
+            tracing::info!(
+                gc_interval_secs,
+                gc_grace_secs,
+                gc_dry_run,
+                compactor_threads,
+                "dedicated stateless Lakehouse Compactor & Two-Phase S3 GC worker started"
+            );
+            let mut ticker = tokio::time::interval(Duration::from_secs(gc_interval_secs.max(1)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Err(e) = stateless.refresh_state_async().await {
+                            tracing::warn!(error = %e, "compactor metadata refresh failed");
+                            continue;
+                        }
+                        if let Err(e) = compactor
+                            .compact_and_gc_cycle(
+                                Duration::from_secs(gc_grace_secs),
+                                gc_dry_run,
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %e, "compactor pass failed");
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("compactor worker shutting down cleanly");
+                        break;
+                    }
+                }
+            }
         }
         Command::BenchS3Rtt {
             s3_rtt_ms,
