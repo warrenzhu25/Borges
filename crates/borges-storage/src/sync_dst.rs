@@ -190,6 +190,15 @@ impl OrderedHistoryOracle {
             }
         }
 
+        // Reject phantom/unissued records present in committed S3 payloads.
+        for (&(p, off), &rec_id) in &readable {
+            if !self.writes.contains_key(&rec_id) {
+                return Err(format!(
+                    "PHANTOM RECORD: unknown record {rec_id} at (p={p}, off={off})"
+                ));
+            }
+        }
+
         // Verify every record's multiplicity and exact offset ordering against the Oracle!
         for (&rec_id, w) in &self.writes {
             let count = seen_counts.get(&rec_id).copied().unwrap_or(0);
@@ -884,13 +893,17 @@ where
 #[test]
 fn layer3a_sync_dst_50_seed_swarm_sweep_with_sometimes_milestones() {
     let mut total_milestones = SemanticMilestones::default();
-    let num_seeds = 50u64;
+    let single_seed = crate::dst::read_dst_seed_env();
+    let seeds: Vec<u64> = match single_seed {
+        Some(s) => vec![s],
+        None => (1..=50u64).collect(),
+    };
 
-    for seed in 1..=num_seeds {
+    for seed in seeds {
         let mut profile_rng = SplitMix64::new(seed ^ 0x517c_c1b7_2722_0a95);
-        // First 10 seeds use full profile to guarantee rich multi-fault coverage;
-        // remaining 40 seeds use randomized Swarm profiles!
-        let profile = if seed <= 10 {
+        // First 10 seeds (or pinned single-seed repro) use full profile to guarantee rich
+        // multi-fault coverage; remaining 40 seeds use randomized Swarm profiles!
+        let profile = if single_seed.is_some() || seed <= 10 {
             SwarmProfile::full()
         } else {
             SwarmProfile::from_rng(&mut profile_rng)
@@ -908,8 +921,11 @@ fn layer3a_sync_dst_50_seed_swarm_sweep_with_sometimes_milestones() {
         total_milestones.merge(&res.milestones);
     }
 
-    // Tri-family gate: every named semantic milestone MUST be reached at least once!
-    total_milestones.assert_all_reached();
+    // Tri-family gate: every named semantic milestone MUST be reached across the full sweep!
+    // Skipped only when `BORGES_DST_SEED` pins a single seed for reproduction.
+    if single_seed.is_none() {
+        total_milestones.assert_all_reached();
+    }
 }
 
 #[test]
@@ -955,5 +971,130 @@ fn layer3a_ordered_history_oracle_catches_swap_and_ddmin_shrinks_trace() {
         shrunk.len() <= 5,
         "ddmin must shrink 80-step swap failure down to <= 5 steps, got {} steps: {shrunk:?}",
         shrunk.len()
+    );
+}
+
+#[test]
+fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
+    type SimS3Payloads = BTreeMap<String, BTreeMap<(i32, i64), u64>>;
+
+    fn base_state() -> (MetaStateData, SimS3Payloads, OrderedHistoryOracle) {
+        let mut meta = MetaStateData::default();
+        meta.apply(MetaCommand::CreateTopic {
+            topic: "sim-topic".to_string(),
+            num_partitions: 2,
+        });
+        let p0_key = MetaStateData::part_key("sim-topic", 0);
+        meta.partitions
+            .get_mut(&p0_key)
+            .unwrap()
+            .segments
+            .push(crate::meta::SegmentEntry {
+                base_offset: 0,
+                next_offset: 2,
+                object_key: "streamsets/seg-0.bst".to_string(),
+                byte_offset: 0,
+                byte_len: 64,
+            });
+        meta.partitions.get_mut(&p0_key).unwrap().next_offset = 2;
+
+        let mut s3: BTreeMap<String, BTreeMap<(i32, i64), u64>> = BTreeMap::new();
+        let mut obj = BTreeMap::new();
+        obj.insert((0, 0), 100);
+        obj.insert((0, 1), 101);
+        s3.insert("streamsets/seg-0.bst".to_string(), obj);
+
+        let mut oracle = OrderedHistoryOracle::default();
+        oracle.record_write(100, 0, 0, WriteOutcome::Acked);
+        oracle.record_write(101, 0, 1, WriteOutcome::Acked);
+        (meta, s3, oracle)
+    }
+
+    // 0. Valid control MUST pass.
+    let (meta, s3, oracle) = base_state();
+    oracle.verify(&meta, &s3).expect("valid baseline must pass");
+
+    // 1. Acked record lost (GC deleted live object).
+    let (meta, mut s3, oracle) = base_state();
+    s3.remove("streamsets/seg-0.bst");
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("GC DATA LOSS"),
+        "expected GC DATA LOSS, got: {err}"
+    );
+
+    // 2. Duplicate record appearing at two offsets.
+    let (meta, mut s3, oracle) = base_state();
+    s3.get_mut("streamsets/seg-0.bst")
+        .unwrap()
+        .insert((0, 1), 100);
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("DURABILITY/DUP VIOLATION"),
+        "expected DURABILITY/DUP VIOLATION, got: {err}"
+    );
+
+    // 3. Reordered records `[100, 101] -> [101, 100]`.
+    let (meta, mut s3, oracle) = base_state();
+    let obj = s3.get_mut("streamsets/seg-0.bst").unwrap();
+    obj.insert((0, 0), 101);
+    obj.insert((0, 1), 100);
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("ORDERING VIOLATION"),
+        "expected ORDERING VIOLATION, got: {err}"
+    );
+
+    // 4. Phantom record never issued by any client.
+    let (mut meta, mut s3, oracle) = base_state();
+    let p0_key = MetaStateData::part_key("sim-topic", 0);
+    meta.partitions.get_mut(&p0_key).unwrap().segments[0].next_offset = 3;
+    meta.partitions.get_mut(&p0_key).unwrap().next_offset = 3;
+    s3.get_mut("streamsets/seg-0.bst")
+        .unwrap()
+        .insert((0, 2), 999);
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("PHANTOM RECORD"),
+        "expected PHANTOM RECORD, got: {err}"
+    );
+
+    // 5. Non-contiguous segment offset gap `[0..2)` followed by `[3..4)`.
+    let (mut meta, mut s3, oracle) = base_state();
+    let p0_key = MetaStateData::part_key("sim-topic", 0);
+    meta.partitions
+        .get_mut(&p0_key)
+        .unwrap()
+        .segments
+        .push(crate::meta::SegmentEntry {
+            base_offset: 3,
+            next_offset: 4,
+            object_key: "streamsets/seg-1.bst".to_string(),
+            byte_offset: 0,
+            byte_len: 32,
+        });
+    meta.partitions.get_mut(&p0_key).unwrap().next_offset = 4;
+    let mut obj1 = BTreeMap::new();
+    obj1.insert((0, 3), 102);
+    s3.insert("streamsets/seg-1.bst".to_string(), obj1);
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("non-contiguous segments"),
+        "expected non-contiguous segments, got: {err}"
+    );
+
+    // 6. Rejected write leaked into committed log.
+    let (mut meta, mut s3, mut oracle) = base_state();
+    oracle.record_write(102, 0, 2, WriteOutcome::Rejected);
+    let p0_key = MetaStateData::part_key("sim-topic", 0);
+    meta.partitions.get_mut(&p0_key).unwrap().segments[0].next_offset = 3;
+    meta.partitions.get_mut(&p0_key).unwrap().next_offset = 3;
+    s3.get_mut("streamsets/seg-0.bst")
+        .unwrap()
+        .insert((0, 2), 102);
+    let err = oracle.verify(&meta, &s3).unwrap_err();
+    assert!(
+        err.contains("REJECTED WRITE LEAKED"),
+        "expected REJECTED WRITE LEAKED, got: {err}"
     );
 }

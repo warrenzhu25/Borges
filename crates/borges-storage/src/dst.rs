@@ -839,18 +839,58 @@ async fn dst_scenario_4_prolonged_60s_virtual_s3_outage_and_recovery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Strictly parses an optional `BORGES_DST_SEED` value (decimal or `0x`-prefixed hex).
+/// Returns `Ok(None)` only when unset; returns `Err` on empty, malformed, or overflowing values
+/// so typos never silently fall back to the default seed sweep.
+pub(crate) fn parse_dst_seed_str(raw: Option<&str>) -> Result<Option<u64>, String> {
+    match raw {
+        None => Ok(None),
+        Some("") => Err("BORGES_DST_SEED must not be empty".to_string()),
+        Some(s) => {
+            let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                s.parse::<u64>()
+            };
+            parsed
+                .map(Some)
+                .map_err(|e| format!("invalid BORGES_DST_SEED={s:?}: {e}"))
+        }
+    }
+}
+
+pub(crate) fn read_dst_seed_env() -> Option<u64> {
+    let raw = std::env::var("BORGES_DST_SEED").ok();
+    parse_dst_seed_str(raw.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn dst_seed_parser_accepts_valid_and_rejects_malformed() {
+    assert_eq!(parse_dst_seed_str(None).unwrap(), None);
+    assert_eq!(parse_dst_seed_str(Some("42")).unwrap(), Some(42));
+    assert_eq!(
+        parse_dst_seed_str(Some("0xB06E0001")).unwrap(),
+        Some(0xB06E_0001)
+    );
+    assert!(parse_dst_seed_str(Some("")).is_err());
+    assert!(parse_dst_seed_str(Some("not-a-seed")).is_err());
+    assert!(parse_dst_seed_str(Some(" 42 ")).is_err());
+    assert!(parse_dst_seed_str(Some("999999999999999999999999999")).is_err());
+}
+
 /// Property sweep: 20 deterministic seeds (or single `BORGES_DST_SEED=<u64>`) running
 /// Mode A under 30% S3 PUT failures + random jitter + mid-run broker takeover,
 /// verified against an O(N) append-only log oracle.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn dst_seeded_20_runs_log_oracle() {
-    let seeds: Vec<u64> = match std::env::var("BORGES_DST_SEED")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-    {
+    let single_seed = read_dst_seed_env();
+    let seeds: Vec<u64> = match single_seed {
         Some(s) => vec![s],
         None => (1..=20u64).map(|i| 0xB06E_0000 + i).collect(),
     };
+    let mut total_injected_put_failures = 0u64;
+    let mut total_puts = 0u64;
+    let mut total_acked = 0usize;
 
     for seed in seeds {
         let dir =
@@ -943,7 +983,26 @@ async fn dst_seeded_20_runs_log_oracle() {
             );
         }
 
+        total_puts += chaos_store
+            .total_puts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        total_injected_put_failures += chaos_store
+            .injected_put_failures
+            .load(std::sync::atomic::Ordering::Relaxed);
+        total_acked += oracle.len();
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    assert!(
+        total_puts > 0 && total_acked > 0,
+        "positive evidence violated: expected non-zero S3 PUTs ({total_puts}) and ACKed records ({total_acked})"
+    );
+    if single_seed.is_none() {
+        assert!(
+            total_injected_put_failures > 0,
+            "positive evidence violated: 30% ChaosObjectStore injected 0 S3 PUT failures across 20 seeds!"
+        );
     }
 }
 
