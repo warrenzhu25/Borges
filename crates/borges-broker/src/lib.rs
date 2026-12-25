@@ -649,25 +649,42 @@ async fn dispatch_request(
                     .into_iter()
                     .filter_map(|t| t.name.map(|n| n.to_string()))
                     .collect(),
-                _ => storage
-                    .list_topics()
-                    .await
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .collect(),
+                _ => {
+                    let mut all: Vec<String> = storage
+                        .list_topics()
+                        .await
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .collect();
+                    if !all.iter().any(|n| n == "__consumer_offsets") {
+                        all.push("__consumer_offsets".to_string());
+                    }
+                    all
+                }
             };
 
             let mut topic_resps = Vec::with_capacity(requested_topics.len());
+            let existing_topics: std::collections::HashMap<String, usize> =
+                storage.list_topics().await.into_iter().collect();
             for name in requested_topics {
-                if cluster.is_none() {
-                    let _ = storage.get_or_create_partition(&name, 0).await;
-                }
-                let part_count = storage
-                    .list_topics()
-                    .await
-                    .into_iter()
-                    .find(|(n, _)| n == &name)
-                    .map_or(1, |(_, c)| c);
+                let is_internal = name == "__consumer_offsets" || name == "__transaction_state";
+                let part_count = match existing_topics.get(&name).copied() {
+                    Some(c) => c,
+                    None if name == "__consumer_offsets" => 1,
+                    None if req.allow_auto_topic_creation && cluster.is_none() => {
+                        let _ = storage.get_or_create_partition(&name, 0).await;
+                        1
+                    }
+                    None => {
+                        topic_resps.push(
+                            MetadataResponseTopic::default()
+                                .with_error_code(3) // UNKNOWN_TOPIC_OR_PARTITION
+                                .with_name(Some(TopicName(StrBytes::from_string(name))))
+                                .with_is_internal(is_internal),
+                        );
+                        continue;
+                    }
+                };
                 let partitions = (0..part_count as i32)
                     .map(|pid| {
                         if let Some(c) = cluster {
@@ -705,6 +722,7 @@ async fn dispatch_request(
                     MetadataResponseTopic::default()
                         .with_error_code(0)
                         .with_name(Some(TopicName(StrBytes::from_string(name))))
+                        .with_is_internal(is_internal)
                         .with_partitions(partitions),
                 );
             }

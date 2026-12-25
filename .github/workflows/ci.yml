@@ -1,0 +1,42 @@
+name: Borges CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-ci:
+    name: Format, Clippy, and Workspace Tests (White-Box Invariants)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run all workspace tests (debug_assertions invariants + DST + openraft Suite)
+        run: cargo test --workspace
+
+  franz-go-conformance:
+    name: Full twmb/franz-go Kafka Conformance (Skiplist Mode)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Build release borges-broker
+        run: cargo build --release --bin borges-broker
+      - name: Run full franz-go pkg/kgo conformance suite
+        run: ./benchmarks/run_franz_go_conformance.sh
