@@ -168,6 +168,15 @@ pub trait MetaStore: Send + Sync {
     /// Allocates a monotonically increasing Streamset object ID.
     fn next_streamset_id(&self) -> Result<u64>;
 
+    /// Allocates a globally unique, crash-persistent monotonic block of `block_size`
+    /// Kafka Producer IDs `[base, base + block_size)` (KIP-730 style, 1 Raft RPC per block).
+    fn allocate_producer_id_block(&self, block_size: i64) -> Result<(i64, i64)> {
+        let size = block_size.max(1);
+        let block_id = self.next_streamset_id()? as i64;
+        let base = block_id.saturating_mul(size).max(1);
+        Ok((base, base.saturating_add(size)))
+    }
+
     /// Persists a consumer group's committed offset for `(group_id, topic, partition)`.
     fn commit_consumer_offset(
         &self,

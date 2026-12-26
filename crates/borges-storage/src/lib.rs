@@ -1498,6 +1498,8 @@ pub struct StorageManager {
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
+    /// Cached KIP-730 monotonic ProducerId block `(next_pid, block_end)`.
+    pid_block: Arc<std::sync::Mutex<(i64, i64)>>,
 }
 
 impl StorageManager {
@@ -1518,6 +1520,7 @@ impl StorageManager {
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
+            pid_block: Arc::new(std::sync::Mutex::new((1, 1))),
         }
     }
 
@@ -1564,7 +1567,34 @@ impl StorageManager {
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
+            pid_block: Arc::new(std::sync::Mutex::new((1, 1))),
         }
+    }
+
+    /// Allocates a globally unique, strictly monotonic 63-bit ProducerId without
+    /// 20-bit wraparound. Backed by Raft-persisted 1,000-ID blocks when `MetaStore`
+    /// is enabled (1 Raft write per 1,000 `InitProducerId` calls).
+    pub fn allocate_producer_id(&self) -> Result<i64> {
+        const PID_BLOCK_SIZE: i64 = 1_000;
+        let mut g = self.pid_block.lock().unwrap();
+        if self.meta_store.is_none() {
+            let id = g.0;
+            g.0 = g
+                .0
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("producer_id space exhausted"))?;
+            return Ok(id);
+        }
+        if g.0 < g.1 {
+            let id = g.0;
+            g.0 += 1;
+            return Ok(id);
+        }
+        let meta = self.meta_store.as_ref().unwrap();
+        let (base, end) = meta.allocate_producer_id_block(PID_BLOCK_SIZE)?;
+        g.0 = base + 1;
+        g.1 = end;
+        Ok(base)
     }
 
     /// Sets the `Produce` durability boundary (`AckMode::S3` vs `AckMode::Wal`).

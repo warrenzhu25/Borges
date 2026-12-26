@@ -6,7 +6,7 @@ pub mod security;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use borges_proto::{decode_request_header, encode_response, try_split_frame_bounded};
@@ -967,36 +967,34 @@ async fn dispatch_request(
             Ok(encode_response(correlation_id, resp_version, &resp)?)
         }
         ApiKey::InitProducerId => {
-            static BOOT_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            static NEXT_PRODUCER_SEQ: AtomicI64 = AtomicI64::new(1);
             let req = InitProducerIdRequest::decode(body, api_version)?;
-            let pid = if req.producer_id.0 >= 0 {
-                req.producer_id.0
+            if req.transactional_id.as_ref().is_some_and(|t| !t.is_empty()) {
+                // Transactions/EOS are intentionally unsupported: fail fast with a non-retriable
+                // error instead of issuing a bogus PID to a transactional producer.
+                let resp = InitProducerIdResponse::default()
+                    .with_error_code(42) // INVALID_REQUEST
+                    .with_producer_id(ProducerId(-1))
+                    .with_producer_epoch(-1);
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
+            let (error_code, pid, epoch) = if req.producer_id.0 >= 0 {
+                let epoch = if req.producer_epoch >= 0 {
+                    req.producer_epoch.saturating_add(1)
+                } else {
+                    0
+                };
+                (0, req.producer_id.0, epoch)
             } else {
-                // Globally unique positive 63-bit ProducerId across all brokers & restarts:
-                // [broker_id:11b][boot_nonce:32b][local_seq:20b] — zero Raft RPC overhead
-                // and prevents cross-broker/post-restart `producer_id=1` collisions in dedup.
-                let broker_bits = (cluster.map_or(0, |c| c.broker_id()) as u64) & 0x7FF;
-                let nonce_bits = *BOOT_NONCE.get_or_init(|| {
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0u64, |d| d.as_nanos() as u64);
-                    let pid_u = std::process::id() as u64;
-                    (nanos ^ pid_u.rotate_left(17)) & 0xFFFF_FFFF
-                });
-                let seq_bits =
-                    (NEXT_PRODUCER_SEQ.fetch_add(1, Ordering::Relaxed) as u64) & 0xF_FFFF;
-                let id =
-                    ((broker_bits << 52) | (nonce_bits << 20) | seq_bits) & 0x7FFF_FFFF_FFFF_FFFF;
-                id.max(1) as i64
-            };
-            let epoch = if req.producer_epoch >= 0 {
-                req.producer_epoch.saturating_add(1)
-            } else {
-                0
+                match storage.allocate_producer_id() {
+                    Ok(pid) => (0, pid, 0),
+                    Err(e) => {
+                        warn!(error = %e, "InitProducerId block allocation failed");
+                        (15, -1, -1) // COORDINATOR_NOT_AVAILABLE (retriable)
+                    }
+                }
             };
             let resp = InitProducerIdResponse::default()
-                .with_error_code(0)
+                .with_error_code(error_code)
                 .with_producer_id(ProducerId(pid))
                 .with_producer_epoch(epoch);
             Ok(encode_response(correlation_id, api_version, &resp)?)
