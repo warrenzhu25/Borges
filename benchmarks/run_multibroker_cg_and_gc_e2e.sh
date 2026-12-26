@@ -10,10 +10,10 @@ KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
 BIN="./target/release/borges-broker"
 WORK="$(mktemp -d /tmp/borges-cg-gc-e2e-XXXXXX)"
-WPID=""; B1=""; B2=""; B3=""; B4=""
+WPID=""; B1=""; B2=""; B3=""; B4=""; B5=""
 
 cleanup() {
-  for p in "$B4" "$B1" "$B2" "$B3" "$WPID"; do
+  for p in "$B5" "$B4" "$B1" "$B2" "$B3" "$WPID"; do
     [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
   done
   rm -rf "$WORK"
@@ -24,7 +24,7 @@ if [[ ! -x "$BIN" ]]; then
   cargo build --release --bin borges-broker
 fi
 
-mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
+mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4" "$WORK/b5"
 "$WEED" server \
   -dir="$WORK/weed" -ip=127.0.0.1 \
   -master.port=19336 -volume.port=18083 \
@@ -70,22 +70,52 @@ for _ in $(seq 1 100); do ss -ltn "sport = :19294" | grep -q ":19294" && break; 
 echo "=== 4-broker cluster online (3 Raft Controllers + Stateless Broker #4) ==="
 
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19291 --create --topic cg-gc-e2e --partitions 4 --replication-factor 1
-echo "=== Producing 10,000 records across 4 brokers (Mode A RPO=0) ==="
-"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic cg-gc-e2e --num-records 10000 --record-size 256 --throughput -1 \
-  --producer-props bootstrap.servers=127.0.0.1:19291,127.0.0.1:19292,127.0.0.1:19293,127.0.0.1:19294 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+echo "=== Producing 600 verifiable records across 4 brokers (Mode A RPO=0) ==="
+"$KAFKA_BIN/kafka-verifiable-producer.sh" \
+  --bootstrap-server 127.0.0.1:19291,127.0.0.1:19292,127.0.0.1:19293,127.0.0.1:19294 \
+  --topic cg-gc-e2e --max-messages 600 \
+  >"$WORK/producer.jsonl" 2>"$WORK/producer.err"
 
 echo "=== Phase 1: Official Kafka 4.x Consumer Group (bootstrapping via Stateless Broker #4) ==="
-"$KAFKA_BIN/kafka-consumer-perf-test.sh" --bootstrap-server 127.0.0.1:19294 --group borges-cg-alpha --topic cg-gc-e2e --messages 10000 --timeout 15000 2>/dev/null
+"$KAFKA_BIN/kafka-console-consumer.sh" \
+  --bootstrap-server 127.0.0.1:19294 --group borges-cg-alpha --topic cg-gc-e2e --from-beginning \
+  --formatter-property print.partition=true --formatter-property print.offset=true --timeout-ms 12000 \
+  >"$WORK/consumed_phase1.tsv" 2>"$WORK/consumer1.err" || true
+python3 -O benchmarks/verify_history.py \
+  --producer "$WORK/producer.jsonl" \
+  --consumed "$WORK/consumed_phase1.tsv" \
+  --min-acked 600 --max-producer-errors 0
 
 echo "=== Phase 2: Waiting 6s for single-owner Raft leader Lakehouse compaction + two-phase S3 Streamset GC ==="
 sleep 6
 echo "--- GC & Compaction logs from Raft Controller leader ---"
 grep -h "cycle completed" "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log" || true
-if ! sed -r 's/\x1b\[[0-9;]*m//g' "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log" | grep -qE "gc_deleted=[1-9]"; then
-  echo "ERROR: expected gc_deleted >= 1 in Raft leader logs!"
+GC_CONTROLLERS=0
+for b_log in "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log"; do
+  if sed -r 's/\x1b\[[0-9;]*m//g' "$b_log" | grep -qE "gc_deleted=[1-9]"; then
+    GC_CONTROLLERS=$((GC_CONTROLLERS + 1))
+  fi
+done
+if [[ "$GC_CONTROLLERS" -ne 1 ]]; then
+  echo "ERROR: expected EXACTLY 1 Raft leader to run GC (gc_deleted >= 1), got $GC_CONTROLLERS!" >&2
   grep -h -E "WARN|ERROR|compaction|GC" "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log" | tail -n 20 || true
   exit 1
 fi
 
-echo "=== Phase 3: Fresh Consumer Group (bootstrapping via Broker #2) reading 10,000 records after Streamset GC (Parquet Cold Fallback!) ==="
-"$KAFKA_BIN/kafka-consumer-perf-test.sh" --bootstrap-server 127.0.0.1:19292 --group borges-cg-cold --topic cg-gc-e2e --messages 10000 --timeout 15000 2>/dev/null
+echo "=== Phase 3: Fresh empty-WAL Stateless Broker #5 reading 600 records after Streamset GC (True Parquet Cold Fallback!) ==="
+"$BIN" serve --broker-id 5 --listen 127.0.0.1:19295 --wal-path "$WORK/b5/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b5.log" 2>&1 &
+B5=$!
+for _ in $(seq 1 100); do ss -ltn "sport = :19295" | grep -q ":19295" && break; sleep 0.1; done
+ss -ltn "sport = :19295" | grep -q ":19295" || { echo "ERROR: B5 failed to listen!" >&2; exit 1; }
+
+"$KAFKA_BIN/kafka-console-consumer.sh" \
+  --bootstrap-server 127.0.0.1:19295 --group borges-cg-cold --topic cg-gc-e2e --from-beginning \
+  --formatter-property print.partition=true --formatter-property print.offset=true --timeout-ms 12000 \
+  >"$WORK/consumed_phase3.tsv" 2>"$WORK/consumer3.err" || true
+python3 -O benchmarks/verify_history.py \
+  --producer "$WORK/producer.jsonl" \
+  --consumed "$WORK/consumed_phase3.tsv" \
+  --min-acked 600 --max-producer-errors 0
+echo "=== MULTI-BROKER CG + SINGLE-LEADER GC + COLD PARQUET FALLBACK PASSED ==="
