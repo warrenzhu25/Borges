@@ -117,6 +117,7 @@ taskset -c "$BROKER_CPUS" "$BIN" serve \
   --wal-shards 4 \
   --s3-endpoint http://127.0.0.1:18333 \
   --s3-bucket borges \
+  --ack wal \
   --meta-path "$WORK_DIR/meta.redb" \
   >"$WORK_DIR/b1.log" 2>&1 &
 BPID=$!
@@ -156,6 +157,7 @@ taskset -c "$BROKER_CPUS" "$BIN" serve \
   --wal-shards 4 \
   --s3-endpoint http://127.0.0.1:18333 \
   --s3-bucket borges \
+  --ack wal \
   --meta-path "$WORK_DIR/meta.redb" \
   >"$WORK_DIR/b2.log" 2>&1 &
 BPID=$!
