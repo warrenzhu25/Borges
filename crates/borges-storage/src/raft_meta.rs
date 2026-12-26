@@ -1,7 +1,7 @@
 //! Distributed `openraft`-backed `MetaStore` with leader election, quorum log
 //! replication, and monotonic `lease_epoch` fencing across Raft nodes.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(test)]
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
@@ -275,7 +275,7 @@ impl MetaStateData {
 
     #[cfg(debug_assertions)]
     fn debug_assert_invariants(&self) {
-        let mut live_keys = BTreeSet::<&str>::new();
+        let mut live_keys = std::collections::BTreeSet::<&str>::new();
         for (pk, meta) in &self.partitions {
             let mut prev_end: Option<i64> = None;
             for seg in &meta.segments {
