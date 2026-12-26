@@ -77,25 +77,43 @@ impl WireClient {
         Resp: Decodable + HeaderVersion,
     {
         let (corr, frame) = self.encode_req(api_key, version, req)?;
-        self.stream.write_all(&frame).await?;
-        let mut lb = [0u8; 4];
-        self.stream
-            .read_exact(&mut lb)
-            .await
-            .with_context(|| format!("{} reading response len for {api_key:?}", self.label))?;
-        let len = i32::from_be_bytes(lb) as usize;
-        let mut buf = vec![0u8; len];
-        self.stream.read_exact(&mut buf).await?;
-        let mut bytes = Bytes::from(buf);
-        let rhdr = ResponseHeader::decode(&mut bytes, Resp::header_version(version))?;
-        if rhdr.correlation_id != corr {
-            bail!(
-                "{}: correlation_id mismatch on {api_key:?}: expected {corr}, got {}",
-                self.label,
-                rhdr.correlation_id
-            );
-        }
-        Resp::decode(&mut bytes, version)
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            self.stream.write_all(&frame).await?;
+            let mut lb = [0u8; 4];
+            self.stream
+                .read_exact(&mut lb)
+                .await
+                .with_context(|| format!("{} reading response len for {api_key:?}", self.label))?;
+            let raw_len = i32::from_be_bytes(lb);
+            if raw_len <= 0 || raw_len > 128 * 1024 * 1024 {
+                bail!(
+                    "{}: invalid response frame length {raw_len} for {api_key:?}",
+                    self.label
+                );
+            }
+            let mut buf = vec![0u8; raw_len as usize];
+            self.stream.read_exact(&mut buf).await?;
+            let mut bytes = Bytes::from(buf);
+            let rhdr = ResponseHeader::decode(&mut bytes, Resp::header_version(version))?;
+            if rhdr.correlation_id != corr {
+                bail!(
+                    "{}: correlation_id mismatch on {api_key:?}: expected {corr}, got {}",
+                    self.label,
+                    rhdr.correlation_id
+                );
+            }
+            let resp = Resp::decode(&mut bytes, version)?;
+            if !bytes.is_empty() {
+                bail!(
+                    "{}: trailing {} undecoded bytes in {api_key:?} v{version} response",
+                    self.label,
+                    bytes.len()
+                );
+            }
+            Ok(resp)
+        })
+        .await
+        .with_context(|| format!("{}: RPC timeout on {api_key:?} v{version}", self.label))?
     }
 }
 
@@ -333,13 +351,18 @@ pub async fn run_kafka_differential_oracle(
         .with_key(StrBytes::from_string(group.clone()))
         .with_key_type(0);
     for client in [&mut k, &mut b] {
+        let mut ok = false;
         for _ in 0..30 {
             let fc: FindCoordinatorResponse =
                 client.call(ApiKey::FindCoordinator, 3, &fc_req).await?;
-            if fc.error_code == 0 {
+            if fc.error_code == 0 && fc.node_id.0 >= 0 && !fc.host.is_empty() && fc.port > 0 {
+                ok = true;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        if !ok {
+            bail!("{}: FindCoordinator failed after 30 retries", client.label);
         }
     }
 
@@ -351,7 +374,8 @@ pub async fn run_kafka_differential_oracle(
         .with_protocols(vec![
             JoinGroupRequestProtocol::default().with_name(StrBytes::from_static_str("range")),
         ]);
-    let mut k_join: JoinGroupResponse = loop {
+    let mut k_join: Option<JoinGroupResponse> = None;
+    for _ in 0..30 {
         let mut resp: JoinGroupResponse = k.call(ApiKey::JoinGroup, 5, &join_req).await?;
         if resp.error_code == 79 {
             let j2 = join_req.clone().with_member_id(resp.member_id.clone());
@@ -361,36 +385,50 @@ pub async fn run_kafka_differential_oracle(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             continue;
         }
-        break resp;
-    };
+        k_join = Some(resp);
+        break;
+    }
+    let k_join = k_join.ok_or_else(|| anyhow::anyhow!("kafka: JoinGroup failed after 30 retries"))?;
     let mut b_join: JoinGroupResponse = b.call(ApiKey::JoinGroup, 5, &join_req).await?;
     if b_join.error_code == 79 {
         let j2 = join_req.clone().with_member_id(b_join.member_id.clone());
         b_join = b.call(ApiKey::JoinGroup, 5, &j2).await?;
     }
-    let _ = (&mut k_join, &mut b_join);
+    assert_eq_diff("JoinGroup.error_code", &0i16, &k_join.error_code)?;
     assert_eq_diff(
         "JoinGroup.error_code",
         &k_join.error_code,
         &b_join.error_code,
     )?;
-
-    // Stale generation (gen + 99) SyncGroup MUST return 22 (ILLEGAL_GENERATION) on BOTH!
-    let k_stale_sg = SyncGroupRequest::default()
-        .with_group_id(GroupId(StrBytes::from_string(group.clone())))
-        .with_generation_id(k_join.generation_id + 99)
-        .with_member_id(k_join.member_id.clone());
-    let b_stale_sg = SyncGroupRequest::default()
-        .with_group_id(GroupId(StrBytes::from_string(group.clone())))
-        .with_generation_id(b_join.generation_id + 99)
-        .with_member_id(b_join.member_id.clone());
-    let k_sgr: SyncGroupResponse = k.call(ApiKey::SyncGroup, 4, &k_stale_sg).await?;
-    let b_sgr: SyncGroupResponse = b.call(ApiKey::SyncGroup, 4, &b_stale_sg).await?;
     assert_eq_diff(
-        "SyncGroup(stale_gen).error_code",
-        &k_sgr.error_code,
-        &b_sgr.error_code,
+        "JoinGroup.generation_id",
+        &k_join.generation_id,
+        &b_join.generation_id,
     )?;
+    assert_eq_diff(
+        "JoinGroup.protocol_name",
+        &k_join.protocol_name,
+        &b_join.protocol_name,
+    )?;
+
+    // Stale generation BOTH older (gen - 1 = 0) AND newer (gen + 99) SyncGroup MUST return 22!
+    for (label, delta) in [("older_gen", -1i32), ("future_gen", 99i32)] {
+        let k_stale_sg = SyncGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_string(group.clone())))
+            .with_generation_id(k_join.generation_id + delta)
+            .with_member_id(k_join.member_id.clone());
+        let b_stale_sg = SyncGroupRequest::default()
+            .with_group_id(GroupId(StrBytes::from_string(group.clone())))
+            .with_generation_id(b_join.generation_id + delta)
+            .with_member_id(b_join.member_id.clone());
+        let k_sgr: SyncGroupResponse = k.call(ApiKey::SyncGroup, 4, &k_stale_sg).await?;
+        let b_sgr: SyncGroupResponse = b.call(ApiKey::SyncGroup, 4, &b_stale_sg).await?;
+        assert_eq_diff(
+            &format!("SyncGroup({label}).error_code"),
+            &k_sgr.error_code,
+            &b_sgr.error_code,
+        )?;
+    }
 
     // Valid SyncGroup -> valid OffsetCommit -> OffsetFetch(topics=None) & OffsetFetch(topics=Some([])).
     let k_sg_ok: SyncGroupResponse = k
@@ -434,25 +472,27 @@ pub async fn run_kafka_differential_oracle(
                     ]),
             ])
     };
-    let k_oc_stale: OffsetCommitResponse = k
-        .call(
-            ApiKey::OffsetCommit,
-            8,
-            &make_oc(k_join.generation_id + 99, k_join.member_id.clone()),
-        )
-        .await?;
-    let b_oc_stale: OffsetCommitResponse = b
-        .call(
-            ApiKey::OffsetCommit,
-            8,
-            &make_oc(b_join.generation_id + 99, b_join.member_id.clone()),
-        )
-        .await?;
-    assert_eq_diff(
-        "OffsetCommit(stale_gen).error_code",
-        &k_oc_stale.topics[0].partitions[0].error_code,
-        &b_oc_stale.topics[0].partitions[0].error_code,
-    )?;
+    for (label, delta) in [("older_gen", -1i32), ("future_gen", 99i32)] {
+        let k_oc_stale: OffsetCommitResponse = k
+            .call(
+                ApiKey::OffsetCommit,
+                8,
+                &make_oc(k_join.generation_id + delta, k_join.member_id.clone()),
+            )
+            .await?;
+        let b_oc_stale: OffsetCommitResponse = b
+            .call(
+                ApiKey::OffsetCommit,
+                8,
+                &make_oc(b_join.generation_id + delta, b_join.member_id.clone()),
+            )
+            .await?;
+        assert_eq_diff(
+            &format!("OffsetCommit({label}).error_code"),
+            &k_oc_stale.topics[0].partitions[0].error_code,
+            &b_oc_stale.topics[0].partitions[0].error_code,
+        )?;
+    }
 
     let k_oc: OffsetCommitResponse = k
         .call(
@@ -505,6 +545,11 @@ pub async fn run_kafka_differential_oracle(
     let k_ofe: OffsetFetchResponse = k.call(ApiKey::OffsetFetch, 8, &of_empty).await?;
     let b_ofe: OffsetFetchResponse = b.call(ApiKey::OffsetFetch, 8, &of_empty).await?;
     assert_eq_diff(
+        "OffsetFetch(empty).error_code",
+        &k_ofe.groups[0].error_code,
+        &b_ofe.groups[0].error_code,
+    )?;
+    assert_eq_diff(
         "OffsetFetch(empty).topics.len",
         &k_ofe.groups[0].topics.len(),
         &b_ofe.groups[0].topics.len(),
@@ -541,11 +586,57 @@ pub async fn run_kafka_differential_oracle(
     let kd: DescribeConfigsResponse = k.call(ApiKey::DescribeConfigs, 4, &desc_req).await?;
     let bd: DescribeConfigsResponse = b.call(ApiKey::DescribeConfigs, 4, &desc_req).await?;
     assert_eq_diff(
-        "DescribeConfigs.error_code",
+        "DescribeConfigs(after SET).error_code",
         &kd.results[0].error_code,
         &bd.results[0].error_code,
     )?;
-    println!("[PASS 6/6] IncrementalAlterConfigs + DescribeConfigs parity");
+    let find_cfg = |resp: &DescribeConfigsResponse, name: &str| -> Option<String> {
+        resp.results[0]
+            .configs
+            .iter()
+            .find(|c| c.name.as_str() == name)
+            .and_then(|c| c.value.as_ref().map(|v| v.to_string()))
+    };
+    assert_eq_diff(
+        "DescribeConfigs(after SET).retention.ms",
+        &find_cfg(&kd, "retention.ms"),
+        &find_cfg(&bd, "retention.ms"),
+    )?;
+    assert_eq_diff(
+        "DescribeConfigs(after SET).retention.ms == 7200000",
+        &Some("7200000".to_string()),
+        &find_cfg(&bd, "retention.ms"),
+    )?;
+
+    // Also verify DELETE retention.ms reverts both Kafka and Borges to default!
+    let iac_del = IncrementalAlterConfigsRequest::default().with_resources(vec![
+        AlterConfigsResource::default()
+            .with_resource_type(2)
+            .with_resource_name(StrBytes::from_string(topic.clone()))
+            .with_configs(vec![
+                AlterableConfig::default()
+                    .with_name(StrBytes::from_static_str("retention.ms"))
+                    .with_config_operation(1)
+                    .with_value(None),
+            ]),
+    ]);
+    let kid: IncrementalAlterConfigsResponse =
+        k.call(ApiKey::IncrementalAlterConfigs, 1, &iac_del).await?;
+    let bid: IncrementalAlterConfigsResponse =
+        b.call(ApiKey::IncrementalAlterConfigs, 1, &iac_del).await?;
+    assert_eq_diff(
+        "IncrementalAlterConfigs(DELETE).error_code",
+        &kid.responses[0].error_code,
+        &bid.responses[0].error_code,
+    )?;
+    let kd2: DescribeConfigsResponse = k.call(ApiKey::DescribeConfigs, 4, &desc_req).await?;
+    let bd2: DescribeConfigsResponse = b.call(ApiKey::DescribeConfigs, 4, &desc_req).await?;
+    assert_eq_diff(
+        "DescribeConfigs(after DELETE).retention.ms",
+        &find_cfg(&kd2, "retention.ms"),
+        &find_cfg(&bd2, "retention.ms"),
+    )?;
+    println!("[PASS 6/6] IncrementalAlterConfigs (SET+DELETE) + DescribeConfigs value parity");
 
     if fuzz_steps > 0 {
         run_stateful_differential_fuzzer(
@@ -729,11 +820,12 @@ async fn run_stateful_differential_fuzzer(
                 &bl.topics[0].partitions[0].offset,
             )?;
         } else if op < 78 {
-            // 4. Heartbeat (valid, stale gen, or unknown member).
-            let mode = rng.range(3);
+            // 4. Heartbeat (valid, older stale gen, future stale gen, or unknown member).
+            let mode = rng.range(4);
             let (kg, km, bg, bm) = match mode {
                 0 => (k_gen, k_member.clone(), b_gen, b_member.clone()),
-                1 => (k_gen + 7, k_member.clone(), b_gen + 7, b_member.clone()),
+                1 => (k_gen - 1, k_member.clone(), b_gen - 1, b_member.clone()),
+                2 => (k_gen + 7, k_member.clone(), b_gen + 7, b_member.clone()),
                 _ => (
                     k_gen,
                     StrBytes::from_static_str("ghost-m"),
@@ -770,7 +862,12 @@ async fn run_stateful_differential_fuzzer(
             // 5. OffsetCommit (valid or stale gen) + OffsetFetch (null vs explicit).
             let pid = rng.range(part_count as usize) as i32;
             let off = rng.range(100) as i64;
-            let stale = rng.range(3) == 0;
+            let stale_mode = rng.range(3);
+            let delta = match stale_mode {
+                0 => -1i32,
+                1 => 5i32,
+                _ => 0i32,
+            };
             let make_oc = |gen_id: i32, mid: StrBytes| {
                 OffsetCommitRequest::default()
                     .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
@@ -790,18 +887,18 @@ async fn run_stateful_differential_fuzzer(
                 .call(
                     ApiKey::OffsetCommit,
                     8,
-                    &make_oc(if stale { k_gen + 5 } else { k_gen }, k_member.clone()),
+                    &make_oc(k_gen + delta, k_member.clone()),
                 )
                 .await?;
             let boc: OffsetCommitResponse = b
                 .call(
                     ApiKey::OffsetCommit,
                     8,
-                    &make_oc(if stale { b_gen + 5 } else { b_gen }, b_member.clone()),
+                    &make_oc(b_gen + delta, b_member.clone()),
                 )
                 .await?;
             assert_eq_diff(
-                &format!("fuzz[{step}] OffsetCommit(stale={stale}).error_code"),
+                &format!("fuzz[{step}] OffsetCommit(delta={delta}).error_code"),
                 &koc.topics[0].partitions[0].error_code,
                 &boc.topics[0].partitions[0].error_code,
             )?;
@@ -817,6 +914,11 @@ async fn run_stateful_differential_fuzzer(
             ]);
             let kof: OffsetFetchResponse = k.call(ApiKey::OffsetFetch, 8, &of_req).await?;
             let bof: OffsetFetchResponse = b.call(ApiKey::OffsetFetch, 8, &of_req).await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] OffsetFetch(p={pid}).error_code"),
+                &kof.groups[0].error_code,
+                &bof.groups[0].error_code,
+            )?;
             assert_eq_diff(
                 &format!("fuzz[{step}] OffsetFetch(p={pid}).committed_offset"),
                 &kof.groups[0].topics[0].partitions[0].committed_offset,
