@@ -372,13 +372,11 @@ impl MetaStore for StatelessClusterMetaStore {
             })
             .collect();
         let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
-        let out = match self
-            .write_blocking(MetaCommand::CommitStreamset {
-                commit_id,
-                commits: raft_commits,
-            })
-            .map_err(MetaError::Io)?
-        {
+        let cmd = MetaCommand::CommitStreamset {
+            commit_id,
+            commits: raft_commits,
+        };
+        let out = match self.write_blocking(cmd.clone()).map_err(MetaError::Io)? {
             MetaResponse::CommitResult(Ok(())) => Ok(()),
             MetaResponse::CommitResult(Err(msg)) => {
                 let parts: Vec<&str> = msg.split(':').collect();
@@ -397,7 +395,9 @@ impl MetaStore for StatelessClusterMetaStore {
             ))),
         };
         if out.is_ok() {
-            self.refresh_state_blocking();
+            // Apply the already-committed command locally in O(1) RAM instead of fetching
+            // the entire cluster MetaStateData JSON over RPC on every Streamset flush.
+            self.cache.write().unwrap().apply(cmd);
         }
         out
     }
@@ -416,13 +416,14 @@ impl MetaStore for StatelessClusterMetaStore {
         partition: i32,
         offset: i64,
     ) -> Result<()> {
-        self.write_blocking(MetaCommand::CommitConsumerOffset {
+        let cmd = MetaCommand::CommitConsumerOffset {
             group_id: group_id.to_string(),
             topic: topic.to_string(),
             partition,
             offset,
-        })?;
-        self.refresh_state_blocking();
+        };
+        self.write_blocking(cmd.clone())?;
+        self.cache.write().unwrap().apply(cmd);
         Ok(())
     }
 

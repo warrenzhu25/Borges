@@ -620,6 +620,24 @@ impl RedbRaftStateMachine {
             .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key))
     }
 
+    pub fn is_object_pending_gc(&self, object_key: &str) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .pending_gc_objects
+            .contains_key(object_key)
+    }
+
+    pub fn get_topic_config(&self, topic: &str) -> TopicConfig {
+        self.state
+            .read()
+            .unwrap()
+            .topic_configs
+            .get(topic)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn snapshot_data(&self) -> MetaStateData {
         self.state.read().unwrap().clone()
     }
@@ -1761,21 +1779,11 @@ impl MetaStore for NetworkRaftMetaStore {
     }
 
     fn is_object_pending_gc(&self, object_key: &str) -> Result<bool> {
-        Ok(self
-            .sm
-            .snapshot_data()
-            .pending_gc_objects
-            .contains_key(object_key))
+        Ok(self.sm.is_object_pending_gc(object_key))
     }
 
     fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
-        Ok(self
-            .sm
-            .snapshot_data()
-            .topic_configs
-            .get(topic)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.sm.get_topic_config(topic))
     }
 
     fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
