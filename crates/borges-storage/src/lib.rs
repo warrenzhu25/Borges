@@ -11,6 +11,7 @@
 #[deny(clippy::disallowed_types, clippy::disallowed_methods)]
 mod bmc;
 pub mod chaos;
+pub mod chunk_cache;
 #[cfg(test)]
 mod dst;
 pub mod meta;
@@ -34,8 +35,9 @@ use borges_proto::{inspect_record_batch_meta, patch_record_batch_offsets};
 use borges_wal::{WalAppendResult, WalBackend};
 use bytes::{BufMut, Bytes, BytesMut};
 use object_store::ObjectStore;
-use object_store::path::Path as ObjectPath;
-use tokio::sync::{RwLock, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
+
+pub use chunk_cache::{ChunkCache, ChunkFetchErr, ChunkKey};
 
 pub use meta::{
     MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry, RedbMetaStore,
@@ -209,101 +211,6 @@ enum FetchPlan {
     },
 }
 
-#[derive(Clone, Debug)]
-enum SingleflightErr {
-    NotFound,
-    Other(String),
-}
-
-type SingleflightRx = watch::Receiver<Option<std::result::Result<Bytes, SingleflightErr>>>;
-
-/// Broker-wide singleflight deduplicator + concurrency limiter for S3 `get_range` calls.
-/// Prevents thundering-herd S3 GET storms when multiple consumer groups simultaneously
-/// hit cold segments on a freshly scaled-out stateless broker.
-struct S3Singleflight {
-    in_flight: std::sync::Mutex<HashMap<WarmCacheKey, SingleflightRx>>,
-    sem: Arc<Semaphore>,
-}
-
-impl S3Singleflight {
-    fn new(max_concurrent_gets: usize) -> Self {
-        Self {
-            in_flight: std::sync::Mutex::new(HashMap::new()),
-            sem: Arc::new(Semaphore::new(max_concurrent_gets.max(1))),
-        }
-    }
-
-    async fn get_range_dedup(
-        &self,
-        store: &Arc<dyn ObjectStore>,
-        key: WarmCacheKey,
-    ) -> std::result::Result<Bytes, SingleflightErr> {
-        enum Role {
-            Leader(watch::Sender<Option<std::result::Result<Bytes, SingleflightErr>>>),
-            Follower(SingleflightRx),
-        }
-        let role = {
-            let mut g = self.in_flight.lock().unwrap();
-            if let Some(rx) = g.get(&key) {
-                Role::Follower(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                g.insert(key.clone(), rx);
-                Role::Leader(tx)
-            }
-        };
-        match role {
-            Role::Follower(mut rx) => {
-                let _ = rx.wait_for(|v| v.is_some()).await;
-                rx.borrow()
-                    .clone()
-                    .unwrap_or(Err(SingleflightErr::Other("singleflight dropped".into())))
-            }
-            Role::Leader(tx) => {
-                // RAII guard ensures `key` is ALWAYS removed from `in_flight` even if this
-                // leader future is cancelled/dropped mid-await (e.g. client disconnect) or panics,
-                // preventing permanent singleflight poisoning.
-                struct InFlightGuard<'a> {
-                    map: &'a std::sync::Mutex<HashMap<WarmCacheKey, SingleflightRx>>,
-                    key: Option<WarmCacheKey>,
-                }
-                impl Drop for InFlightGuard<'_> {
-                    fn drop(&mut self) {
-                        if let Some(k) = self.key.take()
-                            && let Ok(mut g) = self.map.lock()
-                        {
-                            g.remove(&k);
-                        }
-                    }
-                }
-                let mut guard = InFlightGuard {
-                    map: &self.in_flight,
-                    key: Some(key.clone()),
-                };
-                let res = {
-                    let _permit =
-                        self.sem.acquire().await.map_err(|_| {
-                            SingleflightErr::Other("s3 get semaphore closed".into())
-                        })?;
-                    let path = ObjectPath::from(key.0.as_str());
-                    let range = key.1..(key.1 + key.2);
-                    match store.get_range(&path, range).await {
-                        Ok(b) => Ok(b),
-                        Err(object_store::Error::NotFound { .. }) => Err(SingleflightErr::NotFound),
-                        Err(e) => Err(SingleflightErr::Other(e.to_string())),
-                    }
-                };
-                if let Some(k) = guard.key.take() {
-                    let mut g = self.in_flight.lock().unwrap();
-                    g.remove(&k);
-                }
-                let _ = tx.send(Some(res.clone()));
-                res
-            }
-        }
-    }
-}
-
 /// Lock-free handle to a single partition actor.
 #[derive(Clone)]
 pub struct PartitionHandle {
@@ -319,8 +226,7 @@ pub struct PartitionHandle {
     lease_epoch: u64,
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
-    warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
-    singleflight: Arc<S3Singleflight>,
+    chunk_cache: Arc<ChunkCache>,
 }
 
 impl PartitionHandle {
@@ -335,8 +241,7 @@ impl PartitionHandle {
         flusher: Option<StreamsetFlusher>,
         max_tail_cache_bytes: usize,
         tail_cache_global_bytes: Arc<AtomicUsize>,
-        warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
-        singleflight: Arc<S3Singleflight>,
+        chunk_cache: Arc<ChunkCache>,
         ack_mode: AckMode,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
@@ -369,8 +274,7 @@ impl PartitionHandle {
             lease_epoch,
             object_store,
             meta_store,
-            warm_cache,
-            singleflight,
+            chunk_cache,
         }
     }
 
@@ -453,8 +357,7 @@ impl PartitionHandle {
                     high_watermark,
                     tail_start,
                     &tail_batches,
-                    &self.warm_cache,
-                    &self.singleflight,
+                    &self.chunk_cache,
                     self.object_store.as_ref(),
                     self.meta_store.as_ref(),
                 )
@@ -636,58 +539,9 @@ impl PartitionHandle {
     }
 }
 
-/// Process-wide cap on warm-segment read-through cache across all partitions (256 MiB)
+/// Process-wide cap on the scan-resistant `ChunkCache` across all partitions (256 MiB)
 /// so 10,000+ partitions cold-reading concurrently never OOM the broker.
-const MAX_GLOBAL_WARM_CACHE_BYTES: usize = 256 * 1024 * 1024;
-
-type WarmCacheKey = (String, u64, u64);
-
-/// Process-wide bounded FIFO warm-segment read-through cache, physically isolated from
-/// hot `TailCache`. Sharing a single bounded cache across partitions avoids global
-/// budget starvation (new segments evict the oldest global entry cleanly).
-struct WarmSegmentCache {
-    map: HashMap<WarmCacheKey, Bytes>,
-    order: VecDeque<WarmCacheKey>,
-    total_bytes: usize,
-    max_bytes: usize,
-}
-
-impl WarmSegmentCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
-        }
-    }
-
-    #[inline]
-    fn get(&self, key: &WarmCacheKey) -> Option<Bytes> {
-        self.map.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: WarmCacheKey, value: Bytes) {
-        if self.map.contains_key(&key) {
-            return;
-        }
-        let len = value.len();
-        if len > self.max_bytes {
-            return;
-        }
-        while self.total_bytes + len > self.max_bytes {
-            let Some(old_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.map.remove(&old_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            }
-        }
-        self.total_bytes += len;
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
-    }
-}
+const MAX_GLOBAL_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Concatenates byte chunks, returning the single `Bytes` zero-copy when `chunks.len() == 1`.
 fn collect_chunks(mut chunks: Vec<Bytes>) -> Bytes {
@@ -1331,8 +1185,7 @@ async fn fetch_cold_and_merge(
     high_watermark: i64,
     tail_start: i64,
     tail_batches: &[StoredBatch],
-    warm_cache: &Arc<std::sync::Mutex<WarmSegmentCache>>,
-    singleflight: &Arc<S3Singleflight>,
+    chunk_cache: &Arc<ChunkCache>,
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
 ) -> Result<FetchResult> {
@@ -1349,28 +1202,25 @@ async fn fetch_cold_and_merge(
 
         let mut planned_bytes = 0usize;
         let mut expected_next = cursor;
-        let mut selected: Vec<(&SegmentEntry, WarmCacheKey, Option<Bytes>)> = Vec::new();
-        {
-            let wc = warm_cache.lock().unwrap();
-            for seg in &pmeta.segments[start_idx..] {
-                if seg.base_offset >= warm_upper_bound {
-                    break;
-                }
-                if !selected.is_empty() && seg.base_offset > expected_next {
-                    break;
-                }
-                if !selected.is_empty() && seg.next_offset <= expected_next {
-                    continue;
-                }
-                if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
-                    break;
-                }
-                let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
-                let cached = wc.get(&cache_key);
-                planned_bytes += seg.byte_len as usize;
-                expected_next = seg.next_offset;
-                selected.push((seg, cache_key, cached));
+        let mut selected: Vec<(&SegmentEntry, ChunkKey, Option<Bytes>)> = Vec::new();
+        for seg in &pmeta.segments[start_idx..] {
+            if seg.base_offset >= warm_upper_bound {
+                break;
             }
+            if !selected.is_empty() && seg.base_offset > expected_next {
+                break;
+            }
+            if !selected.is_empty() && seg.next_offset <= expected_next {
+                continue;
+            }
+            if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
+                break;
+            }
+            let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
+            let cached = chunk_cache.get(&cache_key);
+            planned_bytes += seg.byte_len as usize;
+            expected_next = seg.next_offset;
+            selected.push((seg, cache_key, cached));
         }
 
         if !selected.is_empty() && selected[0].0.base_offset <= cursor {
@@ -1382,13 +1232,13 @@ async fn fetch_cold_and_merge(
                         return None;
                     }
                     let store = Arc::clone(store);
-                    let sf = Arc::clone(singleflight);
+                    let cc = Arc::clone(chunk_cache);
                     let key = cache_key.clone();
-                    Some(async move { (idx, sf.get_range_dedup(&store, key).await) })
+                    Some(async move { (idx, cc.get_or_fetch(&store, key).await) })
                 })
                 .collect();
 
-            let mut fetched_misses: HashMap<usize, std::result::Result<Bytes, SingleflightErr>> =
+            let mut fetched_misses: HashMap<usize, std::result::Result<Bytes, ChunkFetchErr>> =
                 if miss_futs.is_empty() {
                     HashMap::new()
                 } else {
@@ -1398,15 +1248,12 @@ async fn fetch_cold_and_merge(
                         .collect()
                 };
 
-            for (idx, (seg, cache_key, cached)) in selected.into_iter().enumerate() {
+            for (idx, (seg, _cache_key, cached)) in selected.into_iter().enumerate() {
                 let bytes = match cached {
                     Some(b) => b,
                     None => match fetched_misses.remove(&idx).unwrap() {
-                        Ok(b) => {
-                            warm_cache.lock().unwrap().insert(cache_key, b.clone());
-                            b
-                        }
-                        Err(SingleflightErr::NotFound) => {
+                        Ok(b) => b,
+                        Err(ChunkFetchErr::NotFound) => {
                             if chunks.is_empty() {
                                 return Err(anyhow::anyhow!(
                                     "S3 segment object missing: {}",
@@ -1415,7 +1262,7 @@ async fn fetch_cold_and_merge(
                             }
                             break;
                         }
-                        Err(SingleflightErr::Other(e)) => {
+                        Err(ChunkFetchErr::Other(e)) => {
                             return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
                         }
                     },
@@ -1456,8 +1303,7 @@ pub struct StorageManager {
     flusher: Option<StreamsetFlusher>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
-    warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
-    singleflight: Arc<S3Singleflight>,
+    chunk_cache: Arc<ChunkCache>,
     ack_mode: AckMode,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
@@ -1476,10 +1322,7 @@ impl StorageManager {
             flusher: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
-            warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
-                MAX_GLOBAL_WARM_CACHE_BYTES,
-            ))),
-            singleflight: Arc::new(S3Singleflight::new(32)),
+            chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1522,10 +1365,7 @@ impl StorageManager {
             flusher: Some(flusher),
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
-            warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
-                MAX_GLOBAL_WARM_CACHE_BYTES,
-            ))),
-            singleflight: Arc::new(S3Singleflight::new(32)),
+            chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1783,8 +1623,7 @@ impl StorageManager {
             self.flusher.clone(),
             self.max_tail_cache_bytes,
             Arc::clone(&self.tail_cache_global_bytes),
-            Arc::clone(&self.warm_cache),
-            Arc::clone(&self.singleflight),
+            Arc::clone(&self.chunk_cache),
             self.ack_mode,
         );
         parts[pid] = Some(handle.clone());
@@ -1854,115 +1693,7 @@ impl StorageManager {
 #[cfg(test)]
 mod singleflight_tests {
     use super::*;
-    use crate::chaos::{ChaosConfig, ChaosObjectStore};
-    use object_store::PutPayload;
     use object_store::memory::InMemory;
-
-    /// Regression test for the Leader-Cancellation Poisoning bug:
-    /// When a `S3Singleflight` leader future is cancelled/dropped mid-await (e.g. client
-    /// TCP disconnect during a slow S3 GET), waiting followers MUST wake up cleanly (never
-    /// hang) and the `in_flight` map MUST NOT remain permanently poisoned for subsequent reads.
-    #[tokio::test]
-    async fn s3_singleflight_leader_cancellation_never_poisons_map_or_hangs_followers() {
-        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = ObjectPath::from("streamsets/sf-cancel.bst");
-        mem.put(&path, PutPayload::from_static(b"0123456789abcdef"))
-            .await
-            .unwrap();
-
-        let chaos = Arc::new(ChaosObjectStore::new(
-            mem,
-            ChaosConfig {
-                seed: 1,
-                put_fail_pct: 0,
-                get_fail_pct: 0,
-                max_delay_ms: 0,
-            },
-        ));
-        // Hold GETs for 500ms so Leader stays suspended while Followers attach.
-        chaos.set_hung_delay_ms(500);
-        let store: Arc<dyn ObjectStore> = chaos.clone();
-        let sf = Arc::new(S3Singleflight::new(8));
-        let key: WarmCacheKey = ("streamsets/sf-cancel.bst".into(), 0, 16);
-
-        // 1. Spawn Leader and let it enter `store.get_range(...)`.
-        let sf_l = Arc::clone(&sf);
-        let st_l = Arc::clone(&store);
-        let k_l = key.clone();
-        let leader = tokio::spawn(async move { sf_l.get_range_dedup(&st_l, k_l).await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // 2. Spawn 3 Followers attaching to the in-flight watch channel.
-        let mut followers = Vec::new();
-        for _ in 0..3 {
-            let sf_f = Arc::clone(&sf);
-            let st_f = Arc::clone(&store);
-            let k_f = key.clone();
-            followers.push(tokio::spawn(async move {
-                sf_f.get_range_dedup(&st_f, k_f).await
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // 3. Cancel/abort the Leader mid-await!
-        leader.abort();
-        let _ = leader.await;
-
-        // 4. All 3 Followers MUST wake up promptly (well before 500ms) instead of hanging.
-        for f in followers {
-            let res = tokio::time::timeout(Duration::from_millis(200), f)
-                .await
-                .expect("follower hung after singleflight leader cancellation")
-                .unwrap();
-            assert!(
-                res.is_err(),
-                "cancelled leader should propagate error to followers"
-            );
-        }
-
-        // 5. Clear delay and retry: map MUST NOT be poisoned; fresh read MUST succeed!
-        chaos.set_hung_delay_ms(0);
-        let recovered = sf
-            .get_range_dedup(&store, key)
-            .await
-            .expect("singleflight key was permanently poisoned after leader cancellation!");
-        assert_eq!(recovered, Bytes::from_static(b"0123456789abcdef"));
-    }
-
-    /// Verifies transient S3 GET errors propagate to coalesced callers without leaving
-    /// stale entries in `S3Singleflight`.
-    #[tokio::test]
-    async fn s3_singleflight_transient_error_does_not_poison_future_reads() {
-        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = ObjectPath::from("streamsets/sf-err.bst");
-        mem.put(&path, PutPayload::from_static(b"healthy-payload!"))
-            .await
-            .unwrap();
-
-        let chaos = Arc::new(ChaosObjectStore::new(
-            mem,
-            ChaosConfig {
-                seed: 2,
-                put_fail_pct: 0,
-                get_fail_pct: 0,
-                max_delay_ms: 0,
-            },
-        ));
-        chaos.set_partitioned(true);
-        let store: Arc<dyn ObjectStore> = chaos.clone();
-        let sf = Arc::new(S3Singleflight::new(4));
-        let key: WarmCacheKey = ("streamsets/sf-err.bst".into(), 0, 16);
-
-        let err = sf.get_range_dedup(&store, key.clone()).await;
-        assert!(err.is_err());
-
-        chaos.set_partitioned(false);
-        let ok = sf
-            .get_range_dedup(&store, key)
-            .await
-            .expect("transient error must not poison singleflight");
-        assert_eq!(ok, Bytes::from_static(b"healthy-payload!"));
-    }
 
     #[tokio::test]
     async fn idempotent_sequence_31bit_wraparound_accepts_zero_and_dedups_max() {
@@ -2021,8 +1752,7 @@ mod singleflight_tests {
         let meta: Arc<dyn MetaStore> =
             Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
         meta.create_topic("t", 1).unwrap();
-        let wc = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(1024 * 1024)));
-        let sf = Arc::new(S3Singleflight::new(4));
+        let cc = Arc::new(ChunkCache::new(1024 * 1024, 4));
 
         // Tail starts at offset 10, max_bytes has plenty of room, yet S3 has no segment covering
         // offset 0..10. Response MUST remain empty (never jump over 0..10 to return tail_batch!).
@@ -2038,8 +1768,7 @@ mod singleflight_tests {
                 next_offset: 11,
                 payload: tail_batch,
             }],
-            &wc,
-            &sf,
+            &cc,
             Some(&store),
             Some(&meta),
         )
