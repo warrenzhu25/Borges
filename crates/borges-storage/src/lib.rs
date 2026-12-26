@@ -327,6 +327,8 @@ pub struct PartitionHandle {
     tx: mpsc::Sender<PartitionCmd>,
     /// Live high-watermark watch channel for zero-lost-wakeup Fetch long-polling.
     hwm_rx: watch::Receiver<i64>,
+    /// Earliest offset still retained in this partition's in-memory `TailCache`.
+    tail_start_offset: Arc<std::sync::atomic::AtomicI64>,
     /// Partition `lease_epoch` at the time this handle was spawned; used to detect
     /// ownership bounce-back (`B1 -> B4 -> B1`) and invalidate stale local handles.
     lease_epoch: u64,
@@ -356,6 +358,9 @@ impl PartitionHandle {
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
+        let tail_start_offset = Arc::new(std::sync::atomic::AtomicI64::new(
+            initial_meta.log_start_offset,
+        ));
         let lease_epoch = initial_meta.lease_epoch;
         let topic_arc: Arc<str> = Arc::from(topic.as_str());
         tokio::spawn(partition_actor_loop(
@@ -369,6 +374,7 @@ impl PartitionHandle {
             tail_cache_global_bytes,
             ack_mode,
             hwm_tx,
+            Arc::clone(&tail_start_offset),
             rx,
         ));
         Self {
@@ -376,6 +382,7 @@ impl PartitionHandle {
             partition,
             tx,
             hwm_rx,
+            tail_start_offset,
             lease_epoch,
             object_store,
             meta_store,
@@ -392,12 +399,14 @@ impl PartitionHandle {
     }
 
     /// Returns the monotonic logical lower offset boundary (`log_start_offset`)
-    /// advanced by retention expiry.
+    /// advanced by retention expiry (or `TailCache` eviction in WAL-only mode).
     pub fn log_start_offset(&self) -> i64 {
-        self.meta_store
-            .as_ref()
-            .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
-            .map_or(0, |pm| pm.log_start_offset)
+        match &self.meta_store {
+            Some(m) => m
+                .get_partition_meta(&self.topic, self.partition)
+                .map_or(0, |pm| pm.log_start_offset),
+            None => self.tail_start_offset.load(Ordering::Relaxed),
+        }
     }
 
     /// Subscribes to high-watermark updates for race-free Fetch long-polling.
@@ -468,11 +477,7 @@ impl PartitionHandle {
     }
 
     pub async fn list_offsets(&self, timestamp: i64) -> Result<i64> {
-        let log_start = self
-            .meta_store
-            .as_ref()
-            .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
-            .map_or(0, |pm| pm.log_start_offset);
+        let log_start = self.log_start_offset();
         if timestamp == -2 {
             return Ok(log_start);
         }
@@ -585,6 +590,7 @@ fn evict_tail_cache(
     tail_bytes: &mut GlobalBytesGuard,
     effective_tail_cap: usize,
     min_protected_offset: Option<i64>,
+    tail_start_offset: &std::sync::atomic::AtomicI64,
 ) {
     while (tail_bytes.local > effective_tail_cap
         || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
@@ -600,6 +606,9 @@ fn evict_tail_cache(
         if let Some(evicted) = tail_cache.pop_front() {
             tail_bytes.sub(evicted.payload.len());
         }
+    }
+    if let Some(front) = tail_cache.front() {
+        tail_start_offset.store(front.base_offset, Ordering::Relaxed);
     }
 }
 
@@ -654,6 +663,7 @@ async fn partition_actor_loop(
     tail_cache_global_bytes: Arc<AtomicUsize>,
     ack_mode: AckMode,
     hwm_tx: watch::Sender<i64>,
+    tail_start_offset: Arc<std::sync::atomic::AtomicI64>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
     // Partition-local state: zero Mutex/RwLock needed.
@@ -939,6 +949,7 @@ async fn partition_actor_loop(
                                             &mut tail_bytes,
                                             effective_tail_cap,
                                             Some(flushed_wm),
+                                            &tail_start_offset,
                                         );
                                         let _ = reply.send(Ok(ProduceResult {
                                             base_offset,
@@ -1012,6 +1023,7 @@ async fn partition_actor_loop(
                                     &mut tail_bytes,
                                     effective_tail_cap,
                                     flusher.is_some().then_some(flushed_wm),
+                                    &tail_start_offset,
                                 );
                                 // Enqueue into StreamsetFlusher BEFORE replying to the caller so
                                 // any subsequent `flush_streamsets()` (e.g. graceful SIGTERM drain)
@@ -1126,7 +1138,13 @@ async fn partition_actor_loop(
                             "WAL recovery StreamsetFlusher enqueue failed"
                         );
                     }
-                    evict_tail_cache(&mut tail_cache, &mut tail_bytes, effective_tail_cap, None);
+                    evict_tail_cache(
+                        &mut tail_cache,
+                        &mut tail_bytes,
+                        effective_tail_cap,
+                        None,
+                        &tail_start_offset,
+                    );
                 }
                 let _ = reply.send(());
             }
