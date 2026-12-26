@@ -637,11 +637,33 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                         obj_records.insert(first_key, 0xDEAD_BEEF_9999);
                     } else if defect == SimDefect::CommitOutOfOrderOffsetGap && !commits.is_empty()
                     {
+                        // Simulate a buggy state machine that bypassed `offset_gap:` validation
+                        // and persisted a non-contiguous segment with a +1 offset hole.
                         let c0 = &mut commits[0];
                         let pk = MetaStateData::part_key(&c0.topic, c0.partition);
                         if !meta.partitions[&pk].segments.is_empty() {
-                            c0.entry.base_offset += 1;
-                            c0.entry.next_offset += 1;
+                            let mut gapped = c0.entry.clone();
+                            gapped.base_offset += 1;
+                            gapped.next_offset += 1;
+                            s3_payloads.insert(obj_key.clone(), obj_records);
+                            // First verify production `apply()` rejects the gap!
+                            let mut bad_commits = commits.clone();
+                            bad_commits[0].entry = gapped.clone();
+                            let rej = meta.apply(MetaCommand::CommitStreamset {
+                                commit_id: Some(format!("{commit_id}-gap")),
+                                commits: bad_commits,
+                            });
+                            if !matches!(rej, MetaResponse::CommitResult(Err(ref m)) if m.starts_with("offset_gap:"))
+                            {
+                                return Err(format!(
+                                    "PRODUCTION GAP BUG: CommitStreamset failed to reject offset gap: {rej:?}"
+                                ));
+                            }
+                            let pm = meta.partitions.get_mut(&pk).unwrap();
+                            pm.segments.push(gapped.clone());
+                            pm.next_offset = pm.next_offset.max(gapped.next_offset);
+                            oracle.verify(&meta, &s3_payloads)?;
+                            continue;
                         }
                     }
 

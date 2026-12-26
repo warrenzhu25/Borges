@@ -596,7 +596,7 @@ impl MetaStateData {
                 {
                     return MetaResponse::CommitResult(Ok(()));
                 }
-                let mut staged_ranges: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+                let mut staged_next: BTreeMap<String, i64> = BTreeMap::new();
                 for c in &commits {
                     if c.entry.base_offset >= c.entry.next_offset {
                         return MetaResponse::CommitResult(Err(format!(
@@ -612,9 +612,11 @@ impl MetaStateData {
                             c.topic, c.partition, c.expected_epoch, actual
                         )));
                     }
-                    // Pre-validate monotonicity atomically before mutating any partition,
-                    // checking both existing segments and earlier commits in the same batch.
+                    // Pre-validate strict contiguity and monotonicity atomically before
+                    // mutating any partition, checking both existing segments and earlier
+                    // commits in the same batch.
                     let mut is_noop = false;
+                    let base_next = self.partitions.get(&key).map_or(0, |m| m.next_offset);
                     if let Some(meta) = self.partitions.get(&key) {
                         let is_idempotent_dup = !c.producer_updates.is_empty()
                             && c.producer_updates.iter().all(|(pid, incoming)| {
@@ -642,17 +644,20 @@ impl MetaStateData {
                         }
                     }
                     if !is_noop {
-                        let part_staged = staged_ranges.entry(key).or_default();
-                        let overlaps_staged = part_staged
-                            .iter()
-                            .any(|&(sb, sn)| c.entry.base_offset < sn && sb < c.entry.next_offset);
-                        if overlaps_staged {
+                        let expected_next = *staged_next.get(&key).unwrap_or(&base_next);
+                        if c.entry.base_offset < expected_next {
                             return MetaResponse::CommitResult(Err(format!(
                                 "intra_batch_overlap:{}:{}:{}:{}",
-                                c.topic, c.partition, c.entry.base_offset, c.entry.next_offset
+                                c.topic, c.partition, c.entry.base_offset, expected_next
                             )));
                         }
-                        part_staged.push((c.entry.base_offset, c.entry.next_offset));
+                        if c.entry.base_offset > expected_next {
+                            return MetaResponse::CommitResult(Err(format!(
+                                "offset_gap:{}:{}:{}:{}",
+                                c.topic, c.partition, c.entry.base_offset, expected_next
+                            )));
+                        }
+                        staged_next.insert(key, c.entry.next_offset);
                     }
                 }
                 for c in commits {
