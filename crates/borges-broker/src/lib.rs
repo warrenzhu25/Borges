@@ -1557,16 +1557,17 @@ async fn dispatch_request(
             let req = FindCoordinatorRequest::decode(body, api_version)?;
             // Only Consumer Group coordinators (`key_type == 0`) are supported.
             let unsupported_type = req.key_type != 0;
+            let alive_snapshot =
+                cluster.and_then(|c| c.is_local_lease_valid().then(|| c.list_alive_brokers()));
             let resolve_coord = |group_key: &str| -> (i16, i32, String, i32) {
                 if unsupported_type {
                     return (15, -1, String::new(), -1); // COORDINATOR_NOT_AVAILABLE
                 }
-                if let Some(c) = cluster {
-                    if !c.is_local_lease_valid() {
+                if cluster.is_some() {
+                    let Some(alive) = alive_snapshot.as_deref() else {
                         return (15, -1, String::new(), -1);
-                    }
-                    let alive = c.list_alive_brokers();
-                    match select_group_coordinator(group_key, &alive) {
+                    };
+                    match select_group_coordinator(group_key, alive) {
                         Some(b) => (0, b.broker_id, b.advertised_host.clone(), b.advertised_port),
                         None => (15, -1, String::new(), -1),
                     }
@@ -1697,7 +1698,7 @@ async fn dispatch_request(
                 let resp = LeaveGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
-            let member_ids: Vec<String> = if req.members.is_empty() {
+            let member_ids: Vec<String> = if api_version < 3 {
                 vec![req.member_id.to_string()]
             } else {
                 req.members
@@ -1705,18 +1706,23 @@ async fn dispatch_request(
                     .map(|m| m.member_id.to_string())
                     .collect()
             };
-            let code = coordinator
+            let results = coordinator
                 .leave_group(req.group_id.as_str(), &member_ids)
                 .await;
-            let mut resp = LeaveGroupResponse::default().with_error_code(code);
+            let top_code = if api_version < 3 {
+                results.first().map_or(0, |(_, c)| *c)
+            } else {
+                0
+            };
+            let mut resp = LeaveGroupResponse::default().with_error_code(top_code);
             if api_version >= 3 {
                 resp = resp.with_members(
-                    member_ids
+                    results
                         .into_iter()
-                        .map(|m| {
+                        .map(|(m, c)| {
                             MemberResponse::default()
                                 .with_member_id(StrBytes::from_string(m))
-                                .with_error_code(0)
+                                .with_error_code(c)
                         })
                         .collect(),
                 );
@@ -1760,7 +1766,7 @@ async fn dispatch_request(
                             .await
                         {
                             Ok(()) => 0,
-                            Err(_) => -1,
+                            Err(_) => 15, // COORDINATOR_NOT_AVAILABLE (retriable)
                         }
                     };
                     part_resps.push(

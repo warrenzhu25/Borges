@@ -1,12 +1,13 @@
 //! Classic Kafka Consumer Group Coordinator (JoinGroup / SyncGroup / Heartbeat / LeaveGroup).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use borges_storage::BrokerInfo;
 use bytes::Bytes;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 /// Fixed-seed 64-bit FNV-1a hash (deterministic across processes, OSes, and Rust versions).
 #[inline]
@@ -52,12 +53,28 @@ pub struct MemberState {
     pub assignment: Bytes,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct GroupState {
     generation_id: i32,
+    assigned_gen: i32,
+    assign_tx: watch::Sender<i32>,
     protocol_name: String,
     leader_id: Option<String>,
     members: HashMap<String, MemberState>,
+}
+
+impl Default for GroupState {
+    fn default() -> Self {
+        let (assign_tx, _) = watch::channel(0);
+        Self {
+            generation_id: 0,
+            assigned_gen: 0,
+            assign_tx,
+            protocol_name: String::new(),
+            leader_id: None,
+            members: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +84,18 @@ pub struct JoinResult {
     pub leader_id: String,
     pub member_id: String,
     pub members: Vec<(String, Bytes)>,
+}
+
+fn next_unique_member_id(seq: u64) -> String {
+    static BOOT_NONCE: OnceLock<u64> = OnceLock::new();
+    let nonce = *BOOT_NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let pid = std::process::id() as u64;
+        nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ pid.rotate_left(32)
+    });
+    format!("borges-m-{nonce:016x}-{seq}")
 }
 
 /// Thread-safe Consumer Group Coordinator shared across connections on a broker.
@@ -93,14 +122,18 @@ impl GroupCoordinator {
 
         let member_id = if requested_member_id.is_empty() {
             let seq = self.next_member_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            format!("borges-member-{seq}")
+            next_unique_member_id(seq)
         } else {
             requested_member_id.to_string()
         };
 
-        group.generation_id += 1;
+        group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
         if !protocol_name.is_empty() {
             group.protocol_name = protocol_name;
+        }
+        // Clear stale assignments across all members for the new generation.
+        for m in group.members.values_mut() {
+            m.assignment = Bytes::new();
         }
         group.members.insert(
             member_id.clone(),
@@ -145,26 +178,67 @@ impl GroupCoordinator {
         member_id: &str,
         assignments: Vec<(String, Bytes)>,
     ) -> Result<Bytes, i16> {
-        let mut groups = self.groups.write().await;
-        let Some(group) = groups.get_mut(group_id) else {
-            return Err(25); // UNKNOWN_MEMBER_ID
-        };
-        if !group.members.contains_key(member_id) {
-            return Err(25); // UNKNOWN_MEMBER_ID
-        }
-        if group.generation_id != generation_id {
-            return Err(22); // ILLEGAL_GENERATION
-        }
-        if !assignments.is_empty() {
-            for (target_member, bytes) in assignments {
-                if let Some(m) = group.members.get_mut(&target_member) {
-                    m.assignment = bytes;
-                }
+        let wait_rx = {
+            let mut groups = self.groups.write().await;
+            let Some(group) = groups.get_mut(group_id) else {
+                return Err(25); // UNKNOWN_MEMBER_ID
+            };
+            if !group.members.contains_key(member_id) {
+                return Err(25); // UNKNOWN_MEMBER_ID
             }
+            if group.generation_id != generation_id {
+                return Err(22); // ILLEGAL_GENERATION
+            }
+            let is_leader = group.leader_id.as_deref() == Some(member_id);
+            if is_leader {
+                // Only the elected group leader may publish assignments for this generation.
+                for m in group.members.values_mut() {
+                    m.assignment = Bytes::new();
+                }
+                for (target_member, bytes) in assignments {
+                    if let Some(m) = group.members.get_mut(&target_member) {
+                        m.assignment = bytes;
+                    }
+                }
+                group.assigned_gen = generation_id;
+                let _ = group.assign_tx.send(generation_id);
+                return Ok(group
+                    .members
+                    .get(member_id)
+                    .map(|m| m.assignment.clone())
+                    .unwrap_or_default());
+            }
+            if group.assigned_gen == generation_id {
+                return Ok(group
+                    .members
+                    .get(member_id)
+                    .map(|m| m.assignment.clone())
+                    .unwrap_or_default());
+            }
+            group.assign_tx.subscribe()
+        };
+
+        // Follower arrived before leader published assignments: wait outside the lock.
+        let mut rx = wait_rx;
+        let ready = matches!(
+            tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&g| g >= generation_id))
+                .await,
+            Ok(Ok(_))
+        );
+        if !ready {
+            return Err(27); // REBALANCE_IN_PROGRESS
+        }
+
+        let groups = self.groups.read().await;
+        let Some(group) = groups.get(group_id) else {
+            return Err(25);
+        };
+        if group.generation_id != generation_id {
+            return Err(22);
         }
         match group.members.get(member_id) {
             Some(m) => Ok(m.assignment.clone()),
-            None => Err(25), // UNKNOWN_MEMBER_ID
+            None => Err(25),
         }
     }
 
@@ -179,7 +253,7 @@ impl GroupCoordinator {
         member_id: &str,
     ) -> Result<(), i16> {
         let groups = self.groups.read().await;
-        if generation_id < 0 && member_id.is_empty() {
+        if generation_id == -1 && member_id.is_empty() {
             // Standalone assign() consumer or AdminClient offset alter (allowed on unknown/empty groups).
             return match groups.get(group_id) {
                 Some(g) if !g.members.is_empty() => Err(22), // ILLEGAL_GENERATION
@@ -212,17 +286,31 @@ impl GroupCoordinator {
         0
     }
 
-    pub async fn leave_group(&self, group_id: &str, member_ids: &[String]) -> i16 {
+    /// Removes the specified members from `group_id`, returning per-member error codes
+    /// (`0` if removed, `25 UNKNOWN_MEMBER_ID` if absent). Bumps `generation_id` when at
+    /// least one member was removed and remaining members must rebalance.
+    pub async fn leave_group(&self, group_id: &str, member_ids: &[String]) -> Vec<(String, i16)> {
         let mut groups = self.groups.write().await;
-        if let Some(group) = groups.get_mut(group_id) {
-            for id in member_ids {
-                group.members.remove(id);
+        let Some(group) = groups.get_mut(group_id) else {
+            return member_ids.iter().map(|id| (id.clone(), 25)).collect();
+        };
+        let mut any_removed = false;
+        let mut results = Vec::with_capacity(member_ids.len());
+        for id in member_ids {
+            if group.members.remove(id).is_some() {
+                any_removed = true;
                 if group.leader_id.as_deref() == Some(id.as_str()) {
-                    group.leader_id = group.members.keys().next().cloned();
+                    group.leader_id = group.members.keys().min().cloned();
                 }
+                results.push((id.clone(), 0));
+            } else {
+                results.push((id.clone(), 25)); // UNKNOWN_MEMBER_ID
             }
         }
-        0
+        if any_removed && !group.members.is_empty() {
+            group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
+        }
+        results
     }
 
     /// Evicts any cached in-memory group state when this broker is no longer the
@@ -412,5 +500,51 @@ mod tests {
         assert!(coord.describe_group("g1").await.is_some());
         coord.evict_group("g1").await;
         assert!(coord.describe_group("g1").await.is_none());
+
+        // 8. SyncGroup barrier: follower calling SyncGroup BEFORE leader waits and gets
+        //    leader's published assignment; non-leader cannot overwrite assignments.
+        let l = coord
+            .join_group("sync-g", "", "range".into(), Bytes::from_static(b"l"))
+            .await;
+        let f = coord
+            .join_group("sync-g", "", "range".into(), Bytes::from_static(b"f"))
+            .await;
+        assert_eq!(f.generation_id, 2);
+        let c_f = coord.clone();
+        let f_mid = f.member_id.clone();
+        let follower_sync = tokio::spawn(async move {
+            // Follower tries to inject bogus assignments; coordinator MUST ignore them and wait.
+            c_f.sync_group(
+                "sync-g",
+                2,
+                &f_mid,
+                vec![(f_mid.clone(), Bytes::from_static(b"rogue"))],
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let leader_out = coord
+            .sync_group(
+                "sync-g",
+                2,
+                &l.member_id,
+                vec![
+                    (l.member_id.clone(), Bytes::from_static(b"part-0")),
+                    (f.member_id.clone(), Bytes::from_static(b"part-1")),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(leader_out, Bytes::from_static(b"part-0"));
+        let follower_out = follower_sync.await.unwrap().unwrap();
+        assert_eq!(follower_out, Bytes::from_static(b"part-1"));
+
+        // 9. LeaveGroup bumps generation when remaining members exist, and returns 25 for unknown.
+        let leave_res = coord
+            .leave_group("sync-g", &[l.member_id.clone(), "unknown-m".into()])
+            .await;
+        assert_eq!(leave_res, vec![(l.member_id, 0), ("unknown-m".into(), 25)]);
+        // Remaining follower's old gen=2 heartbeat now sees ILLEGAL_GENERATION (22) to trigger rejoin.
+        assert_eq!(coord.heartbeat("sync-g", 2, &f.member_id).await, 22);
     }
 }
