@@ -3,10 +3,13 @@
 //! Persistent `openraft v0.9` storage (`raft-log.redb` + `raft-sm.redb`),
 //! `ClusterMeta` trait, and Raft-embedded `NetworkRaftMetaStore`.
 //!
-//! Splitting log storage and state-machine storage into two independent `redb`
-//! files ensures snapshot installation never contends with `vote` /
-//! `append_entries` write locks, and every `redb` write transaction runs on
-//! `tokio::task::spawn_blocking` with `Durability::Immediate`.
+//! `raft-log.redb` persists every Raft vote and log entry with
+//! `Durability::Immediate` (fsync before acknowledging). `RedbRaftStateMachine`
+//! keeps the full `MetaStateData` in memory for O(1) `apply()` without a second
+//! fsync per commit, and persists atomic snapshots (and S3 DR restores) to
+//! `raft-sm.redb` with `Durability::Immediate`. On restart, `openraft` loads
+//! the latest snapshot and replays any trailing committed log entries from
+//! `raft-log.redb`.
 //!
 //! The TCP RPC transport and stateless broker client live in [`crate::raft_rpc`]
 //! and [`crate::stateless_meta`] and are re-exported here for convenience.
@@ -14,7 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::io::Cursor;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -28,7 +31,6 @@ use openraft::{
     SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
 };
 use redb::{Database, Durability, ReadableTable, TableDefinition};
-use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -50,78 +52,12 @@ pub use crate::stateless_meta::StatelessClusterMetaStore;
 const LOG_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_log_meta");
 const LOG_ENTRIES_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_entries");
 const SM_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_sm");
-const SM_TOPICS_TABLE: TableDefinition<&str, i32> = TableDefinition::new("raft_sm_topics");
-const SM_PARTITIONS_TABLE: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("raft_sm_partitions");
-const SM_OFFSETS_TABLE: TableDefinition<&str, i64> = TableDefinition::new("raft_sm_offsets");
-const SM_BROKERS_TABLE: TableDefinition<i32, &[u8]> = TableDefinition::new("raft_sm_brokers");
 
 const KEY_VOTE: &str = "vote";
 const KEY_LAST_PURGED: &str = "last_purged";
 const KEY_SM_STATE: &str = "sm_state";
-const KEY_SM_HEADER: &str = "sm_header";
 const KEY_SNAP_META: &str = "snap_meta";
 const KEY_SNAP_DATA: &str = "snap_data";
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SmHeader {
-    #[serde(default)]
-    schema_version: u32,
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
-    next_streamset_id: u64,
-    #[serde(default)]
-    next_topic_id: u64,
-    #[serde(default)]
-    topic_ids: BTreeMap<String, u64>,
-    #[serde(default)]
-    topic_configs: BTreeMap<String, TopicConfig>,
-    recent_commit_ids: std::collections::VecDeque<String>,
-    #[serde(default)]
-    pending_gc_objects: BTreeMap<String, u64>,
-}
-
-impl SmHeader {
-    fn from_state(s: &MetaStateData) -> Self {
-        Self {
-            schema_version: s.schema_version,
-            last_applied: s.last_applied,
-            last_membership: s.last_membership.clone(),
-            next_streamset_id: s.next_streamset_id,
-            next_topic_id: s.next_topic_id,
-            topic_ids: s.topic_ids.clone(),
-            topic_configs: s.topic_configs.clone(),
-            recent_commit_ids: s.recent_commit_ids.clone(),
-            pending_gc_objects: s.pending_gc_objects.clone(),
-        }
-    }
-
-    fn into_state(self) -> MetaStateData {
-        MetaStateData {
-            schema_version: self.schema_version,
-            last_applied: self.last_applied,
-            last_membership: self.last_membership,
-            next_streamset_id: self.next_streamset_id,
-            next_topic_id: self.next_topic_id,
-            topic_ids: self.topic_ids,
-            topic_configs: self.topic_configs,
-            recent_commit_ids: self.recent_commit_ids,
-            pending_gc_objects: self.pending_gc_objects,
-            ..Default::default()
-        }
-    }
-}
-
-struct SmDelta {
-    header_bytes: Vec<u8>,
-    topics: Vec<(String, i32)>,
-    deleted_topics: Vec<String>,
-    partitions: Vec<(String, Vec<u8>)>,
-    deleted_partitions: Vec<String>,
-    offsets: Vec<(String, i64)>,
-    deleted_offsets: Vec<String>,
-    brokers: Vec<(i32, Vec<u8>)>,
-}
 
 fn io_err(
     subject: ErrorSubject<NodeId>,
@@ -131,6 +67,21 @@ fn io_err(
     StorageError::IO {
         source: StorageIOError::new(subject, verb, openraft::AnyError::error(msg.to_string())),
     }
+}
+
+async fn run_blocking_io<T, F>(
+    subject: ErrorSubject<NodeId>,
+    verb: ErrorVerb,
+    f: F,
+) -> std::result::Result<T, StorageError<NodeId>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| io_err(subject.clone(), verb, e))?
+        .map_err(|e| io_err(subject, verb, e))
 }
 
 /// Persistent `openraft` v0.9 `RaftLogStorage` backed by `raft-log.redb`
@@ -176,37 +127,19 @@ impl RaftLogReader<TypeConfig> for RedbRaftLogStore {
         range: RB,
     ) -> std::result::Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
         let db = Arc::clone(&self.db);
-        let start = match range.start_bound() {
-            Bound::Included(&s) => Bound::Included(s),
-            Bound::Excluded(&s) => Bound::Excluded(s),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(&e) => Bound::Included(e),
-            Bound::Excluded(&e) => Bound::Excluded(e),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        tokio::task::spawn_blocking(move || {
-            let rtxn = db
-                .begin_read()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-            let tbl = rtxn
-                .open_table(LOG_ENTRIES_TABLE)
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+        let start = range.start_bound().cloned();
+        let end = range.end_bound().cloned();
+        run_blocking_io(ErrorSubject::Logs, ErrorVerb::Read, move || {
+            let rtxn = db.begin_read()?;
+            let tbl = rtxn.open_table(LOG_ENTRIES_TABLE)?;
             let mut out = Vec::new();
-            let iter = tbl
-                .range((start, end))
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-            for item in iter {
-                let (_, v) = item.map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-                let entry: Entry<TypeConfig> = serde_json::from_slice(v.value())
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-                out.push(entry);
+            for item in tbl.range((start, end))? {
+                let (_, v) = item?;
+                out.push(serde_json::from_slice(v.value())?);
             }
             Ok(out)
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
     }
 }
 
@@ -217,34 +150,17 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
         &mut self,
     ) -> std::result::Result<LogState<TypeConfig>, StorageError<NodeId>> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let rtxn = db
-                .begin_read()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-            let meta = rtxn
-                .open_table(LOG_META_TABLE)
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-            let last_purged_log_id: Option<LogId<NodeId>> = match meta
-                .get(KEY_LAST_PURGED)
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
-            {
-                Some(v) => Some(
-                    serde_json::from_slice(v.value())
-                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?,
-                ),
+        run_blocking_io(ErrorSubject::Logs, ErrorVerb::Read, move || {
+            let rtxn = db.begin_read()?;
+            let meta = rtxn.open_table(LOG_META_TABLE)?;
+            let last_purged_log_id: Option<LogId<NodeId>> = match meta.get(KEY_LAST_PURGED)? {
+                Some(v) => Some(serde_json::from_slice(v.value())?),
                 None => None,
             };
-            let logs = rtxn
-                .open_table(LOG_ENTRIES_TABLE)
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-            let last_entry_id = match logs
-                .last()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
-            {
+            let logs = rtxn.open_table(LOG_ENTRIES_TABLE)?;
+            let last_entry_id = match logs.last()? {
                 Some((_, v)) => {
-                    let entry: Entry<TypeConfig> = serde_json::from_slice(v.value())
-                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-                    Some(entry.log_id)
+                    Some(serde_json::from_slice::<Entry<TypeConfig>>(v.value())?.log_id)
                 }
                 None => None,
             };
@@ -254,7 +170,6 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
             })
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -268,51 +183,32 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
         let db = Arc::clone(&self.db);
         let bytes = serde_json::to_vec(vote)
             .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+        run_blocking_io(ErrorSubject::Vote, ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate);
             {
-                let mut tbl = txn
-                    .open_table(LOG_META_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
-                tbl.insert(KEY_VOTE, bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+                let mut tbl = txn.open_table(LOG_META_TABLE)?;
+                tbl.insert(KEY_VOTE, bytes.as_slice())?;
             }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+            txn.commit()?;
             Ok(())
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?
     }
 
     async fn read_vote(
         &mut self,
     ) -> std::result::Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let rtxn = db
-                .begin_read()
-                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
-            let tbl = rtxn
-                .open_table(LOG_META_TABLE)
-                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
-            match tbl
-                .get(KEY_VOTE)
-                .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?
-            {
-                Some(v) => {
-                    let vote: Vote<NodeId> = serde_json::from_slice(v.value())
-                        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
-                    Ok(Some(vote))
-                }
+        run_blocking_io(ErrorSubject::Vote, ErrorVerb::Read, move || {
+            let rtxn = db.begin_read()?;
+            let tbl = rtxn.open_table(LOG_META_TABLE)?;
+            match tbl.get(KEY_VOTE)? {
+                Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
                 None => Ok(None),
             }
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?
     }
 
     async fn append<I>(
@@ -334,26 +230,19 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
             })
             .collect::<std::result::Result<Vec<_>, StorageError<NodeId>>>()?;
         let db = Arc::clone(&self.db);
-        let res = tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        let res = run_blocking_io(ErrorSubject::Logs, ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate);
             {
-                let mut tbl = txn
-                    .open_table(LOG_ENTRIES_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let mut tbl = txn.open_table(LOG_ENTRIES_TABLE)?;
                 for (idx, bytes) in &encoded {
-                    tbl.insert(*idx, bytes.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                    tbl.insert(*idx, bytes.as_slice())?;
                 }
             }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
-            Ok::<(), StorageError<NodeId>>(())
+            txn.commit()?;
+            Ok(())
         })
-        .await
-        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        .await;
         match res {
             Ok(()) => {
                 // Fire callback strictly AFTER Durable redb fsync commit completes.
@@ -374,32 +263,23 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
     ) -> std::result::Result<(), StorageError<NodeId>> {
         let db = Arc::clone(&self.db);
         let from_idx = log_id.index;
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        run_blocking_io(ErrorSubject::Logs, ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate);
             {
-                let mut tbl = txn
-                    .open_table(LOG_ENTRIES_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let mut tbl = txn.open_table(LOG_ENTRIES_TABLE)?;
                 let keys: Vec<u64> = tbl
-                    .range(from_idx..)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+                    .range(from_idx..)?
                     .map(|r| r.map(|(k, _)| k.value()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 for k in keys {
-                    tbl.remove(k)
-                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                    tbl.remove(k)?;
                 }
             }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            txn.commit()?;
             Ok(())
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
     }
 
     async fn purge(
@@ -410,44 +290,37 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
         let bytes = serde_json::to_vec(&log_id)
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
         let upto = log_id.index;
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        run_blocking_io(ErrorSubject::Logs, ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate);
             {
                 // Persist `last_purged_log_id` and delete purged entries in ONE atomic txn.
-                let mut meta = txn
-                    .open_table(LOG_META_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
-                meta.insert(KEY_LAST_PURGED, bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let mut meta = txn.open_table(LOG_META_TABLE)?;
+                meta.insert(KEY_LAST_PURGED, bytes.as_slice())?;
 
-                let mut tbl = txn
-                    .open_table(LOG_ENTRIES_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                let mut tbl = txn.open_table(LOG_ENTRIES_TABLE)?;
                 let keys: Vec<u64> = tbl
-                    .range(..=upto)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+                    .range(..=upto)?
                     .map(|r| r.map(|(k, _)| k.value()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 for k in keys {
-                    tbl.remove(k)
-                        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+                    tbl.remove(k)?;
                 }
             }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+            txn.commit()?;
             Ok(())
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
     }
 }
 
-/// Persistent `openraft` v0.9 `RaftStateMachine` backed by `raft-sm.redb`
-/// + atomic `fsync + rename` snapshot file.
+/// Persistent `openraft` v0.9 `RaftStateMachine` backed by `raft-sm.redb`.
+///
+/// `apply()` mutates the in-memory `MetaStateData` directly with zero disk
+/// I/O (durability is already guaranteed by `raft-log.redb`). Only snapshots
+/// (`build_snapshot` / `install_snapshot`) and S3 DR restores
+/// (`restore_from_object_store`) write to `raft-sm.redb` with
+/// `Durability::Immediate`.
 #[derive(Clone)]
 pub struct RedbRaftStateMachine {
     db: Arc<Database>,
@@ -468,83 +341,39 @@ impl RedbRaftStateMachine {
         txn.set_durability(Durability::Immediate);
         {
             let _ = txn.open_table(SM_TABLE)?;
-            let _ = txn.open_table(SM_TOPICS_TABLE)?;
-            let _ = txn.open_table(SM_PARTITIONS_TABLE)?;
-            let _ = txn.open_table(SM_OFFSETS_TABLE)?;
-            let _ = txn.open_table(SM_BROKERS_TABLE)?;
         }
         txn.commit()?;
 
-        // Load persisted state on startup from normalized O(1) tables (falling back to
-        // legacy monolithic `sm_state` if upgrading from an older database).
+        // Load latest persisted snapshot (or S3 DR restored state) on startup.
+        // Trailing committed entries after `last_applied` are replayed from `raft-log.redb`.
         let state = {
             let rtxn = db.begin_read()?;
             let tbl = rtxn.open_table(SM_TABLE)?;
-            if let Some(v) = tbl.get(KEY_SM_HEADER)? {
-                let hdr: SmHeader = serde_json::from_slice(v.value())?;
-                if hdr.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
+            if let Some(v) = tbl.get(KEY_SNAP_DATA)? {
+                let mut data: MetaStateData = serde_json::from_slice(v.value())?;
+                if data.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
                     anyhow::bail!(
                         "unsupported raft state machine schema_version {} (max supported: {})",
-                        hdr.schema_version,
+                        data.schema_version,
                         crate::raft_meta::META_SCHEMA_VERSION
                     );
                 }
-                let mut data = hdr.into_state();
-                for entry in rtxn.open_table(SM_TOPICS_TABLE)?.iter()? {
-                    let (k, v) = entry?;
-                    data.topics.insert(k.value().to_string(), v.value());
-                }
-                for entry in rtxn.open_table(SM_PARTITIONS_TABLE)?.iter()? {
-                    let (k, v) = entry?;
-                    let pm: PartitionMeta = serde_json::from_slice(v.value())?;
-                    data.partitions.insert(k.value().to_string(), pm);
-                }
-                for entry in rtxn.open_table(SM_OFFSETS_TABLE)?.iter()? {
-                    let (k, v) = entry?;
-                    data.consumer_offsets
-                        .insert(k.value().to_string(), v.value());
-                }
-                for entry in rtxn.open_table(SM_BROKERS_TABLE)?.iter()? {
-                    let (k, v) = entry?;
-                    let bi: BrokerInfo = serde_json::from_slice(v.value())?;
-                    data.brokers.insert(k.value(), bi);
+                if let Some(mv) = tbl.get(KEY_SNAP_META)? {
+                    let meta: SnapshotMeta<NodeId, BasicNode> = serde_json::from_slice(mv.value())?;
+                    data.last_applied = meta.last_log_id;
+                    data.last_membership = meta.last_membership;
                 }
                 data
             } else if let Some(v) = tbl.get(KEY_SM_STATE)? {
-                let legacy = serde_json::from_slice::<MetaStateData>(v.value())?;
-                drop(tbl);
-                drop(rtxn);
-                // Atomically migrate legacy monolithic `KEY_SM_STATE` into normalized
-                // per-entity tables + `KEY_SM_HEADER` so subsequent delta writes never drop
-                // untouched legacy topics/partitions/offsets/brokers on restart.
-                let header_bytes = serde_json::to_vec(&SmHeader::from_state(&legacy))?;
-                let mut wtxn = db.begin_write()?;
-                wtxn.set_durability(Durability::Immediate);
-                {
-                    let mut sm = wtxn.open_table(SM_TABLE)?;
-                    sm.insert(KEY_SM_HEADER, header_bytes.as_slice())?;
-                    sm.remove(KEY_SM_STATE)?;
-                    let mut t_tbl = wtxn.open_table(SM_TOPICS_TABLE)?;
-                    for (k, v) in &legacy.topics {
-                        t_tbl.insert(k.as_str(), *v)?;
-                    }
-                    let mut p_tbl = wtxn.open_table(SM_PARTITIONS_TABLE)?;
-                    for (k, v) in &legacy.partitions {
-                        let b = serde_json::to_vec(v)?;
-                        p_tbl.insert(k.as_str(), b.as_slice())?;
-                    }
-                    let mut o_tbl = wtxn.open_table(SM_OFFSETS_TABLE)?;
-                    for (k, v) in &legacy.consumer_offsets {
-                        o_tbl.insert(k.as_str(), *v)?;
-                    }
-                    let mut b_tbl = wtxn.open_table(SM_BROKERS_TABLE)?;
-                    for (k, v) in &legacy.brokers {
-                        let b = serde_json::to_vec(v)?;
-                        b_tbl.insert(*k, b.as_slice())?;
-                    }
+                let data: MetaStateData = serde_json::from_slice(v.value())?;
+                if data.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
+                    anyhow::bail!(
+                        "unsupported raft state machine schema_version {} (max supported: {})",
+                        data.schema_version,
+                        crate::raft_meta::META_SCHEMA_VERSION
+                    );
                 }
-                wtxn.commit()?;
-                legacy
+                data
             } else {
                 MetaStateData::default()
             }
@@ -683,224 +512,59 @@ impl RedbRaftStateMachine {
         }
         let sm = Self::open(db_path)?;
         let _ = std::fs::remove_file(&sm.snapshot_path);
-        Self::persist_full_snapshot_state(Arc::clone(&sm.db), data.clone(), Vec::new(), Vec::new())
-            .await
-            .map_err(|e| anyhow::anyhow!("persisting restored snapshot: {e}"))?;
+        let state_bytes = serde_json::to_vec(&data)?;
+        let db = Arc::clone(&sm.db);
+        run_blocking_io(ErrorSubject::StateMachine, ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
+            txn.set_durability(Durability::Immediate);
+            {
+                let mut tbl = txn.open_table(SM_TABLE)?;
+                tbl.insert(KEY_SM_STATE, state_bytes.as_slice())?;
+                tbl.remove(KEY_SNAP_META)?;
+                tbl.remove(KEY_SNAP_DATA)?;
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("persisting restored snapshot: {e}"))?;
         *sm.state.write().unwrap() = data;
         Ok(sm)
     }
 
-    async fn persist_delta(
+    async fn persist_snapshot_atomic(
         db: Arc<Database>,
-        delta: SmDelta,
+        meta_bytes: Vec<u8>,
+        data_bytes: Vec<u8>,
+        monotonic_guard: Option<Option<LogId<NodeId>>>,
     ) -> std::result::Result<(), StorageError<NodeId>> {
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+        run_blocking_io(ErrorSubject::Snapshot(None), ErrorVerb::Write, move || {
+            let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate);
             {
-                let mut meta = txn
-                    .open_table(SM_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                meta.insert(KEY_SM_HEADER, delta.header_bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-
-                if !delta.topics.is_empty() || !delta.deleted_topics.is_empty() {
-                    let mut tbl = txn
-                        .open_table(SM_TOPICS_TABLE)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    for k in delta.deleted_topics {
-                        tbl.remove(k.as_str())
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                    for (k, v) in delta.topics {
-                        tbl.insert(k.as_str(), v)
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                }
-                if !delta.partitions.is_empty() || !delta.deleted_partitions.is_empty() {
-                    let mut tbl = txn
-                        .open_table(SM_PARTITIONS_TABLE)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    for k in delta.deleted_partitions {
-                        tbl.remove(k.as_str())
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                    for (k, v) in delta.partitions {
-                        tbl.insert(k.as_str(), v.as_slice())
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                }
-                if !delta.offsets.is_empty() || !delta.deleted_offsets.is_empty() {
-                    let mut tbl = txn
-                        .open_table(SM_OFFSETS_TABLE)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    for k in delta.deleted_offsets {
-                        tbl.remove(k.as_str())
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                    for (k, v) in delta.offsets {
-                        tbl.insert(k.as_str(), v)
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
-                }
-                if !delta.brokers.is_empty() {
-                    let mut tbl = txn
-                        .open_table(SM_BROKERS_TABLE)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    for (k, v) in delta.brokers {
-                        tbl.insert(k, v.as_slice())
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                    }
+                let mut tbl = txn.open_table(SM_TABLE)?;
+                let should_write =
+                    match monotonic_guard {
+                        Some(new_last_log_id) => match tbl.get(KEY_SNAP_META)? {
+                            Some(existing) => serde_json::from_slice::<
+                                SnapshotMeta<NodeId, BasicNode>,
+                            >(existing.value())
+                            .ok()
+                            .is_none_or(|cur| new_last_log_id >= cur.last_log_id),
+                            None => true,
+                        },
+                        None => true,
+                    };
+                if should_write {
+                    tbl.insert(KEY_SNAP_META, meta_bytes.as_slice())?;
+                    tbl.insert(KEY_SNAP_DATA, data_bytes.as_slice())?;
+                    tbl.remove(KEY_SM_STATE)?;
                 }
             }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            txn.commit()?;
             Ok(())
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?
-    }
-
-    async fn persist_full_snapshot_state(
-        db: Arc<Database>,
-        data: MetaStateData,
-        snap_meta_bytes: Vec<u8>,
-        snap_data_bytes: Vec<u8>,
-    ) -> std::result::Result<(), StorageError<NodeId>> {
-        let header_bytes = serde_json::to_vec(&SmHeader::from_state(&data))
-            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-        let partitions: Vec<(String, Vec<u8>)> = data
-            .partitions
-            .into_iter()
-            .map(|(k, v)| {
-                serde_json::to_vec(&v)
-                    .map(|b| (k, b))
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
-            })
-            .collect::<std::result::Result<_, _>>()?;
-        let brokers: Vec<(i32, Vec<u8>)> = data
-            .brokers
-            .into_iter()
-            .map(|(k, v)| {
-                serde_json::to_vec(&v)
-                    .map(|b| (k, b))
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
-            })
-            .collect::<std::result::Result<_, _>>()?;
-        let topics: Vec<(String, i32)> = data.topics.into_iter().collect();
-        let offsets: Vec<(String, i64)> = data.consumer_offsets.into_iter().collect();
-
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-            txn.set_durability(Durability::Immediate);
-            {
-                let mut meta = txn
-                    .open_table(SM_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                meta.insert(KEY_SM_HEADER, header_bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                if snap_meta_bytes.is_empty() {
-                    meta.remove(KEY_SNAP_META)
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                    meta.remove(KEY_SNAP_DATA)
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                } else {
-                    meta.insert(KEY_SNAP_META, snap_meta_bytes.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                    meta.insert(KEY_SNAP_DATA, snap_data_bytes.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                }
-
-                let mut t_tbl = txn
-                    .open_table(SM_TOPICS_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                let old_t: Vec<String> = t_tbl
-                    .iter()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .map(|r| r.map(|(k, _)| k.value().to_string()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
-                for k in old_t {
-                    t_tbl
-                        .remove(k.as_str())
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-                for (k, v) in topics {
-                    t_tbl
-                        .insert(k.as_str(), v)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-
-                let mut p_tbl = txn
-                    .open_table(SM_PARTITIONS_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                let old_p: Vec<String> = p_tbl
-                    .iter()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .map(|r| r.map(|(k, _)| k.value().to_string()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
-                for k in old_p {
-                    p_tbl
-                        .remove(k.as_str())
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-                for (k, v) in partitions {
-                    p_tbl
-                        .insert(k.as_str(), v.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-
-                let mut o_tbl = txn
-                    .open_table(SM_OFFSETS_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                let old_o: Vec<String> = o_tbl
-                    .iter()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .map(|r| r.map(|(k, _)| k.value().to_string()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
-                for k in old_o {
-                    o_tbl
-                        .remove(k.as_str())
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-                for (k, v) in offsets {
-                    o_tbl
-                        .insert(k.as_str(), v)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-
-                let mut b_tbl = txn
-                    .open_table(SM_BROKERS_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                let old_b: Vec<i32> = b_tbl
-                    .iter()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .map(|r| r.map(|(k, _)| k.value()))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
-                for k in old_b {
-                    b_tbl
-                        .remove(k)
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-                for (k, v) in brokers {
-                    b_tbl
-                        .insert(k, v.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                }
-            }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?
     }
 }
 
@@ -921,48 +585,18 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbRaftStateMachine {
             last_membership: data.last_membership.clone(),
             snapshot_id: snap_id,
         };
-
-        // Persist BOTH `KEY_SNAP_META` and `KEY_SNAP_DATA` inside ONE atomic
-        // `Durability::Immediate` redb transaction (guarded monotonically against
-        // racing with a newer `install_snapshot`), eliminating file-rename/redb split-brain.
-        let blob = bytes.clone();
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-        let new_last_log_id = meta.last_log_id;
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let mut txn = db
-                .begin_write()
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            txn.set_durability(Durability::Immediate);
-            {
-                let mut tbl = txn
-                    .open_table(SM_TABLE)
-                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                let should_write = match tbl
-                    .get(KEY_SNAP_META)
-                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
-                {
-                    Some(existing) => {
-                        serde_json::from_slice::<SnapshotMeta<NodeId, BasicNode>>(existing.value())
-                            .ok()
-                            .is_none_or(|cur| new_last_log_id >= cur.last_log_id)
-                    }
-                    None => true,
-                };
-                if should_write {
-                    tbl.insert(KEY_SNAP_META, meta_bytes.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                    tbl.insert(KEY_SNAP_DATA, blob.as_slice())
-                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                }
-            }
-            txn.commit()
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            Ok::<(), StorageError<NodeId>>(())
-        })
-        .await
-        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))??;
+        // Persist BOTH `KEY_SNAP_META` and `KEY_SNAP_DATA` inside ONE atomic
+        // `Durability::Immediate` redb transaction (guarded monotonically against
+        // racing with a newer `install_snapshot`).
+        Self::persist_snapshot_atomic(
+            Arc::clone(&self.db),
+            meta_bytes,
+            bytes.clone(),
+            Some(meta.last_log_id),
+        )
+        .await?;
 
         Ok(Snapshot {
             meta,
@@ -992,237 +626,19 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let (resps, delta) = {
-            let mut g = self.state.write().unwrap();
-            let mut resps = Vec::new();
-            let mut dirty_topics = std::collections::HashSet::<String>::new();
-            let mut deleted_topics = std::collections::HashSet::<String>::new();
-            let mut dirty_partitions = std::collections::HashSet::<String>::new();
-            let mut deleted_partitions = std::collections::HashSet::<String>::new();
-            let mut dirty_offsets = std::collections::HashSet::<String>::new();
-            let mut deleted_offsets = std::collections::HashSet::<String>::new();
-            let mut dirty_brokers = std::collections::HashSet::<i32>::new();
-            let mut all_partitions_dirty = false;
-
-            for entry in entries {
-                g.last_applied = Some(entry.log_id);
-                match entry.payload {
-                    EntryPayload::Blank => resps.push(MetaResponse::Unit),
-                    EntryPayload::Normal(cmd) => {
-                        // Snapshot pre-delete keys only when DeleteTopic is about to run,
-                        // and record dirty/deleted sets based on the ACTUAL `g.apply()` outcome
-                        // so rejected commands (e.g. CreateTopic(0) after DeleteTopic) never
-                        // resurrect deleted keys in redb!
-                        let pre_delete = if let MetaCommand::DeleteTopic { ref topic, .. } = cmd {
-                            let prefix = format!("{topic}:");
-                            let parts: Vec<String> = g
-                                .partitions
-                                .keys()
-                                .filter(|k| k.starts_with(&prefix))
-                                .cloned()
-                                .collect();
-                            let offs: Vec<String> = g
-                                .consumer_offsets
-                                .keys()
-                                .filter(|k| {
-                                    MetaStateData::parse_offset_key(k)
-                                        .is_some_and(|(_, t, _)| t == topic)
-                                })
-                                .cloned()
-                                .collect();
-                            Some((topic.clone(), parts, offs))
-                        } else {
-                            None
-                        };
-                        let cmd_tag = match &cmd {
-                            MetaCommand::RegisterBroker(info) => {
-                                Some((0u8, info.broker_id, String::new(), 0i32, Vec::new()))
-                            }
-                            MetaCommand::MarkBrokerDead { broker_id, .. }
-                            | MetaCommand::DrainBroker { broker_id, .. } => {
-                                Some((1, *broker_id, String::new(), 0, Vec::new()))
-                            }
-                            MetaCommand::RebalancePartitions => {
-                                Some((2, 0, String::new(), 0, Vec::new()))
-                            }
-                            MetaCommand::CreateTopic {
-                                topic,
-                                num_partitions,
-                            } => Some((3, 0, topic.clone(), *num_partitions, Vec::new())),
-                            MetaCommand::ExpandTopicPartitions { topic, new_count } => {
-                                Some((4, 0, topic.clone(), *new_count, Vec::new()))
-                            }
-                            MetaCommand::DeleteTopic { .. } => {
-                                Some((5, 0, String::new(), 0, Vec::new()))
-                            }
-                            MetaCommand::AcquirePartitionLease { topic, partition } => Some((
-                                6,
-                                0,
-                                MetaStateData::part_key(topic, *partition),
-                                0,
-                                Vec::new(),
-                            )),
-                            MetaCommand::CommitStreamset { commits, .. } => Some((
-                                7,
-                                0,
-                                String::new(),
-                                0,
-                                commits
-                                    .iter()
-                                    .map(|c| MetaStateData::part_key(&c.topic, c.partition))
-                                    .collect(),
-                            )),
-                            MetaCommand::CommitConsumerOffset {
-                                group_id,
-                                topic,
-                                partition,
-                                ..
-                            } => Some((
-                                8,
-                                0,
-                                MetaStateData::offset_key(group_id, topic, *partition),
-                                0,
-                                Vec::new(),
-                            )),
-                            MetaCommand::PruneSegments { entries, .. } => Some((
-                                9,
-                                0,
-                                String::new(),
-                                0,
-                                entries
-                                    .iter()
-                                    .map(|e| MetaStateData::part_key(&e.topic, e.partition))
-                                    .collect(),
-                            )),
-                            MetaCommand::EnforceRetention { .. } => {
-                                Some((10, 0, String::new(), 0, Vec::new()))
-                            }
-                            MetaCommand::NextStreamsetId
-                            | MetaCommand::CompleteGcObjects { .. }
-                            | MetaCommand::AlterTopicConfig { .. } => None,
-                        };
-                        let resp = g.apply(cmd);
-                        if let Some((tag, bid, key, count, keys)) = cmd_tag {
-                            match tag {
-                                0 | 1 => {
-                                    dirty_brokers.insert(bid);
-                                    all_partitions_dirty = true;
-                                }
-                                2 | 10 => {
-                                    all_partitions_dirty = true;
-                                }
-                                3 | 4 if matches!(resp, MetaResponse::Bool(true)) => {
-                                    deleted_topics.remove(&key);
-                                    dirty_topics.insert(key.clone());
-                                    for pid in 0..count.max(1) {
-                                        let pk = MetaStateData::part_key(&key, pid);
-                                        deleted_partitions.remove(&pk);
-                                        dirty_partitions.insert(pk);
-                                    }
-                                }
-                                5 if matches!(resp, MetaResponse::Bool(true)) => {
-                                    if let Some((topic, parts, offs)) = pre_delete {
-                                        dirty_topics.remove(&topic);
-                                        deleted_topics.insert(topic);
-                                        for pk in parts {
-                                            dirty_partitions.remove(&pk);
-                                            deleted_partitions.insert(pk);
-                                        }
-                                        for ok in offs {
-                                            dirty_offsets.remove(&ok);
-                                            deleted_offsets.insert(ok);
-                                        }
-                                    }
-                                }
-                                6 if g.partitions.contains_key(&key) => {
-                                    deleted_partitions.remove(&key);
-                                    dirty_partitions.insert(key);
-                                }
-                                7 if matches!(resp, MetaResponse::CommitResult(Ok(()))) => {
-                                    for pk in keys {
-                                        if g.partitions.contains_key(&pk) {
-                                            deleted_partitions.remove(&pk);
-                                            dirty_partitions.insert(pk);
-                                        }
-                                    }
-                                }
-                                8 if g.consumer_offsets.contains_key(&key) => {
-                                    deleted_offsets.remove(&key);
-                                    dirty_offsets.insert(key);
-                                }
-                                9 => {
-                                    for pk in keys {
-                                        dirty_partitions.insert(pk);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        resps.push(resp);
-                    }
-                    EntryPayload::Membership(mem) => {
-                        g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
-                        resps.push(MetaResponse::Unit);
-                    }
+        let mut g = self.state.write().unwrap();
+        let mut resps = Vec::new();
+        for entry in entries {
+            g.last_applied = Some(entry.log_id);
+            match entry.payload {
+                EntryPayload::Blank => resps.push(MetaResponse::Unit),
+                EntryPayload::Normal(cmd) => resps.push(g.apply(cmd)),
+                EntryPayload::Membership(mem) => {
+                    g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                    resps.push(MetaResponse::Unit);
                 }
             }
-
-            let header_bytes = serde_json::to_vec(&SmHeader::from_state(&g))
-                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-
-            let topics: Vec<(String, i32)> = dirty_topics
-                .into_iter()
-                .filter_map(|k| g.topics.get(&k).map(|&v| (k, v)))
-                .collect();
-            let partitions: Vec<(String, Vec<u8>)> = if all_partitions_dirty {
-                g.partitions
-                    .iter()
-                    .map(|(k, v)| {
-                        serde_json::to_vec(v)
-                            .map(|b| (k.clone(), b))
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
-                    })
-                    .collect::<std::result::Result<_, _>>()?
-            } else {
-                dirty_partitions
-                    .into_iter()
-                    .filter_map(|k| g.partitions.get(&k).map(|v| (k, v)))
-                    .map(|(k, v)| {
-                        serde_json::to_vec(v)
-                            .map(|b| (k, b))
-                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
-                    })
-                    .collect::<std::result::Result<_, _>>()?
-            };
-            let offsets: Vec<(String, i64)> = dirty_offsets
-                .into_iter()
-                .filter_map(|k| g.consumer_offsets.get(&k).map(|&v| (k, v)))
-                .collect();
-            let brokers: Vec<(i32, Vec<u8>)> = dirty_brokers
-                .into_iter()
-                .filter_map(|k| g.brokers.get(&k).map(|v| (k, v)))
-                .map(|(k, v)| {
-                    serde_json::to_vec(v)
-                        .map(|b| (k, b))
-                        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))
-                })
-                .collect::<std::result::Result<_, _>>()?;
-
-            (
-                resps,
-                SmDelta {
-                    header_bytes,
-                    topics,
-                    deleted_topics: deleted_topics.into_iter().collect(),
-                    partitions,
-                    deleted_partitions: deleted_partitions.into_iter().collect(),
-                    offsets,
-                    deleted_offsets: deleted_offsets.into_iter().collect(),
-                    brokers,
-                },
-            )
-        };
-        Self::persist_delta(Arc::clone(&self.db), delta).await?;
+        }
         Ok(resps)
     }
 
@@ -1260,14 +676,9 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         let snap_meta_bytes = serde_json::to_vec(meta)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
 
-        // Atomically commit full state tables + KEY_SNAP_META + KEY_SNAP_DATA in ONE redb txn.
-        Self::persist_full_snapshot_state(
-            Arc::clone(&self.db),
-            data.clone(),
-            snap_meta_bytes,
-            raw_blob,
-        )
-        .await?;
+        // Atomically commit KEY_SNAP_META + KEY_SNAP_DATA in ONE redb txn.
+        Self::persist_snapshot_atomic(Arc::clone(&self.db), snap_meta_bytes, raw_blob, None)
+            .await?;
         *self.state.write().unwrap() = data;
         Ok(())
     }
@@ -1277,30 +688,18 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
     ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
         let db = Arc::clone(&self.db);
         let snap_path = self.snapshot_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let rtxn = db
-                .begin_read()
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
-            let tbl = rtxn
-                .open_table(SM_TABLE)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
-            let Some(meta_val) = tbl
-                .get(KEY_SNAP_META)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
-            else {
+        run_blocking_io(ErrorSubject::Snapshot(None), ErrorVerb::Read, move || {
+            let rtxn = db.begin_read()?;
+            let tbl = rtxn.open_table(SM_TABLE)?;
+            let Some(meta_val) = tbl.get(KEY_SNAP_META)? else {
                 return Ok(None);
             };
-            let meta: SnapshotMeta<NodeId, BasicNode> = serde_json::from_slice(meta_val.value())
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
-            let blob = if let Some(data_val) = tbl
-                .get(KEY_SNAP_DATA)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
-            {
+            let meta: SnapshotMeta<NodeId, BasicNode> = serde_json::from_slice(meta_val.value())?;
+            let blob = if let Some(data_val) = tbl.get(KEY_SNAP_DATA)? {
                 data_val.value().to_vec()
             } else if snap_path.exists() {
                 // Backward-compatible fallback for pre-atomic external snapshot files.
-                std::fs::read(&snap_path)
-                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+                std::fs::read(&snap_path)?
             } else {
                 return Ok(None);
             };
@@ -1310,7 +709,6 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
             }))
         })
         .await
-        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
     }
 }
 

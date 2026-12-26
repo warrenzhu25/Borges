@@ -169,9 +169,9 @@ fn apply_commit_with_defect(
             let evicted = !meta.recent_commit_ids.iter().any(|x| x == &prop.commit_id);
             let pk = MetaStateData::part_key("t", 0);
             let already_exists = meta.partitions.get(&pk).is_some_and(|pm| {
-                pm.segments.iter().any(|s| {
-                    s.base_offset == prop.base_offset && s.object_key == prop.object_key
-                })
+                pm.segments
+                    .iter()
+                    .any(|s| s.base_offset == prop.base_offset && s.object_key == prop.object_key)
             });
             if is_uncertain_retry && evicted && already_exists {
                 let pm = meta.partitions.get_mut(&pk).unwrap();
@@ -875,10 +875,9 @@ fn bmc_mutation_test_catches_all_five_injected_defects() {
         ),
     ];
     for (defect, expected_substr, expected_trace_step) in commit_defects {
-        let (err_msg, trace) =
-            run_commit_fencing_eviction_bmc(defect, 25_000).expect_err(&format!(
-                "MUTATION TEST FAILED: Layer 1 Commit BMC failed to catch {defect:?}"
-            ));
+        let (err_msg, trace) = run_commit_fencing_eviction_bmc(defect, 25_000).expect_err(
+            &format!("MUTATION TEST FAILED: Layer 1 Commit BMC failed to catch {defect:?}"),
+        );
         assert!(
             err_msg.contains(expected_substr),
             "defect {defect:?}: expected error containing {expected_substr:?}, got: {err_msg} (trace={trace:?})"
@@ -891,7 +890,10 @@ fn bmc_mutation_test_catches_all_five_injected_defects() {
 
     let gc_defects = [
         (InjectedDefect::PrematureSharedGc, "GC REFCOUNT VIOLATION"),
-        (InjectedDefect::DropPendingGcOnSnapshot, "SNAPSHOT VIOLATION"),
+        (
+            InjectedDefect::DropPendingGcOnSnapshot,
+            "SNAPSHOT VIOLATION",
+        ),
     ];
     for (defect, expected_substr) in gc_defects {
         let (err_msg, trace) = run_shared_streamset_gc_bmc(defect, 10_000).expect_err(&format!(
@@ -912,6 +914,7 @@ fn bmc_mutation_test_catches_all_five_injected_defects() {
 #[tokio::test]
 async fn meta_state_replica_determinism_and_redb_restart_equivalence() {
     use crate::raft_persistent::RedbRaftStateMachine;
+    use openraft::RaftSnapshotBuilder;
     use openraft::storage::RaftStateMachine;
     use openraft::{Entry, EntryPayload, LeaderId, LogId};
 
@@ -1002,9 +1005,10 @@ async fn meta_state_replica_determinism_and_redb_restart_equivalence() {
             .collect();
         sm.apply(entries).await.unwrap();
         assert_eq!(sm.snapshot_data().state_digest(), r1.state_digest());
+        sm.build_snapshot().await.unwrap();
     }
     let reopened = RedbRaftStateMachine::open(&db_path).unwrap();
-    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_dir_all(&db_path);
     assert_eq!(
         reopened.snapshot_data().state_digest(),
         r1.state_digest(),
