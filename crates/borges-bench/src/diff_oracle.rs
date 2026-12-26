@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use borges_proto::{build_single_record_batch, decode_record_batches, recompress_record_batch};
 use bytes::{BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::{
-    ApiKey, ApiVersionsRequest, CreatePartitionsRequest, CreatePartitionsResponse,
+    ApiKey, ApiVersionsRequest, BrokerId, CreatePartitionsRequest, CreatePartitionsResponse,
     CreateTopicsRequest, CreateTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse,
     FetchRequest, FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, GroupId,
     HeartbeatRequest, HeartbeatResponse, IncrementalAlterConfigsRequest,
@@ -128,6 +128,16 @@ fn assert_eq_diff<T: PartialEq + std::fmt::Debug>(
     Ok(())
 }
 
+/// Requires both brokers to agree AND return `error_code == 0`, preventing silent
+/// false-greens when both sides fail with the exact same error code.
+fn expect_ok_diff(step: &str, oracle: i16, target: i16) -> Result<()> {
+    assert_eq_diff(step, &oracle, &target)?;
+    if oracle != 0 {
+        bail!("ORACLE FALSE-GREEN GUARD at [{step}]: both brokers returned error_code={oracle}");
+    }
+    Ok(())
+}
+
 /// Runs the stateful raw-wire differential oracle suite against both `oracle_addr`
 /// (reference Apache Kafka 4.x KRaft) and `target_addr` (Borges).
 pub async fn run_kafka_differential_oracle(
@@ -181,10 +191,10 @@ pub async fn run_kafka_differential_oracle(
     ]);
     let ko: CreateTopicsResponse = k.call(ApiKey::CreateTopics, 5, &create_req).await?;
     let bo: CreateTopicsResponse = b.call(ApiKey::CreateTopics, 5, &create_req).await?;
-    assert_eq_diff(
+    expect_ok_diff(
         "CreateTopics(valid).error_code",
-        &ko.topics[0].error_code,
-        &bo.topics[0].error_code,
+        ko.topics[0].error_code,
+        bo.topics[0].error_code,
     )?;
     // Give Kafka KRaft a brief moment for partition leader propagation.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -250,15 +260,18 @@ pub async fn run_kafka_differential_oracle(
         let br: ProduceResponse = b.call(ApiKey::Produce, 8, &preq).await?;
         let kp = &kr.responses[0].partition_responses[0];
         let bp = &br.responses[0].partition_responses[0];
-        assert_eq_diff(
+        expect_ok_diff(
             &format!("Produce(codec={codec}).error_code"),
-            &kp.error_code,
-            &bp.error_code,
+            kp.error_code,
+            bp.error_code,
         )?;
         k_offsets.push(kp.base_offset);
         b_offsets.push(bp.base_offset);
     }
     assert_eq_diff("Produce(5 codecs).base_offsets", &k_offsets, &b_offsets)?;
+    if b_offsets != vec![1, 2, 3, 4, 5] {
+        bail!("Produce(5 codecs): expected base_offsets=[1, 2, 3, 4, 5], got {b_offsets:?}");
+    }
     println!("[PASS 2/6] Produce (acks=0 wire silence + 5-codec exact base_offsets={b_offsets:?})");
 
     // 3. Fetch: exact decoded records + OFFSET_OUT_OF_RANGE on offset > hwm.
@@ -280,12 +293,18 @@ pub async fn run_kafka_differential_oracle(
     let bf: FetchResponse = b.call(ApiKey::Fetch, 11, &fetch_req).await?;
     let kp = &kf.responses[0].partitions[0];
     let bp = &bf.responses[0].partitions[0];
-    assert_eq_diff("Fetch(offset=0).error_code", &kp.error_code, &bp.error_code)?;
+    expect_ok_diff("Fetch(offset=0).error_code", kp.error_code, bp.error_code)?;
     assert_eq_diff(
         "Fetch(offset=0).high_watermark",
         &kp.high_watermark,
         &bp.high_watermark,
     )?;
+    if bp.high_watermark != 6 {
+        bail!(
+            "Fetch(offset=0): expected high_watermark=6, got {}",
+            bp.high_watermark
+        );
+    }
     let krecs: Vec<_> = decode_record_batches(kp.records.as_ref().unwrap())?
         .into_iter()
         .map(|r| (r.offset, r.key, r.value))
@@ -295,6 +314,12 @@ pub async fn run_kafka_differential_oracle(
         .map(|r| (r.offset, r.key, r.value))
         .collect();
     assert_eq_diff("Fetch(offset=0).decoded_records", &krecs, &brecs)?;
+    if brecs.len() != 6 {
+        bail!(
+            "Fetch(offset=0): expected 6 decoded records, got {}",
+            brecs.len()
+        );
+    }
 
     let oor_req = FetchRequest::default()
         .with_max_wait_ms(100)
@@ -317,31 +342,45 @@ pub async fn run_kafka_differential_oracle(
         &kf_oor.responses[0].partitions[0].error_code,
         &bf_oor.responses[0].partitions[0].error_code,
     )?;
+    if bf_oor.responses[0].partitions[0].error_code != 1 {
+        bail!(
+            "Fetch(offset=9999): expected OFFSET_OUT_OF_RANGE (1), got {}",
+            bf_oor.responses[0].partitions[0].error_code
+        );
+    }
     println!("[PASS 3/6] Fetch (exact 6-record decode parity + OFFSET_OUT_OF_RANGE)");
 
     // 4. ListOffsets (earliest=-2, latest=-1).
-    for (label, ts) in [("earliest", -2i64), ("latest", -1i64)] {
-        let lo_req = ListOffsetsRequest::default().with_topics(vec![
-            ListOffsetsTopic::default()
-                .with_name(TopicName(StrBytes::from_string(topic.clone())))
-                .with_partitions(vec![
-                    ListOffsetsPartition::default()
-                        .with_partition_index(0)
-                        .with_timestamp(ts),
-                ]),
-        ]);
+    for (label, ts, expected_off) in [("earliest", -2i64, 0i64), ("latest", -1i64, 6i64)] {
+        let lo_req = ListOffsetsRequest::default()
+            .with_replica_id(BrokerId(-1))
+            .with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(TopicName(StrBytes::from_string(topic.clone())))
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_timestamp(ts),
+                    ]),
+            ]);
         let kl: ListOffsetsResponse = k.call(ApiKey::ListOffsets, 5, &lo_req).await?;
         let bl: ListOffsetsResponse = b.call(ApiKey::ListOffsets, 5, &lo_req).await?;
-        assert_eq_diff(
+        expect_ok_diff(
             &format!("ListOffsets({label}).error_code"),
-            &kl.topics[0].partitions[0].error_code,
-            &bl.topics[0].partitions[0].error_code,
+            kl.topics[0].partitions[0].error_code,
+            bl.topics[0].partitions[0].error_code,
         )?;
         assert_eq_diff(
             &format!("ListOffsets({label}).offset"),
             &kl.topics[0].partitions[0].offset,
             &bl.topics[0].partitions[0].offset,
         )?;
+        if bl.topics[0].partitions[0].offset != expected_off {
+            bail!(
+                "ListOffsets({label}): expected offset={expected_off}, got {}",
+                bl.topics[0].partitions[0].offset
+            );
+        }
     }
     println!("[PASS 4/6] ListOffsets (earliest=0, latest=6 parity)");
 
@@ -388,7 +427,8 @@ pub async fn run_kafka_differential_oracle(
         k_join = Some(resp);
         break;
     }
-    let k_join = k_join.ok_or_else(|| anyhow::anyhow!("kafka: JoinGroup failed after 30 retries"))?;
+    let k_join =
+        k_join.ok_or_else(|| anyhow::anyhow!("kafka: JoinGroup failed after 30 retries"))?;
     let mut b_join: JoinGroupResponse = b.call(ApiKey::JoinGroup, 5, &join_req).await?;
     if b_join.error_code == 79 {
         let j2 = join_req.clone().with_member_id(b_join.member_id.clone());
@@ -798,15 +838,17 @@ async fn run_stateful_differential_fuzzer(
             // 3. ListOffsets (earliest=-2 or latest=-1).
             let pid = rng.range(part_count as usize) as i32;
             let ts = if rng.range(2) == 0 { -2i64 } else { -1i64 };
-            let lo = ListOffsetsRequest::default().with_topics(vec![
-                ListOffsetsTopic::default()
-                    .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
-                    .with_partitions(vec![
-                        ListOffsetsPartition::default()
-                            .with_partition_index(pid)
-                            .with_timestamp(ts),
-                    ]),
-            ]);
+            let lo = ListOffsetsRequest::default()
+                .with_replica_id(BrokerId(-1))
+                .with_topics(vec![
+                    ListOffsetsTopic::default()
+                        .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                        .with_partitions(vec![
+                            ListOffsetsPartition::default()
+                                .with_partition_index(pid)
+                                .with_timestamp(ts),
+                        ]),
+                ]);
             let kl: ListOffsetsResponse = k.call(ApiKey::ListOffsets, 5, &lo).await?;
             let bl: ListOffsetsResponse = b.call(ApiKey::ListOffsets, 5, &lo).await?;
             assert_eq_diff(
