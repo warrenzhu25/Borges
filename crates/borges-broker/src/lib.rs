@@ -267,6 +267,7 @@ where
 
     let writer_failed_r = Arc::clone(&writer_failed);
     let metrics_r = Arc::clone(&metrics);
+    let cluster_w = cluster.clone();
     let read_loop = async move {
         let mut read_buf = BytesMut::with_capacity(64 * 1024);
         let mut has_pending_produce = false;
@@ -450,7 +451,7 @@ where
                     started,
                     body_len,
                 } => {
-                    let res = finish_produce_request(pending, &metrics).await;
+                    let res = finish_produce_request(pending, cluster_w.as_deref(), &metrics).await;
                     metrics.produce_latency.observe(started.elapsed());
                     metrics
                         .produce_requests_total
@@ -777,7 +778,11 @@ async fn enqueue_produce_request(
     })
 }
 
-async fn finish_produce_request(pending: PendingProduce, metrics: &BrokerMetrics) -> Result<Bytes> {
+async fn finish_produce_request(
+    pending: PendingProduce,
+    cluster: Option<&dyn ClusterMeta>,
+    metrics: &BrokerMetrics,
+) -> Result<Bytes> {
     let mut topic_resps = Vec::with_capacity(pending.topics.len());
     let mut any_error = false;
     for (topic_name, parts) in pending.topics {
@@ -786,10 +791,21 @@ async fn finish_produce_request(pending: PendingProduce, metrics: &BrokerMetrics
             let resp = match part {
                 PendingPartProduce::Immediate(r) => r,
                 PendingPartProduce::Queued { partition, rx } => match rx.await {
-                    Ok(Ok(res)) => PartitionProduceResponse::default()
-                        .with_index(partition)
-                        .with_error_code(0)
-                        .with_base_offset(res.base_offset),
+                    Ok(Ok(res)) => {
+                        // Re-verify local lease right before emitting Produce ACK so a broker
+                        // frozen (e.g. SIGSTOP / slow fsync) past its lease TTL never sends a
+                        // zombie ACK in `--ack wal` mode.
+                        if cluster.is_some_and(|c| !c.is_local_lease_valid()) {
+                            PartitionProduceResponse::default()
+                                .with_index(partition)
+                                .with_error_code(6) // NOT_LEADER_OR_FOLLOWER (retriable)
+                        } else {
+                            PartitionProduceResponse::default()
+                                .with_index(partition)
+                                .with_error_code(0)
+                                .with_base_offset(res.base_offset)
+                        }
+                    }
                     Ok(Err(e)) => {
                         let code = produce_error_code(&e);
                         error!(topic = %topic_name, partition, code, error = %e, "produce failed");
@@ -799,7 +815,7 @@ async fn finish_produce_request(pending: PendingProduce, metrics: &BrokerMetrics
                     }
                     Err(_) => PartitionProduceResponse::default()
                         .with_index(partition)
-                        .with_error_code(-1),
+                        .with_error_code(6), // NOT_LEADER_OR_FOLLOWER (retriable)
                 },
             };
             if resp.error_code != 0 {
@@ -1350,7 +1366,7 @@ async fn dispatch_request(
                 principal,
             )
             .await?;
-            finish_produce_request(pending, metrics).await
+            finish_produce_request(pending, cluster, metrics).await
         }
         ApiKey::Fetch => {
             const MAX_SERVER_FETCH_BYTES: usize = 64 * 1024 * 1024;
