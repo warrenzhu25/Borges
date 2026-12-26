@@ -453,15 +453,19 @@ impl WalBackend {
         let mut small_shards = Vec::with_capacity(shards);
         for s in 0..shards {
             let spath = Self::shard_path(&path, s);
+            let initial_gen = next_generation_for_lane(&spath);
             let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
             let pool = RollingSegmentPool::spawn(spath, sync_policy, direct, ring_per_shard);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-pwritev-s{s}"))
-                .spawn(move || pwritev_worker_loop(file, off, sync_policy, direct, pool, rx))?;
+                .spawn(move || {
+                    pwritev_worker_loop(file, off, initial_gen, sync_policy, direct, pool, rx)
+                })?;
             small_shards.push(tx);
         }
         let jpath = Self::jumbo_path(&path);
+        let jumbo_gen = next_generation_for_lane(&jpath);
         let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
         let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct, 2);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
@@ -471,6 +475,7 @@ impl WalBackend {
                 pwritev_worker_loop(
                     jumbo_file,
                     jumbo_off,
+                    jumbo_gen,
                     sync_policy,
                     jumbo_direct,
                     jumbo_pool,
@@ -509,17 +514,28 @@ impl WalBackend {
         let mut small_shards = Vec::with_capacity(shards);
         for (s, ring) in rings.into_iter().enumerate() {
             let spath = Self::shard_path(&path, s);
+            let initial_gen = next_generation_for_lane(&spath);
             let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
             let pool = RollingSegmentPool::spawn(spath, sync_policy, direct, ring_per_shard);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-iouring-s{s}"))
                 .spawn(move || {
-                    io_uring_worker_loop(ring, file, off, sync_policy, direct, pool, rx)
+                    io_uring_worker_loop(
+                        ring,
+                        file,
+                        off,
+                        initial_gen,
+                        sync_policy,
+                        direct,
+                        pool,
+                        rx,
+                    )
                 })?;
             small_shards.push(tx);
         }
         let jpath = Self::jumbo_path(&path);
+        let jumbo_gen = next_generation_for_lane(&jpath);
         let (jumbo_file, jumbo_off, jumbo_direct) = Self::open_wal_file(&jpath, sync_policy)?;
         let jumbo_pool = RollingSegmentPool::spawn(jpath, sync_policy, jumbo_direct, 2);
         let (jumbo_tx, jumbo_rx) = crossbeam_channel::bounded::<WriteReq>(1024);
@@ -530,6 +546,7 @@ impl WalBackend {
                     jumbo_ring,
                     jumbo_file,
                     jumbo_off,
+                    jumbo_gen,
                     sync_policy,
                     jumbo_direct,
                     jumbo_pool,
@@ -579,19 +596,31 @@ fn append_wal_frame(buf: &mut AlignedBuf, generation: u32, payload: &[u8]) -> us
 }
 
 /// Scans a WAL file from offset 0, verifying frame magic, generation continuity, and
-/// hardware CRC32C on every record, stopping cleanly at the first zeroed region,
-/// stale ring-wrap generation, or torn/corrupt tail write.
+/// CRC32C on every record, stopping cleanly at the first zeroed region, stale ring-wrap
+/// generation, or torn/corrupt tail write.
 pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
+    Ok(recover_wal_frames_with_gen(path)?.1)
+}
+
+/// Same as [`recover_wal_frames`], also returning the segment's generation tag (if any valid
+/// frame was found) so multi-segment recovery can replay rotated `.seg*` files in order.
+fn recover_wal_frames_with_gen(path: impl AsRef<Path>) -> Result<(Option<u32>, Vec<Bytes>)> {
     let data = std::fs::read(path.as_ref())
         .with_context(|| format!("reading WAL file {}", path.as_ref().display()))?;
     let mut frames = Vec::new();
     let mut expected_gen: Option<u32> = None;
     let mut pos = 0usize;
-    while pos + WAL_FRAME_HEADER_LEN <= data.len() {
-        let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        if magic == 0 {
-            // In `O_DIRECT` mode, each flushed batch is zero-padded to a 4 KiB sector boundary.
-            let next_sector = (pos / AlignedBuf::ALIGN + 1) * AlignedBuf::ALIGN;
+    while pos < data.len() {
+        // In `O_DIRECT` mode, each flushed batch is zero-padded to the next 4 KiB boundary.
+        // Only skip when strictly inside a 4 KiB unit (`rem < ALIGN`) and every remaining
+        // padding byte up to the next boundary is zero — this correctly handles 1–3 byte
+        // tail padding without ever skipping over an entire empty/unflushed 4 KiB sector.
+        let rem = AlignedBuf::ALIGN - (pos % AlignedBuf::ALIGN);
+        if rem < AlignedBuf::ALIGN
+            && pos + rem <= data.len()
+            && data[pos..pos + rem].iter().all(|&b| b == 0)
+        {
+            let next_sector = pos + rem;
             if next_sector + WAL_FRAME_HEADER_LEN <= data.len()
                 && u32::from_le_bytes(data[next_sector..next_sector + 4].try_into().unwrap())
                     == WAL_FRAME_MAGIC
@@ -601,6 +630,10 @@ pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
             }
             break;
         }
+        if pos + WAL_FRAME_HEADER_LEN > data.len() {
+            break;
+        }
+        let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
         if magic != WAL_FRAME_MAGIC {
             break;
         }
@@ -635,24 +668,85 @@ pub fn recover_wal_frames(path: impl AsRef<Path>) -> Result<Vec<Bytes>> {
         frames.push(Bytes::copy_from_slice(payload));
         pos = end;
     }
-    Ok(frames)
+    Ok((expected_gen, frames))
+}
+
+/// Enumerates a WAL lane's base file plus any rotated sibling `{lane}.seg*` files.
+fn lane_segment_paths(lane_base: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if lane_base.exists() {
+        paths.push(lane_base.to_path_buf());
+    }
+    let Some(parent) = lane_base.parent() else {
+        return paths;
+    };
+    let Some(base_name) = lane_base.file_name().and_then(|n| n.to_str()) else {
+        return paths;
+    };
+    let seg_prefix = format!("{base_name}.seg");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&seg_prefix)
+            {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// Reads only the first 16-byte frame header of each existing segment in a lane to
+/// compute `max_existing_generation + 1`, preventing stale frames from a prior process
+/// incarnation from colliding with `generation = 1` after restart.
+fn next_generation_for_lane(lane_base: &Path) -> u32 {
+    use std::io::Read;
+    let mut max_gen = 0u32;
+    for path in lane_segment_paths(lane_base) {
+        if let Ok(mut f) = File::open(&path) {
+            let mut hdr = [0u8; WAL_FRAME_HEADER_LEN];
+            if f.read_exact(&mut hdr).is_ok() {
+                let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                if magic == WAL_FRAME_MAGIC {
+                    let g = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                    max_gen = max_gen.max(g);
+                }
+            }
+        }
+    }
+    max_gen.wrapping_add(1).max(1)
 }
 
 /// Recovers all valid CRC32C-protected WAL frames across the primary WAL file,
-/// all shard files (`.s1`..`.s{N-1}`), and the jumbo lane (`.jumbo`) before
-/// opening a fresh WAL generation on startup. Missing files are skipped cleanly.
+/// all shard files (`.s1`..`.s{N-1}`), the jumbo lane (`.jumbo`), and all rotated
+/// `.seg*` segment files (sorted by generation per lane). Missing files are skipped cleanly.
 pub fn recover_all_shard_frames(base_path: impl AsRef<Path>, shards: usize) -> Result<Vec<Bytes>> {
     let base = base_path.as_ref();
-    let mut all = Vec::new();
+    let mut lanes = Vec::with_capacity(shards.max(1) + 1);
     for s in 0..shards.max(1) {
-        let p = WalBackend::shard_path(base, s);
-        if p.exists() {
-            all.extend(recover_wal_frames(&p)?);
-        }
+        lanes.push(WalBackend::shard_path(base, s));
     }
-    let jumbo = WalBackend::jumbo_path(base);
-    if jumbo.exists() {
-        all.extend(recover_wal_frames(&jumbo)?);
+    lanes.push(WalBackend::jumbo_path(base));
+
+    let mut all = Vec::new();
+    for lane in lanes {
+        let mut seg_results: Vec<(u32, Vec<Bytes>)> = Vec::new();
+        for seg_path in lane_segment_paths(&lane) {
+            match recover_wal_frames_with_gen(&seg_path) {
+                Ok((Some(g), frames)) if !frames.is_empty() => seg_results.push((g, frames)),
+                Ok(_) => {}
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        seg_results.sort_by_key(|(g, _)| *g);
+        for (_, frames) in seg_results {
+            all.extend(frames);
+        }
     }
     Ok(all)
 }
@@ -661,6 +755,7 @@ pub fn recover_all_shard_frames(base_path: impl AsRef<Path>, shards: usize) -> R
 fn pwritev_worker_loop(
     mut file: File,
     mut offset: u64,
+    initial_generation: u32,
     sync_policy: SyncPolicy,
     direct: bool,
     pool: RollingSegmentPool,
@@ -671,7 +766,7 @@ fn pwritev_worker_loop(
         warn!("WAL seek failed: {e}");
     }
     let mut segment_base_offset: u64 = 0;
-    let mut generation: u32 = 1;
+    let mut generation: u32 = initial_generation;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf = AlignedBuf::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
@@ -756,10 +851,12 @@ fn pwritev_worker_loop(
 /// simultaneously (for `DirectSync` / `OsBuffered`) and rotates across a
 /// background-preallocated 64 MiB `RollingSegmentPool` to prevent ext4 grow stalls.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn io_uring_worker_loop(
     mut ring: io_uring::IoUring,
     mut file: File,
     mut offset: u64,
+    initial_generation: u32,
     sync_policy: SyncPolicy,
     direct: bool,
     pool: RollingSegmentPool,
@@ -838,7 +935,7 @@ fn io_uring_worker_loop(
     const MAX_IN_FLIGHT_IOS: usize = 4;
     let mut fd = types::Fd(file.as_raw_fd());
     let mut segment_base_offset: u64 = 0;
-    let mut generation: u32 = 1;
+    let mut generation: u32 = initial_generation;
     let mut next_submit_seq: u64 = 0;
     let mut next_ack_seq: u64 = 0;
     let want_sync =
@@ -1208,6 +1305,112 @@ mod tests {
         assert_eq!(
             recover_wal_frames(&exact_path)?,
             vec![Bytes::from_static(p1)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_recovery_handles_1_to_3_byte_padding_and_never_skips_empty_sector() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("borges-wal-pad13-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        // 1. Test tail padding of 1, 2, 3, 4, 15, 16, 4079 (1B payload), and 4095 (2-sector) bytes.
+        for pad in [1usize, 2, 3, 4, 15, 16, 4079, 4095] {
+            let total_before_pad = if pad + WAL_FRAME_HEADER_LEN <= AlignedBuf::ALIGN {
+                AlignedBuf::ALIGN - pad
+            } else {
+                AlignedBuf::ALIGN * 2 - pad
+            };
+            let payload_len = total_before_pad - WAL_FRAME_HEADER_LEN;
+            let p1 = vec![0xABu8; payload_len];
+            let p2 = b"after-tight-padding".to_vec();
+            let mut buf = AlignedBuf::with_capacity(AlignedBuf::ALIGN * 2);
+            append_wal_frame(&mut buf, 5, &p1);
+            assert_eq!(buf.len() % AlignedBuf::ALIGN, AlignedBuf::ALIGN - pad);
+            buf.pad_to_sector();
+            append_wal_frame(&mut buf, 5, &p2);
+
+            let path = dir.join(format!("pad_{pad}.wal"));
+            std::fs::write(&path, buf.as_slice())?;
+            let rec = recover_wal_frames(&path)?;
+            assert_eq!(
+                rec,
+                vec![Bytes::from(p1), Bytes::from(p2)],
+                "failed to recover across {pad}-byte DirectSync tail padding"
+            );
+        }
+
+        // 2. Empty 4 KiB sector hole at exact alignment boundary MUST stop recovery (no hole-skip!).
+        let p_exact = vec![0xCDu8; AlignedBuf::ALIGN - WAL_FRAME_HEADER_LEN];
+        let p_after_hole = b"must-not-resurrect-across-hole".to_vec();
+        let mut hole_buf = AlignedBuf::with_capacity(AlignedBuf::ALIGN * 3);
+        append_wal_frame(&mut hole_buf, 5, &p_exact);
+        assert_eq!(hole_buf.len(), AlignedBuf::ALIGN);
+        // Leave sector 1 (4096..8192) all zeros (simulating an unflushed/lost batch).
+        hole_buf.extend_from_slice(&[0u8; AlignedBuf::ALIGN]);
+        append_wal_frame(&mut hole_buf, 5, &p_after_hole);
+
+        let hole_path = dir.join("empty_sector_hole.wal");
+        std::fs::write(&hole_path, hole_buf.as_slice())?;
+        let rec = recover_wal_frames(&hole_path)?;
+        assert_eq!(
+            rec,
+            vec![Bytes::from(p_exact)],
+            "recovery must stop at an empty 4 KiB sector boundary instead of skipping over a hole"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_recovery_reads_rotated_segments_in_gen_order_and_bumps_gen_on_restart()
+    -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("borges-wal-segrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let base = dir.join("broker.wal");
+
+        // 1. Simulate ring-rotated segments where base has gen=3 (wrapped) and .seg000001 has gen=2.
+        let mut b_base = AlignedBuf::with_capacity(4096);
+        append_wal_frame(&mut b_base, 3, b"gen3-newer");
+        std::fs::write(&base, b_base.as_slice())?;
+
+        let seg1 = dir.join("broker.wal.seg000001");
+        let mut b_seg1 = AlignedBuf::with_capacity(4096);
+        append_wal_frame(&mut b_seg1, 2, b"gen2-older");
+        std::fs::write(&seg1, b_seg1.as_slice())?;
+
+        let recovered = recover_all_shard_frames(&base, 1)?;
+        assert_eq!(
+            recovered,
+            vec![
+                Bytes::from_static(b"gen2-older"),
+                Bytes::from_static(b"gen3-newer"),
+            ],
+            "rotated .seg* segments must be recovered and ordered by generation"
+        );
+
+        // 2. Reopen WAL over existing base file (gen=3) and write a single equal-length frame:
+        //    next_generation_for_lane must bump to gen=4 so stale gen=3 frames behind it cannot resurrect.
+        let mut old_two = AlignedBuf::with_capacity(4096);
+        append_wal_frame(&mut old_two, 3, b"old-frame-A");
+        append_wal_frame(&mut old_two, 3, b"old-frame-B");
+        std::fs::write(&base, old_two.as_slice())?;
+        let _ = std::fs::remove_file(&seg1);
+
+        {
+            let wal = WalBackend::open(&base, WalMode::Pwritev)?;
+            wal.append(Bytes::from_static(b"new-frame-A")).await?;
+        }
+        let after_restart = recover_wal_frames(&base)?;
+        assert_eq!(
+            after_restart,
+            vec![Bytes::from_static(b"new-frame-A")],
+            "stale frame from prior incarnation must never resurrect after restart"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
