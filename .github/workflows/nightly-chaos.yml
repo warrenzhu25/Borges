@@ -44,5 +44,7 @@ jobs:
         run: ./benchmarks/run_3node_cluster_failover.sh
       - name: Run multi-broker Consumer Group + Lakehouse GC E2E
         run: ./benchmarks/run_multibroker_cg_and_gc_e2e.sh
+      - name: Run Jepsen-style live SIGKILL soak E2E (RSS/FD/redb monitoring + exact oracle)
+        run: SOAK_SECS=45 ./benchmarks/run_jepsen_soak_e2e.sh
       - name: Run 50ms high-RTT cold-takeover handover benchmark
         run: ./target/release/borges-bench bench-autoscale-handover --s3-rtt-ms 50 --jitter-ms 10
