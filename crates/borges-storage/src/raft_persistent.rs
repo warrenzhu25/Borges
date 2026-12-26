@@ -85,6 +85,7 @@ struct SmDelta {
     partitions: Vec<(String, Vec<u8>)>,
     deleted_partitions: Vec<String>,
     offsets: Vec<(String, i64)>,
+    deleted_offsets: Vec<String>,
     brokers: Vec<(i32, Vec<u8>)>,
 }
 
@@ -350,9 +351,10 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
                 let keys: Vec<u64> = tbl
                     .range(from_idx..)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
-                    .collect();
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+                    .map(|r| r.map(|(k, _)| k.value()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
                 for k in keys {
                     tbl.remove(k)
                         .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
@@ -392,9 +394,10 @@ impl RaftLogStorage<TypeConfig> for RedbRaftLogStore {
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
                 let keys: Vec<u64> = tbl
                     .range(..=upto)
-                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
-                    .collect();
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?
+                    .map(|r| r.map(|(k, _)| k.value()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
                 for k in keys {
                     tbl.remove(k)
                         .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
@@ -477,7 +480,49 @@ impl RedbRaftStateMachine {
                 }
                 data
             } else if let Some(v) = tbl.get(KEY_SM_STATE)? {
-                serde_json::from_slice::<MetaStateData>(v.value())?
+                let legacy = serde_json::from_slice::<MetaStateData>(v.value())?;
+                drop(tbl);
+                drop(rtxn);
+                // Atomically migrate legacy monolithic `KEY_SM_STATE` into normalized
+                // per-entity tables + `KEY_SM_HEADER` so subsequent delta writes never drop
+                // untouched legacy topics/partitions/offsets/brokers on restart.
+                let header_bytes = serde_json::to_vec(&SmHeader {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership.clone(),
+                    next_streamset_id: legacy.next_streamset_id,
+                    next_topic_id: legacy.next_topic_id,
+                    topic_ids: legacy.topic_ids.clone(),
+                    topic_configs: legacy.topic_configs.clone(),
+                    recent_commit_ids: legacy.recent_commit_ids.clone(),
+                    pending_gc_objects: legacy.pending_gc_objects.clone(),
+                })?;
+                let mut wtxn = db.begin_write()?;
+                wtxn.set_durability(Durability::Immediate);
+                {
+                    let mut sm = wtxn.open_table(SM_TABLE)?;
+                    sm.insert(KEY_SM_HEADER, header_bytes.as_slice())?;
+                    sm.remove(KEY_SM_STATE)?;
+                    let mut t_tbl = wtxn.open_table(SM_TOPICS_TABLE)?;
+                    for (k, v) in &legacy.topics {
+                        t_tbl.insert(k.as_str(), *v)?;
+                    }
+                    let mut p_tbl = wtxn.open_table(SM_PARTITIONS_TABLE)?;
+                    for (k, v) in &legacy.partitions {
+                        let b = serde_json::to_vec(v)?;
+                        p_tbl.insert(k.as_str(), b.as_slice())?;
+                    }
+                    let mut o_tbl = wtxn.open_table(SM_OFFSETS_TABLE)?;
+                    for (k, v) in &legacy.consumer_offsets {
+                        o_tbl.insert(k.as_str(), *v)?;
+                    }
+                    let mut b_tbl = wtxn.open_table(SM_BROKERS_TABLE)?;
+                    for (k, v) in &legacy.brokers {
+                        let b = serde_json::to_vec(v)?;
+                        b_tbl.insert(*k, b.as_slice())?;
+                    }
+                }
+                wtxn.commit()?;
+                legacy
             } else {
                 MetaStateData::default()
             }
@@ -578,7 +623,15 @@ impl RedbRaftStateMachine {
             .bytes()
             .await?;
         let data: MetaStateData = serde_json::from_slice(&raw)?;
+        if data.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported backup schema_version {} (max supported: {})",
+                data.schema_version,
+                crate::raft_meta::META_SCHEMA_VERSION
+            );
+        }
         let sm = Self::open(db_path)?;
+        let _ = std::fs::remove_file(&sm.snapshot_path);
         Self::persist_full_snapshot_state(Arc::clone(&sm.db), data.clone(), Vec::new())
             .await
             .map_err(|e| anyhow::anyhow!("persisting restored snapshot: {e}"))?;
@@ -628,10 +681,14 @@ impl RedbRaftStateMachine {
                             .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
                     }
                 }
-                if !delta.offsets.is_empty() {
+                if !delta.offsets.is_empty() || !delta.deleted_offsets.is_empty() {
                     let mut tbl = txn
                         .open_table(SM_OFFSETS_TABLE)
                         .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    for k in delta.deleted_offsets {
+                        tbl.remove(k.as_str())
+                            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+                    }
                     for (k, v) in delta.offsets {
                         tbl.insert(k.as_str(), v)
                             .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
@@ -703,8 +760,13 @@ impl RedbRaftStateMachine {
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
                 meta.insert(KEY_SM_HEADER, header_bytes.as_slice())
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
-                meta.insert(KEY_SNAP_META, snap_meta_bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                if snap_meta_bytes.is_empty() {
+                    meta.remove(KEY_SNAP_META)
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                } else {
+                    meta.insert(KEY_SNAP_META, snap_meta_bytes.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                }
 
                 let mut t_tbl = txn
                     .open_table(SM_TOPICS_TABLE)
@@ -712,8 +774,9 @@ impl RedbRaftStateMachine {
                 let old_t: Vec<String> = t_tbl
                     .iter()
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
-                    .collect();
+                    .map(|r| r.map(|(k, _)| k.value().to_string()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
                 for k in old_t {
                     t_tbl
                         .remove(k.as_str())
@@ -731,8 +794,9 @@ impl RedbRaftStateMachine {
                 let old_p: Vec<String> = p_tbl
                     .iter()
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
-                    .collect();
+                    .map(|r| r.map(|(k, _)| k.value().to_string()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
                 for k in old_p {
                     p_tbl
                         .remove(k.as_str())
@@ -750,8 +814,9 @@ impl RedbRaftStateMachine {
                 let old_o: Vec<String> = o_tbl
                     .iter()
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
-                    .collect();
+                    .map(|r| r.map(|(k, _)| k.value().to_string()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
                 for k in old_o {
                     o_tbl
                         .remove(k.as_str())
@@ -769,8 +834,9 @@ impl RedbRaftStateMachine {
                 let old_b: Vec<i32> = b_tbl
                     .iter()
                     .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?
-                    .filter_map(|r| r.ok().map(|(k, _)| k.value()))
-                    .collect();
+                    .map(|r| r.map(|(k, _)| k.value()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Read, e))?;
                 for k in old_b {
                     b_tbl
                         .remove(k)
@@ -880,6 +946,7 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
             let mut dirty_partitions = std::collections::HashSet::<String>::new();
             let mut deleted_partitions = std::collections::HashSet::<String>::new();
             let mut dirty_offsets = std::collections::HashSet::<String>::new();
+            let mut deleted_offsets = std::collections::HashSet::<String>::new();
             let mut dirty_brokers = std::collections::HashSet::<i32>::new();
             let mut all_partitions_dirty = false;
 
@@ -932,6 +999,17 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                         deleted_partitions.insert(k.clone());
                                     }
                                 }
+                                let topic_mid = format!(":{topic}:");
+                                for k in g.consumer_offsets.keys() {
+                                    if k.contains(&topic_mid)
+                                        && k.rsplit_once(':')
+                                            .and_then(|(p, _)| p.split_once(':'))
+                                            .is_some_and(|(_, t)| t == topic)
+                                    {
+                                        dirty_offsets.remove(k);
+                                        deleted_offsets.insert(k.clone());
+                                    }
+                                }
                             }
                             MetaCommand::AcquirePartitionLease { topic, partition } => {
                                 dirty_partitions.insert(MetaStateData::part_key(topic, *partition));
@@ -949,8 +1027,9 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                 partition,
                                 ..
                             } => {
-                                dirty_offsets
-                                    .insert(MetaStateData::offset_key(group_id, topic, *partition));
+                                let ok = MetaStateData::offset_key(group_id, topic, *partition);
+                                deleted_offsets.remove(&ok);
+                                dirty_offsets.insert(ok);
                             }
                             MetaCommand::PruneSegments { entries, .. } => {
                                 for e in entries {
@@ -1032,6 +1111,7 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                     partitions,
                     deleted_partitions: deleted_partitions.into_iter().collect(),
                     offsets,
+                    deleted_offsets: deleted_offsets.into_iter().collect(),
                     brokers,
                 },
             )
@@ -1148,7 +1228,7 @@ impl HeartbeatTracker {
 
     pub fn expired_brokers(&self, alive: &[BrokerInfo], lease_ttl: Duration) -> Vec<(i32, u64)> {
         let now = Instant::now();
-        let g = self.inner.read().unwrap();
+        let mut g = self.inner.write().unwrap();
         let mut expired = Vec::new();
         for b in alive {
             match g.get(&b.broker_id) {
@@ -1158,8 +1238,9 @@ impl HeartbeatTracker {
                     }
                 }
                 _ => {
-                    // Never seen since takeover -> treat as expired if already past grace.
-                    expired.push((b.broker_id, b.incarnation_id));
+                    // Newly registered or freshly reincarnated broker: start a full grace
+                    // window before it becomes eligible for reaping.
+                    g.insert(b.broker_id, (b.incarnation_id, now));
                 }
             }
         }
@@ -1324,6 +1405,7 @@ impl NetworkRaftMetaStore {
         advertised_port: i32,
         raft_addr: String,
     ) -> Result<()> {
+        let t_send = Instant::now();
         self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
             broker_id: self.broker_id,
             incarnation_id: self.incarnation_id,
@@ -1333,7 +1415,7 @@ impl NetworkRaftMetaStore {
             alive: true,
         }))
         .await?;
-        *self.local_lease_until.write().unwrap() = Instant::now() + self.local_lease_ttl;
+        *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
         Ok(())
     }
 
@@ -1348,9 +1430,9 @@ impl NetworkRaftMetaStore {
             .current_leader
             .ok_or_else(|| anyhow::anyhow!("no raft leader for heartbeat"))?;
         if leader == self.broker_id as NodeId {
-            self.raft
-                .ensure_linearizable()
+            tokio::time::timeout(Duration::from_secs(5), self.raft.ensure_linearizable())
                 .await
+                .map_err(|_| anyhow::anyhow!("linearizable check timed out after 5s"))?
                 .map_err(|e| anyhow::anyhow!("linearizable check failed: {e}"))?;
             self.heartbeats.record(self.broker_id, self.incarnation_id);
         } else {
@@ -1378,20 +1460,26 @@ impl NetworkRaftMetaStore {
         let store = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            let mut was_leader = false;
+            // Track leadership by Raft term (not bool) so losing and regaining leadership
+            // within a single tick ALWAYS resets the heartbeat grace window.
+            let mut leader_term: Option<u64> = None;
             loop {
                 ticker.tick().await;
                 if let Err(e) = store.send_heartbeat_once().await {
                     debug!(broker_id = store.broker_id, error = %e, "broker heartbeat failed");
                 }
-                let is_leader =
-                    store.raft.metrics().borrow().current_leader == Some(store.broker_id as NodeId);
-                if is_leader {
+                let (cur_leader, cur_term) = {
+                    let m = store.raft.metrics();
+                    let b = m.borrow();
+                    (b.current_leader, b.current_term)
+                };
+                let my_id = store.broker_id as NodeId;
+                if cur_leader == Some(my_id) {
                     let alive = store.sm.list_alive_brokers();
-                    if !was_leader {
-                        // Newly elected Raft leader waits a full lease_ttl before reaping.
+                    if leader_term != Some(cur_term) {
+                        // Newly elected Raft leader (or new term) waits a full lease_ttl before reaping.
                         store.heartbeats.reset_all_alive(&alive);
-                        was_leader = true;
+                        leader_term = Some(cur_term);
                         continue;
                     }
                     let expired = store
@@ -1401,13 +1489,24 @@ impl NetworkRaftMetaStore {
                         if dead_id == store.broker_id {
                             continue;
                         }
+                        // Re-verify we are still leader for the same term and propose locally
+                        // ONLY (never forward stale eviction decisions to a newly elected leader!).
+                        let (still_leader, still_term) = {
+                            let m = store.raft.metrics();
+                            let b = m.borrow();
+                            (b.current_leader == Some(my_id), b.current_term)
+                        };
+                        if !still_leader || still_term != cur_term {
+                            break;
+                        }
                         info!(
                             dead_broker_id = dead_id,
                             incarnation_id = inc,
                             "marking silent broker DEAD and reassigning partitions"
                         );
                         if let Err(e) = store
-                            .write_async(MetaCommand::MarkBrokerDead {
+                            .raft
+                            .client_write(MetaCommand::MarkBrokerDead {
                                 broker_id: dead_id,
                                 incarnation_id: inc,
                             })
@@ -1417,7 +1516,7 @@ impl NetworkRaftMetaStore {
                         }
                     }
                 } else {
-                    was_leader = false;
+                    leader_term = None;
                 }
             }
         });
@@ -2391,6 +2490,79 @@ mod tests {
         let _ = rafts[1].shutdown().await;
         let _ = raft4.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raft_persistent_deep_review_grace_and_schema_guards() -> Result<()> {
+        // 1. Newly registered broker MUST receive a full grace window in HeartbeatTracker
+        //    (never immediately reaped on the next tick).
+        let tracker = HeartbeatTracker::default();
+        let new_broker = BrokerInfo {
+            broker_id: 9,
+            incarnation_id: 1,
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: 9099,
+            raft_addr: String::new(),
+            alive: true,
+        };
+        let expired =
+            tracker.expired_brokers(std::slice::from_ref(&new_broker), Duration::from_secs(10));
+        assert!(
+            expired.is_empty(),
+            "newly registered broker must not be expired before its first grace window"
+        );
+
+        // 2. S3 restore MUST reject unsupported future schema_version and MUST NOT write
+        //    invalid empty KEY_SNAP_META on valid restore.
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let future_data = MetaStateData {
+            schema_version: crate::raft_meta::META_SCHEMA_VERSION + 99,
+            ..Default::default()
+        };
+        store
+            .put(
+                &object_store::path::Path::from("backups/future.json"),
+                object_store::PutPayload::from(serde_json::to_vec(&future_data)?),
+            )
+            .await?;
+        let dir = std::env::temp_dir().join(format!("borges-rp-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let future_err = RedbRaftStateMachine::restore_from_object_store(
+            &store,
+            "backups/future.json",
+            dir.join("future.redb"),
+        )
+        .await;
+        assert!(
+            future_err.is_err(),
+            "restore must reject backup with unsupported future schema_version"
+        );
+
+        let valid_data = MetaStateData {
+            schema_version: crate::raft_meta::META_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        store
+            .put(
+                &object_store::path::Path::from("backups/valid.json"),
+                object_store::PutPayload::from(serde_json::to_vec(&valid_data)?),
+            )
+            .await?;
+        let mut restored = RedbRaftStateMachine::restore_from_object_store(
+            &store,
+            "backups/valid.json",
+            dir.join("valid.redb"),
+        )
+        .await?;
+        // Calling get_current_snapshot MUST return Ok(None) (not a JSON parse StorageError!).
+        assert!(
+            restored.get_current_snapshot().await?.is_none(),
+            "restored DB without snapshot file must have clean empty KEY_SNAP_META"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
