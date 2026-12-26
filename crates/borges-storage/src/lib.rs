@@ -435,12 +435,24 @@ impl PartitionHandle {
         self.hwm_rx.clone()
     }
 
-    pub async fn produce(&self, raw_records: Bytes) -> Result<ProduceResult> {
+    /// Enqueues a Produce batch into this partition's FIFO actor mailbox without waiting
+    /// for WAL durability. Callers that invoke `enqueue_produce` in connection arrival order
+    /// preserve strict per-partition ordering while allowing WAL/S3 group-commit coalescing
+    /// across pipelined in-flight requests.
+    pub async fn enqueue_produce(
+        &self,
+        raw_records: Bytes,
+    ) -> Result<oneshot::Receiver<Result<ProduceResult>>> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(PartitionCmd::Produce { raw_records, reply })
             .await
             .map_err(|_| anyhow::anyhow!("partition actor closed"))?;
+        Ok(rx)
+    }
+
+    pub async fn produce(&self, raw_records: Bytes) -> Result<ProduceResult> {
+        let rx = self.enqueue_produce(raw_records).await?;
         rx.await
             .map_err(|_| anyhow::anyhow!("partition actor dropped reply"))?
     }

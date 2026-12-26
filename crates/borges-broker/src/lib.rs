@@ -243,9 +243,11 @@ where
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     let mut coalesced = BytesMut::with_capacity(64 * 1024);
     let mut in_flight = FuturesOrdered::new();
-    // Strict FIFO execution barrier for stateful requests on a single TCP connection:
-    // preserves Kafka's per-connection request ordering under `max.in.flight > 1`
-    // while keeping TCP frame reading pipelined.
+    // Tracks whether `in_flight` currently holds pipelined Produce completions or
+    // non-Produce stateful requests so cross-API causal order (CreateTopics->Produce,
+    // Produce->Fetch/OffsetCommit/DeleteTopics) is preserved without blocking
+    // consecutive pipelined Produce batches from coalescing into WAL group commits.
+    let mut in_flight_produces: usize = 0;
     let mut prev_stateful_done: Option<tokio::sync::oneshot::Receiver<()>> = None;
     let mut eof = false;
     let mut authenticated = sasl_auth.is_none();
@@ -270,11 +272,13 @@ where
                         // Drain any earlier pipelined pre-auth responses (e.g. ApiVersions)
                         // before writing the SASL response to preserve strict FIFO order.
                         while let Some(res) = in_flight.next().await {
-                            let bytes: Bytes = res?;
+                            let (bytes, _): (Bytes, bool) = res?;
                             if !bytes.is_empty() {
                                 writer.write_all(&bytes).await?;
                             }
                         }
+                        in_flight_produces = 0;
+                        prev_stateful_done = None;
                         let req =
                             SaslHandshakeRequest::decode(&mut frame, header.request_api_version)?;
                         let code = if req.mechanism.as_str() == "PLAIN" {
@@ -295,11 +299,13 @@ where
                     }
                     ApiKey::SaslAuthenticate => {
                         while let Some(res) = in_flight.next().await {
-                            let bytes: Bytes = res?;
+                            let (bytes, _): (Bytes, bool) = res?;
                             if !bytes.is_empty() {
                                 writer.write_all(&bytes).await?;
                             }
                         }
+                        in_flight_produces = 0;
+                        prev_stateful_done = None;
                         let req = SaslAuthenticateRequest::decode(
                             &mut frame,
                             header.request_api_version,
@@ -342,10 +348,56 @@ where
                     }
                 }
             }
+            if api_key == ApiKey::Produce {
+                // If an earlier non-Produce stateful request (e.g. CreateTopics) is still
+                // running on this connection, wait for it before enqueuing Produce so
+                // CreateTopics -> Produce ordering is preserved.
+                if let Some(prev) = prev_stateful_done.take() {
+                    let _ = prev.await;
+                }
+                let started = std::time::Instant::now();
+                let body_len = frame.len() as u64;
+                let pending = enqueue_produce_request(
+                    header.request_api_version,
+                    header.correlation_id,
+                    &mut frame,
+                    &storage,
+                    cluster.as_deref(),
+                    sasl_auth.as_ref(),
+                    principal.as_deref(),
+                )
+                .await?;
+                let met = Arc::clone(&metrics);
+                in_flight_produces += 1;
+                in_flight.push_back(futures::future::Either::Left(async move {
+                    let res = finish_produce_request(pending).await;
+                    met.produce_latency.observe(started.elapsed());
+                    met.produce_requests_total.fetch_add(1, Ordering::Relaxed);
+                    met.produce_bytes_total
+                        .fetch_add(body_len, Ordering::Relaxed);
+                    if res.is_err() {
+                        met.produce_errors_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    res.map(|b| (b, true))
+                }));
+                continue;
+            }
+            // If pipelined Produce requests are in flight and a non-Produce request arrives
+            // on the same connection (e.g. Fetch/ListOffsets/OffsetCommit/DeleteTopics),
+            // drain those Produce completions first to preserve read-your-own-writes and
+            // cross-API causal order with zero overhead on pure Producer/Consumer sockets.
+            if in_flight_produces > 0 {
+                while let Some(res) = in_flight.next().await {
+                    let (bytes, _) = res?;
+                    if !bytes.is_empty() {
+                        writer.write_all(&bytes).await?;
+                    }
+                }
+                in_flight_produces = 0;
+            }
             let is_stateful = matches!(
                 api_key,
-                ApiKey::Produce
-                    | ApiKey::OffsetCommit
+                ApiKey::OffsetCommit
                     | ApiKey::JoinGroup
                     | ApiKey::SyncGroup
                     | ApiKey::LeaveGroup
@@ -369,7 +421,7 @@ where
             let met = Arc::clone(&metrics);
             let sa = sasl_auth.clone();
             let pr = principal.clone();
-            in_flight.push_back(async move {
+            in_flight.push_back(futures::future::Either::Right(async move {
                 if let Some(prev) = wait_prev {
                     let _ = prev.await;
                 }
@@ -391,8 +443,8 @@ where
                 if let Some(tx) = signal_done {
                     let _ = tx.send(());
                 }
-                res
-            });
+                res.map(|b| (b, false))
+            }));
         }
 
         if eof && in_flight.is_empty() {
@@ -403,15 +455,26 @@ where
             biased;
 
             Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                let first = res?;
+                let (first, first_is_produce) = res?;
+                if first_is_produce {
+                    in_flight_produces -= 1;
+                }
                 // Coalesce any additional already-completed FIFO responses into a single
                 // TCP write syscall; skip empty responses (e.g. `Produce(acks=0)`).
                 if let Some(Some(second_res)) = in_flight.next().now_or_never() {
+                    let (second, second_is_produce) = second_res?;
+                    if second_is_produce {
+                        in_flight_produces -= 1;
+                    }
                     coalesced.clear();
                     coalesced.extend_from_slice(&first);
-                    coalesced.extend_from_slice(&second_res?);
+                    coalesced.extend_from_slice(&second);
                     while let Some(Some(next_res)) = in_flight.next().now_or_never() {
-                        coalesced.extend_from_slice(&next_res?);
+                        let (next_bytes, next_is_produce) = next_res?;
+                        if next_is_produce {
+                            in_flight_produces -= 1;
+                        }
+                        coalesced.extend_from_slice(&next_bytes);
                     }
                     if !coalesced.is_empty() {
                         writer.write_all(&coalesced).await?;
@@ -550,6 +613,136 @@ fn produce_error_code(e: &anyhow::Error) -> i16 {
     } else {
         -1 // UNKNOWN_SERVER_ERROR
     }
+}
+
+enum PendingPartProduce {
+    Immediate(PartitionProduceResponse),
+    Queued {
+        topic: String,
+        partition: i32,
+        rx: tokio::sync::oneshot::Receiver<Result<borges_storage::ProduceResult>>,
+    },
+}
+
+struct PendingProduce {
+    api_version: i16,
+    correlation_id: i32,
+    acks: i16,
+    topics: Vec<(String, Vec<PendingPartProduce>)>,
+}
+
+async fn enqueue_produce_request(
+    api_version: i16,
+    correlation_id: i32,
+    body: &mut Bytes,
+    storage: &StorageManager,
+    cluster: Option<&dyn ClusterMeta>,
+    sasl_auth: Option<&SaslPlainAuth>,
+    principal: Option<&str>,
+) -> Result<PendingProduce> {
+    let req = ProduceRequest::decode(body, api_version)?;
+    let mut topics = Vec::with_capacity(req.topic_data.len());
+    for topic in req.topic_data {
+        let topic_name = topic.name.to_string();
+        let can_write = sasl_auth.is_none_or(|a| a.can_write(principal, &topic_name));
+        let mut parts = Vec::with_capacity(topic.partition_data.len());
+        for part in topic.partition_data {
+            let pid = part.index;
+            let raw = part.records.unwrap_or_default();
+            if !can_write {
+                parts.push(PendingPartProduce::Immediate(
+                    PartitionProduceResponse::default()
+                        .with_index(pid)
+                        .with_error_code(29), // TOPIC_AUTHORIZATION_FAILED
+                ));
+            } else if !is_partition_leader(cluster, &topic_name, pid) {
+                parts.push(PendingPartProduce::Immediate(
+                    PartitionProduceResponse::default()
+                        .with_index(pid)
+                        .with_error_code(6), // NOT_LEADER_OR_FOLLOWER
+                ));
+            } else {
+                match storage.get_or_create_partition(&topic_name, pid).await {
+                    Some(handle) => match handle.enqueue_produce(raw).await {
+                        Ok(rx) => parts.push(PendingPartProduce::Queued {
+                            topic: topic_name.clone(),
+                            partition: pid,
+                            rx,
+                        }),
+                        Err(e) => {
+                            let code = produce_error_code(&e);
+                            error!(topic = %topic_name, partition = pid, code, error = %e, "produce enqueue failed");
+                            parts.push(PendingPartProduce::Immediate(
+                                PartitionProduceResponse::default()
+                                    .with_index(pid)
+                                    .with_error_code(code),
+                            ));
+                        }
+                    },
+                    None => parts.push(PendingPartProduce::Immediate(
+                        PartitionProduceResponse::default()
+                            .with_index(pid)
+                            .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
+                    )),
+                }
+            }
+        }
+        topics.push((topic_name, parts));
+    }
+    Ok(PendingProduce {
+        api_version,
+        correlation_id,
+        acks: req.acks,
+        topics,
+    })
+}
+
+async fn finish_produce_request(pending: PendingProduce) -> Result<Bytes> {
+    let mut topic_resps = Vec::with_capacity(pending.topics.len());
+    for (topic_name, parts) in pending.topics {
+        let mut part_resps = Vec::with_capacity(parts.len());
+        for part in parts {
+            let resp = match part {
+                PendingPartProduce::Immediate(r) => r,
+                PendingPartProduce::Queued {
+                    topic,
+                    partition,
+                    rx,
+                } => match rx.await {
+                    Ok(Ok(res)) => PartitionProduceResponse::default()
+                        .with_index(partition)
+                        .with_error_code(0)
+                        .with_base_offset(res.base_offset),
+                    Ok(Err(e)) => {
+                        let code = produce_error_code(&e);
+                        error!(topic = %topic, partition, code, error = %e, "produce failed");
+                        PartitionProduceResponse::default()
+                            .with_index(partition)
+                            .with_error_code(code)
+                    }
+                    Err(_) => PartitionProduceResponse::default()
+                        .with_index(partition)
+                        .with_error_code(-1),
+                },
+            };
+            part_resps.push(resp);
+        }
+        topic_resps.push(
+            TopicProduceResponse::default()
+                .with_name(TopicName(StrBytes::from_string(topic_name)))
+                .with_partition_responses(part_resps),
+        );
+    }
+    if pending.acks == 0 {
+        // Kafka wire protocol: `acks=0` MUST NOT emit a response frame on the wire.
+        return Ok(Bytes::new());
+    }
+    let resp = ProduceResponse::default().with_responses(topic_resps);
+    Ok(encode_response(
+        pending.correlation_id,
+        pending.api_version,
+        &resp,
+    )?)
 }
 
 /// Checks whether this broker is currently the valid Rendezvous coordinator for `group_id`.
@@ -1076,102 +1269,17 @@ async fn dispatch_request(
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Produce => {
-            let req = ProduceRequest::decode(body, api_version)?;
-            let single_partition =
-                req.topic_data.len() == 1 && req.topic_data[0].partition_data.len() == 1;
-            let mut topic_resps = Vec::with_capacity(req.topic_data.len());
-            if single_partition {
-                let topic = req.topic_data.into_iter().next().unwrap();
-                let topic_name = topic.name.to_string();
-                let part = topic.partition_data.into_iter().next().unwrap();
-                let pid = part.index;
-                let raw = part.records.unwrap_or_default();
-                let part_resp = if !sasl_auth.is_none_or(|a| a.can_write(principal, &topic_name)) {
-                    PartitionProduceResponse::default()
-                        .with_index(pid)
-                        .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
-                } else if !is_partition_leader(cluster, &topic_name, pid) {
-                    PartitionProduceResponse::default()
-                        .with_index(pid)
-                        .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
-                } else {
-                    match storage.get_or_create_partition(&topic_name, pid).await {
-                        Some(handle) => match handle.produce(raw).await {
-                            Ok(res) => PartitionProduceResponse::default()
-                                .with_index(pid)
-                                .with_error_code(0)
-                                .with_base_offset(res.base_offset),
-                            Err(e) => {
-                                let code = produce_error_code(&e);
-                                error!(topic = %topic_name, partition = pid, error = %e, code, "produce failed");
-                                PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(code)
-                            }
-                        },
-                        None => PartitionProduceResponse::default()
-                            .with_index(pid)
-                            .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
-                    }
-                };
-                topic_resps.push(
-                    TopicProduceResponse::default()
-                        .with_name(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partition_responses(vec![part_resp]),
-                );
-            } else {
-                // Multi-partition fan-out: execute all partition produces concurrently
-                // across WAL shards instead of serializing 1 partition at a time.
-                let topic_futs = req.topic_data.into_iter().map(|topic| async move {
-                    let topic_name = topic.name.to_string();
-                    let part_futs = topic.partition_data.into_iter().map(|part| {
-                        let tname = topic_name.as_str();
-                        async move {
-                            let pid = part.index;
-                            let raw = part.records.unwrap_or_default();
-                            if !sasl_auth.is_none_or(|a| a.can_write(principal, tname)) {
-                                return PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(29); // TOPIC_AUTHORIZATION_FAILED
-                            }
-                            if !is_partition_leader(cluster, tname, pid) {
-                                return PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(6); // NOT_LEADER_OR_FOLLOWER
-                            }
-                            match storage.get_or_create_partition(tname, pid).await {
-                                Some(handle) => match handle.produce(raw).await {
-                                    Ok(res) => PartitionProduceResponse::default()
-                                        .with_index(pid)
-                                        .with_error_code(0)
-                                        .with_base_offset(res.base_offset),
-                                    Err(e) => {
-                                        let code = produce_error_code(&e);
-                                        error!(topic = %tname, partition = pid, code, error = %e, "produce failed");
-                                        PartitionProduceResponse::default()
-                                            .with_index(pid)
-                                            .with_error_code(code)
-                                    }
-                                },
-                                None => PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(3),
-                            }
-                        }
-                    });
-                    let part_resps = futures::future::join_all(part_futs).await;
-                    TopicProduceResponse::default()
-                        .with_name(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partition_responses(part_resps)
-                });
-                topic_resps = futures::future::join_all(topic_futs).await;
-            }
-            if req.acks == 0 {
-                // Kafka wire protocol: `acks=0` MUST NOT emit a response frame on the wire.
-                return Ok(Bytes::new());
-            }
-            let resp = ProduceResponse::default().with_responses(topic_resps);
-            Ok(encode_response(correlation_id, api_version, &resp)?)
+            let pending = enqueue_produce_request(
+                api_version,
+                correlation_id,
+                body,
+                storage,
+                cluster,
+                sasl_auth,
+                principal,
+            )
+            .await?;
+            finish_produce_request(pending).await
         }
         ApiKey::Fetch => {
             const MAX_SERVER_FETCH_BYTES: usize = 64 * 1024 * 1024;
