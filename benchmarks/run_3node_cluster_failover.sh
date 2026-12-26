@@ -47,15 +47,15 @@ PEERS="1=127.0.0.1:19101,2=127.0.0.1:19102,3=127.0.0.1:19103"
 TOKEN="cluster-e2e-secret"
 
 "$BIN" serve --broker-id 1 --listen 127.0.0.1:19091 --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
   --raft-listen 127.0.0.1:19101 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
 B1=$!
 "$BIN" serve --broker-id 2 --listen 127.0.0.1:19092 --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
   --raft-listen 127.0.0.1:19102 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
 B2=$!
 "$BIN" serve --broker-id 3 --listen 127.0.0.1:19093 --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
   --raft-listen 127.0.0.1:19103 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 
@@ -68,18 +68,54 @@ echo "=== All 3 Borges brokers online ==="
 echo "=== Initial 6-partition leader distribution (before failover) ==="
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19091 --describe --topic cluster-e2e
 
-echo "=== Producing 30,000 records across 3 brokers via official Kafka 4.x Java Producer ==="
-"$KAFKA_BIN/kafka-producer-perf-test.sh" --topic cluster-e2e --num-records 30000 --record-size 256 --throughput -1 \
-  --producer-props bootstrap.servers=127.0.0.1:19091,127.0.0.1:19092,127.0.0.1:19093 acks=all enable.idempotence=true compression.type=zstd 2>/dev/null | tail -n 1
+echo "=== Producing 600 verifiable records across 3 brokers with mid-stream SIGKILL of Broker #3 ==="
+"$KAFKA_BIN/kafka-verifiable-producer.sh" \
+  --bootstrap-server 127.0.0.1:19091,127.0.0.1:19092,127.0.0.1:19093 \
+  --topic cluster-e2e --max-messages 600 --throughput 120 \
+  >"$WORK/producer.jsonl" 2>"$WORK/producer.err" &
+PRODPID=$!
 
-sleep 1.5
-echo "=== SIGKILL Broker #3 (hard node failure!) ==="
+for _ in $(seq 1 100); do
+  [[ -f "$WORK/producer.jsonl" ]] && [[ "$(grep -c '"name":"producer_send_success"' "$WORK/producer.jsonl" || true)" -ge 50 ]] && break
+  sleep 0.1
+done
+kill -0 "$B3" 2>/dev/null || { echo "ERROR: B3 died prematurely!" >&2; exit 1; }
+echo "=== SIGKILL Broker #3 mid-stream (hard node failure!) ==="
 kill -9 "$B3"; wait "$B3" 2>/dev/null || true; B3=""
 
-echo "=== Waiting 7s for Raft heartbeat reaper to reassign Broker #3 partitions ==="
-sleep 7
-echo "=== Post-failover 6-partition leader distribution (Broker #3 must be gone!) ==="
-"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19091 --describe --topic cluster-e2e
+wait "$PRODPID"
 
-echo "=== Consuming all 30,000 records from surviving 2 brokers + S3 via official Kafka 4.x Java Consumer ==="
-"$KAFKA_BIN/kafka-consumer-perf-test.sh" --bootstrap-server 127.0.0.1:19091,127.0.0.1:19092 --topic cluster-e2e --messages 30000 --timeout 15000 2>/dev/null
+echo "=== Waiting for Raft heartbeat reaper to reassign Broker #3 partitions ==="
+POST_DESC=""
+for _ in $(seq 1 100); do
+  POST_DESC="$("$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19091 --describe --topic cluster-e2e)"
+  if ! echo "$POST_DESC" | grep -qE "Leader: (3|-1|none)"; then
+    break
+  fi
+  sleep 0.2
+done
+echo "$POST_DESC"
+if echo "$POST_DESC" | grep -qE "Leader: (3|-1|none)"; then
+  echo "ERROR: Broker #3 or leaderless partition still present after failover!" >&2
+  exit 1
+fi
+SURVIVING_PARTS="$(echo "$POST_DESC" | grep -cE "Leader: [12]\b" || true)"
+if [[ "$SURVIVING_PARTS" -ne 6 ]]; then
+  echo "ERROR: expected all 6 partitions led by Brokers 1/2, got $SURVIVING_PARTS" >&2
+  exit 1
+fi
+
+echo "=== Consuming all 600 records from surviving 2 brokers + S3 and running exact Oracle ==="
+"$KAFKA_BIN/kafka-console-consumer.sh" \
+  --bootstrap-server 127.0.0.1:19091,127.0.0.1:19092 \
+  --topic cluster-e2e --from-beginning \
+  --formatter-property print.partition=true --formatter-property print.offset=true \
+  --timeout-ms 12000 \
+  >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
+
+python3 -O benchmarks/verify_history.py \
+  --producer "$WORK/producer.jsonl" \
+  --consumed "$WORK/consumed.tsv" \
+  --min-acked 550 \
+  --allow-indeterminate
+echo "=== 3-NODE CLUSTER FAILOVER E2E PASSED (exact 3-state oracle) ==="
