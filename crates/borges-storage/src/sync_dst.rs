@@ -84,6 +84,9 @@ struct OrderedHistoryOracle {
     writes: BTreeMap<u64, OracleWrite>,
     /// Offsets that have been legitimately pruned by compaction (`partition -> up_to_offset`).
     pruned_up_to: BTreeMap<i32, i64>,
+    /// Record IDs that have already been observed in a live segment (monotonic visibility:
+    /// an Uncertain write that was once observed MUST NOT vanish before being pruned!).
+    ever_observed: BTreeSet<u64>,
 }
 
 impl OrderedHistoryOracle {
@@ -97,10 +100,17 @@ impl OrderedHistoryOracle {
         self.writes
             .entry(record_id)
             .and_modify(|w| {
-                // Upgrade Uncertain -> Acked on successful retry; never downgrade Acked.
+                // Upgrade Uncertain -> Acked on successful retry; never downgrade Acked
+                // and verify partition/offset identity did not drift!
                 if w.outcome != WriteOutcome::Acked && outcome == WriteOutcome::Acked {
+                    assert_eq!(
+                        (w.partition, w.assigned_offset),
+                        (partition, assigned_offset),
+                        "oracle write {record_id} drifted from ({}, {}) to ({partition}, {assigned_offset})",
+                        w.partition,
+                        w.assigned_offset
+                    );
                     w.outcome = WriteOutcome::Acked;
-                    w.assigned_offset = assigned_offset;
                 }
             })
             .or_insert(OracleWrite {
@@ -122,7 +132,7 @@ impl OrderedHistoryOracle {
     ///   4. Every unpruned `Acked` write is present and readable in S3 at its exact offset.
     ///   5. Every `Uncertain` write appears 0 or 1 times (never duplicated!).
     fn verify(
-        &self,
+        &mut self,
         meta: &MetaStateData,
         s3_payloads: &BTreeMap<String, BTreeMap<(i32, i64), u64>>,
     ) -> Result<(), String> {
@@ -155,6 +165,14 @@ impl OrderedHistoryOracle {
                     ));
                 }
                 prev_end = Some(seg.next_offset);
+
+                // Live segment object MUST NOT also be scheduled for GC deletion.
+                if meta.pending_gc_objects.contains_key(&seg.object_key) {
+                    return Err(format!(
+                        "GC REFCOUNT VIOLATION: live segment on {pk} references pending-GC object {}",
+                        seg.object_key
+                    ));
+                }
 
                 // GC safety + S3 readability check: the physical S3 object MUST exist!
                 let obj = s3_payloads.get(&seg.object_key).ok_or_else(|| {
@@ -241,6 +259,12 @@ impl OrderedHistoryOracle {
                                 w.assigned_offset
                             ));
                         }
+                        self.ever_observed.insert(rec_id);
+                    } else if !is_pruned && self.ever_observed.contains(&rec_id) {
+                        return Err(format!(
+                            "MONOTONIC VISIBILITY VIOLATION: previously observed Uncertain record {rec_id} (p={}, off={}) vanished before prune",
+                            w.partition, w.assigned_offset
+                        ));
                     }
                 }
                 WriteOutcome::Rejected => {
@@ -369,7 +393,11 @@ impl SwarmProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 enum SimAction {
     /// Produce & flush a single-partition or 2-partition shared Streamset from current leader(s).
-    FlushStreamset { shared: bool, lose_reply: bool },
+    FlushStreamset {
+        shared: bool,
+        partition: i32,
+        lose_reply: bool,
+    },
     /// Simulate a zombie broker submitting a stale-epoch commit built from an older local view.
     ZombieStaleCommit { partition: i32 },
     /// Retry the oldest Uncertain Commit (may hit `recent_commit_ids` OR post-eviction dedup!).
@@ -460,8 +488,13 @@ fn generate_action_trace(seed: u64, steps: usize, profile: SwarmProfile) -> Vec<
         let roll = rng.gen_range(100);
         let action = if roll < 30 {
             let shared = rng.chance(55);
+            let partition = rng.gen_range(2) as i32;
             let lose_reply = profile.enable_lost_reply && rng.chance(35);
-            SimAction::FlushStreamset { shared, lose_reply }
+            SimAction::FlushStreamset {
+                shared,
+                partition,
+                lose_reply,
+            }
         } else if roll < 42 && profile.enable_lost_reply {
             SimAction::RetryOldestUncertain
         } else if roll < 52 && profile.enable_stale_broker {
@@ -496,6 +529,7 @@ fn generate_action_trace(seed: u64, steps: usize, profile: SwarmProfile) -> Vec<
         } else {
             SimAction::FlushStreamset {
                 shared: false,
+                partition: rng.gen_range(2) as i32,
                 lose_reply: false,
             }
         };
@@ -546,12 +580,12 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
     while let Some(Reverse((ev_time, _seq, SimEvent::RunAction(idx)))) = queue.pop() {
         virtual_time_ms = virtual_time_ms.max(ev_time);
         match &actions[idx] {
-            SimAction::FlushStreamset { shared, lose_reply } => {
-                let parts: Vec<i32> = if *shared {
-                    vec![0, 1]
-                } else {
-                    vec![(idx % 2) as i32]
-                };
+            SimAction::FlushStreamset {
+                shared,
+                partition,
+                lose_reply,
+            } => {
+                let parts: Vec<i32> = if *shared { vec![0, 1] } else { vec![*partition] };
                 let obj_key = format!("streamsets/sim-{next_obj_id:06}.bst");
                 let commit_id = format!("cid-{next_obj_id}");
                 next_obj_id += 1;
@@ -1138,11 +1172,11 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
     }
 
     // 0. Valid control MUST pass.
-    let (meta, s3, oracle) = base_state();
+    let (meta, s3, mut oracle) = base_state();
     oracle.verify(&meta, &s3).expect("valid baseline must pass");
 
     // 1. Acked record lost (GC deleted live object).
-    let (meta, mut s3, oracle) = base_state();
+    let (meta, mut s3, mut oracle) = base_state();
     s3.remove("streamsets/seg-0.bst");
     let err = oracle.verify(&meta, &s3).unwrap_err();
     assert!(
@@ -1151,7 +1185,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
     );
 
     // 2. Duplicate record appearing at two offsets.
-    let (meta, mut s3, oracle) = base_state();
+    let (meta, mut s3, mut oracle) = base_state();
     s3.get_mut("streamsets/seg-0.bst")
         .unwrap()
         .insert((0, 1), 100);
@@ -1162,7 +1196,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
     );
 
     // 3. Reordered records `[100, 101] -> [101, 100]`.
-    let (meta, mut s3, oracle) = base_state();
+    let (meta, mut s3, mut oracle) = base_state();
     let obj = s3.get_mut("streamsets/seg-0.bst").unwrap();
     obj.insert((0, 0), 101);
     obj.insert((0, 1), 100);
@@ -1173,7 +1207,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
     );
 
     // 4. Phantom record never issued by any client.
-    let (mut meta, mut s3, oracle) = base_state();
+    let (mut meta, mut s3, mut oracle) = base_state();
     let p0_key = MetaStateData::part_key("sim-topic", 0);
     meta.partitions.get_mut(&p0_key).unwrap().segments[0].next_offset = 3;
     meta.partitions.get_mut(&p0_key).unwrap().next_offset = 3;
@@ -1187,7 +1221,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
     );
 
     // 5. Non-contiguous segment offset gap `[0..2)` followed by `[3..4)`.
-    let (mut meta, mut s3, oracle) = base_state();
+    let (mut meta, mut s3, mut oracle) = base_state();
     let p0_key = MetaStateData::part_key("sim-topic", 0);
     meta.partitions
         .get_mut(&p0_key)
