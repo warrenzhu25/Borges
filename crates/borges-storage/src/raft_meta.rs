@@ -1,7 +1,7 @@
 //! Distributed `openraft`-backed `MetaStore` with leader election, quorum log
 //! replication, and monotonic `lease_epoch` fencing across Raft nodes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(test)]
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
@@ -14,7 +14,7 @@ use crate::meta::{PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentEnt
 pub type NodeId = u64;
 
 /// Registered broker descriptor replicated through Raft metadata consensus.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BrokerInfo {
     pub broker_id: i32,
     pub incarnation_id: u64,
@@ -169,7 +169,7 @@ const MAX_PRODUCER_STATES_PER_PARTITION: usize = 4096;
 /// Raft log bookkeeping (`last_applied`, `last_membership`). Used for collision-free
 /// BFS visited sets and canonical digest computation.
 #[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CanonicalMetaState {
     pub(crate) next_streamset_id: u64,
     pub(crate) next_topic_id: u64,
@@ -275,7 +275,7 @@ impl MetaStateData {
 
     #[cfg(debug_assertions)]
     fn debug_assert_invariants(&self) {
-        let mut live_keys = std::collections::HashSet::<&str>::new();
+        let mut live_keys = BTreeSet::<&str>::new();
         for (pk, meta) in &self.partitions {
             let mut prev_end: Option<i64> = None;
             for seg in &meta.segments {

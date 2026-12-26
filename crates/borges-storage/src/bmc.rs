@@ -11,7 +11,7 @@
 //!   - Validated by a 5-defect Mutation Self-Test ensuring every injected protocol bug
 //!     is caught with a concrete minimal counterexample trace.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::meta::{ProducerSeqState, PruneSegmentEntry, SegmentEntry};
 use crate::raft_meta::{
@@ -48,7 +48,7 @@ struct PendingProposal {
     seq: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CommitBmcState {
     meta_key: CanonicalMetaState,
     s3_objects: BTreeSet<String>,
@@ -271,7 +271,7 @@ fn run_commit_fencing_eviction_bmc(
         oracle_committed: BTreeMap::new(),
     };
 
-    let mut visited: HashSet<CommitBmcState> = HashSet::new();
+    let mut visited: BTreeSet<CommitBmcState> = BTreeSet::new();
     let mut queue: VecDeque<(CommitBmcNode, Vec<String>)> = VecDeque::new();
     visited.insert(init.key());
     queue.push_back((init, Vec::new()));
@@ -501,7 +501,7 @@ fn run_commit_fencing_eviction_bmc(
     Ok(stats)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct GcBmcState {
     meta_key: CanonicalMetaState,
     s3_objects: BTreeSet<String>,
@@ -618,7 +618,7 @@ fn run_shared_streamset_gc_bmc(
         clock_ms: 0,
     };
 
-    let mut visited: HashSet<GcBmcState> = HashSet::new();
+    let mut visited: BTreeSet<GcBmcState> = BTreeSet::new();
     let mut queue: VecDeque<(GcBmcNode, Vec<String>)> = VecDeque::new();
     visited.insert(init.key());
     queue.push_back((init, Vec::new()));

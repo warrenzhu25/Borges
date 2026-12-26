@@ -25,7 +25,7 @@ pub enum MetaError {
 
 /// Points to a contiguous range of Kafka `RecordBatch`es inside an immutable
 /// multi-partition Streamset object in object storage.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SegmentEntry {
     pub base_offset: i64,
     pub next_offset: i64,
@@ -39,7 +39,7 @@ pub struct SegmentEntry {
 
 /// Persisted per-producer sequence state for Kafka idempotent producer deduplication
 /// (`(producer_id, producer_epoch, partition) -> last_sequence`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProducerSeqState {
     pub producer_epoch: i16,
     pub last_sequence: i32,
@@ -48,7 +48,7 @@ pub struct ProducerSeqState {
 
 /// Durable per-topic configuration persisted in Raft `MetaStateData` and exposed
 /// authoritatively via Kafka `DescribeConfigs` / `IncrementalAlterConfigs`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TopicConfig {
     /// Time-based retention in milliseconds (`-1` = infinite). Default: 7 days.
     pub retention_ms: i64,
@@ -93,7 +93,7 @@ impl TopicConfig {
 }
 
 /// Durable metadata for a single partition.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartitionMeta {
     #[serde(default)]
     pub topic_id: u64,

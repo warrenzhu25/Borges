@@ -1,8 +1,17 @@
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "use BTreeMap in deterministic FSM and Sync DST modules" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet in deterministic FSM and Sync DST modules" },
+    { path = "std::collections::hash_map::RandomState", reason = "avoid randomized hashing in deterministic FSM and Sync DST modules" },
 ]
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+    { path = "std::time::SystemTime::elapsed", reason = "use explicit virtual_time_ms instead of reading wall clock via elapsed()" },
     { path = "std::time::Instant::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+    { path = "std::time::Instant::elapsed", reason = "use explicit virtual_time_ms instead of reading monotonic clock via elapsed()" },
     { path = "tokio::time::Instant::now", reason = "use explicit virtual_time_ms in deterministic FSM and Sync DST modules" },
+    { path = "tokio::time::Instant::elapsed", reason = "use explicit virtual_time_ms instead of reading monotonic clock via elapsed()" },
+    { path = "std::thread::sleep", reason = "never sleep on real time inside deterministic FSM and Sync DST modules" },
+    { path = "rand::thread_rng", reason = "use seeded PRNG in deterministic FSM and Sync DST modules" },
+    { path = "rand::rng", reason = "use seeded PRNG in deterministic FSM and Sync DST modules" },
+    { path = "rand::random", reason = "use seeded PRNG in deterministic FSM and Sync DST modules" },
 ]

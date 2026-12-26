@@ -13,6 +13,7 @@ jobs:
   rust-ci:
     name: Format, Clippy, and Workspace Tests (White-Box Invariants)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Static shell & script invariants (1s fast fail)
@@ -23,24 +24,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy (-D warnings)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (-D warnings, --all-features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Run all workspace tests (debug_assertions invariants + DST + openraft Suite)
         run: |
-          cargo test --workspace | tee /tmp/cargo_test.log
-          for suite in bmc:: sync_dst:: dst:: wal_ layer2b_protocol_admin_acl; do
-            cnt="$(grep -c "test .*${suite}.* \.\.\. ok" /tmp/cargo_test.log || true)"
-            echo "Positive evidence: suite '${suite}' passed=${cnt}"
-            test "$cnt" -ge 1 || { echo "ERROR: critical test suite '${suite}' ran 0 tests!" >&2; exit 1; }
+          cargo test --workspace --all-features | tee /tmp/cargo_test.log
+          # Use anchored prefixes so `dst::` can never be falsely satisfied by `sync_dst::`.
+          declare -A MIN_COUNTS=(
+            ["^test bmc::"]=5
+            ["^test sync_dst::"]=4
+            ["^test dst::"]=10
+            ["^test tests::wal_"]=3
+            ["^test tests::layer2b_protocol_admin_acl"]=1
+          )
+          for pattern in "${!MIN_COUNTS[@]}"; do
+            min="${MIN_COUNTS[$pattern]}"
+            cnt="$(grep -cE "${pattern}.* \.\.\. ok$" /tmp/cargo_test.log || true)"
+            echo "Positive evidence: pattern '${pattern}' passed=${cnt} (min=${min})"
+            test "$cnt" -ge "$min" || { echo "ERROR: suite '${pattern}' passed ${cnt} < min ${min}!" >&2; exit 1; }
           done
+          if grep -qE 'test .* \.\.\. ignored$' /tmp/cargo_test.log; then
+            echo "ERROR: unexpected #[ignore] tests detected in workspace!" >&2
+            exit 1
+          fi
 
   franz-go-and-librdkafka:
-    name: Multi-Client Conformance (twmb/franz-go 140+ & librdkafka kcat)
+    name: Multi-Client Conformance (twmb/franz-go 145+ & librdkafka kcat)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Static shell & script invariants (1s fast fail)
-        run: ./scripts/lint_invariants.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-go@v5
