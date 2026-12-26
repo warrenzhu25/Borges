@@ -271,6 +271,8 @@ const PARTITIONS_TABLE: TableDefinition<&str, (u64, i64)> = TableDefinition::new
 const SEGMENTS_TABLE: TableDefinition<(&str, i32, i64), &[u8]> = TableDefinition::new("segments");
 /// Key: `"{group_id}:{topic}:{partition}"`, Value: `committed_offset`
 const CONSUMER_OFFSETS_TABLE: TableDefinition<&str, i64> = TableDefinition::new("consumer_offsets");
+/// Key: `"{topic}"`, Value: JSON-encoded `TopicConfig`
+const TOPIC_CONFIGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("topic_configs");
 
 /// Embedded ACID B-Tree `MetaStore` backed by `redb`.
 /// Every `commit_streamset` performs O(log N) incremental B-Tree updates instead of
@@ -295,6 +297,7 @@ impl RedbMetaStore {
             let _ = write_txn.open_table(PARTITIONS_TABLE)?;
             let _ = write_txn.open_table(SEGMENTS_TABLE)?;
             let _ = write_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
+            let _ = write_txn.open_table(TOPIC_CONFIGS_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -530,5 +533,26 @@ impl MetaStore for RedbMetaStore {
             }
         }
         Ok(false)
+    }
+
+    fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TOPIC_CONFIGS_TABLE)?;
+        match table.get(topic)? {
+            Some(v) => Ok(serde_json::from_slice(v.value())?),
+            None => Ok(TopicConfig::default()),
+        }
+    }
+
+    fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
+        config.validate()?;
+        let encoded = serde_json::to_vec(&config)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(TOPIC_CONFIGS_TABLE)?;
+            table.insert(topic, encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(true)
     }
 }
