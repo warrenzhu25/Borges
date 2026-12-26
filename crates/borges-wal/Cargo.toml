@@ -12,6 +12,3 @@ crossbeam-channel.workspace = true
 libc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-io-uring.workspace = true
