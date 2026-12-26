@@ -210,10 +210,6 @@ enum PartitionCmd {
         max_bytes: usize,
         reply: oneshot::Sender<FetchPlan>,
     },
-    ListOffsets {
-        timestamp: i64,
-        reply: oneshot::Sender<i64>,
-    },
 }
 
 enum FetchPlan {
@@ -354,51 +350,13 @@ impl PartitionHandle {
         cold_reader: Option<Arc<dyn ColdReader>>,
         max_tail_cache_bytes: usize,
         tail_cache_global_bytes: Arc<AtomicUsize>,
-        warm_cache_global_bytes: Arc<AtomicUsize>,
+        warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
         singleflight: Arc<S3Singleflight>,
         ack_mode: AckMode,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
         let lease_epoch = initial_meta.lease_epoch;
-        let warm_cache = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
-            8 * 1024 * 1024,
-            warm_cache_global_bytes,
-            MAX_GLOBAL_WARM_CACHE_BYTES,
-        )));
-
-        // Proactive best-effort tail pre-warming on fresh partition takeover:
-        // asynchronously warm the latest 1-2 committed segments (<= 4 MiB) via
-        // `S3Singleflight` so the first tailing Fetch hits `WarmSegmentCache`
-        // without blocking leadership handoff or duplicating S3 GETs.
-        if let Some(ref store) = object_store
-            && !initial_meta.segments.is_empty()
-        {
-            let store_w = Arc::clone(store);
-            let sf_w = Arc::clone(&singleflight);
-            let wc_w = Arc::clone(&warm_cache);
-            let mut tail_segs = Vec::new();
-            let mut budget = 4 * 1024 * 1024u64;
-            for seg in initial_meta.segments.iter().rev().take(2) {
-                if seg.byte_len <= budget {
-                    budget -= seg.byte_len;
-                    tail_segs.push((seg.object_key.clone(), seg.byte_offset, seg.byte_len));
-                }
-            }
-            if !tail_segs.is_empty() {
-                tokio::spawn(async move {
-                    for key in tail_segs {
-                        if wc_w.lock().unwrap().get(&key).is_some() {
-                            continue;
-                        }
-                        if let Ok(bytes) = sf_w.get_range_dedup(&store_w, key.clone()).await {
-                            wc_w.lock().unwrap().insert(key, bytes);
-                        }
-                    }
-                });
-            }
-        }
-
         let topic_arc: Arc<str> = Arc::from(topic.as_str());
         tokio::spawn(partition_actor_loop(
             topic,
@@ -534,13 +492,7 @@ impl PartitionHandle {
             }
             return Ok(-1);
         }
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(PartitionCmd::ListOffsets { timestamp, reply })
-            .await
-            .map_err(|_| anyhow::anyhow!("partition actor closed"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("partition actor dropped reply"))
+        Ok(self.high_watermark())
     }
 
     async fn recover_batch(&self, base_offset: i64, end_offset: i64, payload: Bytes) -> Result<()> {
@@ -565,28 +517,23 @@ const MAX_GLOBAL_WARM_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 type WarmCacheKey = (String, u64, u64);
 
-/// Bounded per-partition warm-segment read-through cache, physically isolated from
-/// hot `TailCache` and bounded by both a per-partition limit and a process-wide
-/// `global_bytes` budget so historical cold reads never OOM the broker.
-/// Uses an O(1) `HashMap` lookup backed by a FIFO eviction queue.
+/// Process-wide bounded FIFO warm-segment read-through cache, physically isolated from
+/// hot `TailCache`. Sharing a single bounded cache across partitions avoids global
+/// budget starvation (new segments evict the oldest global entry cleanly).
 struct WarmSegmentCache {
     map: HashMap<WarmCacheKey, Bytes>,
     order: VecDeque<WarmCacheKey>,
     total_bytes: usize,
     max_bytes: usize,
-    global_bytes: Arc<AtomicUsize>,
-    global_max_bytes: usize,
 }
 
 impl WarmSegmentCache {
-    fn new(max_bytes: usize, global_bytes: Arc<AtomicUsize>, global_max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             total_bytes: 0,
             max_bytes,
-            global_bytes,
-            global_max_bytes,
         }
     }
 
@@ -604,20 +551,12 @@ impl WarmSegmentCache {
             return;
         }
         while self.total_bytes + len > self.max_bytes {
-            if let Some(old_key) = self.order.pop_front() {
-                if let Some(evicted) = self.map.remove(&old_key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-                    self.global_bytes
-                        .fetch_sub(evicted.len(), Ordering::Relaxed);
-                }
-            } else {
+            let Some(old_key) = self.order.pop_front() else {
                 break;
+            };
+            if let Some(evicted) = self.map.remove(&old_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
             }
-        }
-        let prev_global = self.global_bytes.fetch_add(len, Ordering::Relaxed);
-        if prev_global + len > self.global_max_bytes {
-            self.global_bytes.fetch_sub(len, Ordering::Relaxed);
-            return;
         }
         self.total_bytes += len;
         self.order.push_back(key.clone());
@@ -625,11 +564,41 @@ impl WarmSegmentCache {
     }
 }
 
-impl Drop for WarmSegmentCache {
-    fn drop(&mut self) {
-        if self.total_bytes > 0 {
-            self.global_bytes
-                .fetch_sub(self.total_bytes, Ordering::Relaxed);
+/// Concatenates byte chunks, returning the single `Bytes` zero-copy when `chunks.len() == 1`.
+fn collect_chunks(mut chunks: Vec<Bytes>) -> Bytes {
+    match chunks.len() {
+        0 => Bytes::new(),
+        1 => chunks.pop().unwrap(),
+        _ => {
+            let total: usize = chunks.iter().map(Bytes::len).sum();
+            let mut out = BytesMut::with_capacity(total);
+            for c in chunks {
+                out.extend_from_slice(&c);
+            }
+            out.freeze()
+        }
+    }
+}
+
+fn evict_tail_cache(
+    tail_cache: &mut VecDeque<StoredBatch>,
+    tail_bytes: &mut GlobalBytesGuard,
+    effective_tail_cap: usize,
+    min_protected_offset: Option<i64>,
+) {
+    while (tail_bytes.local > effective_tail_cap
+        || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
+        && tail_cache.len() > 1
+    {
+        if let Some(flushed_wm) = min_protected_offset
+            && tail_cache
+                .front()
+                .is_some_and(|b| b.next_offset > flushed_wm)
+        {
+            break;
+        }
+        if let Some(evicted) = tail_cache.pop_front() {
+            tail_bytes.sub(evicted.payload.len());
         }
     }
 }
@@ -900,10 +869,21 @@ async fn partition_actor_loop(
                             let flusher = flusher.as_ref().unwrap();
                             let mut staged = Vec::with_capacity(prepared.len());
                             let mut ack_rx = None;
+                            let mut enqueue_err: Option<anyhow::Error> = None;
                             let last_idx = prepared.len() - 1;
                             for (idx, (base_offset, end_offset, patched, p_update, reply)) in
                                 prepared.drain(..).enumerate()
                             {
+                                if enqueue_err.is_some() {
+                                    staged.push((
+                                        base_offset,
+                                        end_offset,
+                                        patched,
+                                        p_update,
+                                        reply,
+                                    ));
+                                    continue;
+                                }
                                 let ack = if idx == last_idx {
                                     let (tx, rx) = oneshot::channel();
                                     ack_rx = Some(rx);
@@ -911,7 +891,7 @@ async fn partition_actor_loop(
                                 } else {
                                     None
                                 };
-                                let _ = flusher
+                                if let Err(e) = flusher
                                     .enqueue(PendingBatch {
                                         topic: topic.clone(),
                                         partition,
@@ -923,14 +903,20 @@ async fn partition_actor_loop(
                                         flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                         ack,
                                     })
-                                    .await;
+                                    .await
+                                {
+                                    enqueue_err = Some(e);
+                                }
                                 staged.push((base_offset, end_offset, patched, p_update, reply));
                             }
-                            let commit_ok = match ack_rx {
-                                Some(rx) => rx
-                                    .await
-                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("flusher closed"))),
-                                None => Ok(()),
+                            let commit_ok = match enqueue_err {
+                                Some(e) => Err(e),
+                                None => match ack_rx {
+                                    Some(rx) => rx
+                                        .await
+                                        .unwrap_or_else(|_| Err(anyhow::anyhow!("flusher closed"))),
+                                    None => Ok(()),
+                                },
                             };
                             match commit_ok {
                                 Ok(()) => {
@@ -948,18 +934,12 @@ async fn partition_actor_loop(
                                             next_offset: end_offset,
                                             payload: patched,
                                         });
-                                        while (tail_bytes.local > effective_tail_cap
-                                            || tail_bytes.global_load()
-                                                > MAX_GLOBAL_TAIL_CACHE_BYTES)
-                                            && tail_cache.len() > 1
-                                            && tail_cache
-                                                .front()
-                                                .is_some_and(|b| b.next_offset <= flushed_wm)
-                                        {
-                                            if let Some(evicted) = tail_cache.pop_front() {
-                                                tail_bytes.sub(evicted.payload.len());
-                                            }
-                                        }
+                                        evict_tail_cache(
+                                            &mut tail_cache,
+                                            &mut tail_bytes,
+                                            effective_tail_cap,
+                                            Some(flushed_wm),
+                                        );
                                         let _ = reply.send(Ok(ProduceResult {
                                             base_offset,
                                             next_offset: end_offset,
@@ -1027,28 +1007,17 @@ async fn partition_actor_loop(
                                     next_offset: end_offset,
                                     payload: patched.clone(),
                                 });
-                                while (tail_bytes.local > effective_tail_cap
-                                    || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
-                                    && tail_cache.len() > 1
-                                {
-                                    // When S3 tiering is enabled, never evict a batch not yet
-                                    // committed to S3 + MetaStore (avoids read-after-write gap).
-                                    if flusher.is_some()
-                                        && tail_cache
-                                            .front()
-                                            .is_some_and(|b| b.next_offset > flushed_wm)
-                                    {
-                                        break;
-                                    }
-                                    if let Some(evicted) = tail_cache.pop_front() {
-                                        tail_bytes.sub(evicted.payload.len());
-                                    }
-                                }
+                                evict_tail_cache(
+                                    &mut tail_cache,
+                                    &mut tail_bytes,
+                                    effective_tail_cap,
+                                    flusher.is_some().then_some(flushed_wm),
+                                );
                                 // Enqueue into StreamsetFlusher BEFORE replying to the caller so
                                 // any subsequent `flush_streamsets()` (e.g. graceful SIGTERM drain)
                                 // is guaranteed to observe every previously ACKed Mode-B batch.
-                                if let Some(flusher) = &flusher {
-                                    let _ = flusher
+                                if let Some(flusher) = &flusher
+                                    && let Err(e) = flusher
                                         .enqueue(PendingBatch {
                                             topic: topic.clone(),
                                             partition,
@@ -1060,7 +1029,15 @@ async fn partition_actor_loop(
                                             flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                             ack: None,
                                         })
-                                        .await;
+                                        .await
+                                {
+                                    tracing::warn!(
+                                        topic = %topic,
+                                        partition,
+                                        base_offset,
+                                        error = %e,
+                                        "Mode-B async StreamsetFlusher enqueue failed"
+                                    );
                                 }
                                 let _ = reply.send(Ok(ProduceResult {
                                     base_offset,
@@ -1126,8 +1103,8 @@ async fn partition_actor_loop(
                     });
                     next_offset = end_offset;
                     let _ = hwm_tx.send(next_offset);
-                    if let Some(flusher) = &flusher {
-                        let _ = flusher
+                    if let Some(flusher) = &flusher
+                        && let Err(e) = flusher
                             .enqueue(PendingBatch {
                                 topic: topic.clone(),
                                 partition,
@@ -1139,16 +1116,17 @@ async fn partition_actor_loop(
                                 flushed_watermark: Some(Arc::clone(&flushed_s3_offset)),
                                 ack: None,
                             })
-                            .await;
-                    }
-                    while (tail_bytes.local > effective_tail_cap
-                        || tail_bytes.global_load() > MAX_GLOBAL_TAIL_CACHE_BYTES)
-                        && tail_cache.len() > 1
+                            .await
                     {
-                        if let Some(evicted) = tail_cache.pop_front() {
-                            tail_bytes.sub(evicted.payload.len());
-                        }
+                        tracing::warn!(
+                            topic = %topic,
+                            partition,
+                            base_offset,
+                            error = %e,
+                            "WAL recovery StreamsetFlusher enqueue failed"
+                        );
                     }
+                    evict_tail_cache(&mut tail_cache, &mut tail_bytes, effective_tail_cap, None);
                 }
                 let _ = reply.send(());
             }
@@ -1165,36 +1143,22 @@ async fn partition_actor_loop(
                     || fetch_offset >= next_offset
                     || meta_store.is_none()
                 {
-                    let mut out = BytesMut::new();
+                    let mut chunks = Vec::new();
                     if !tail_cache.is_empty() && fetch_offset >= tail_start {
                         let start_idx =
                             tail_cache.partition_point(|b| b.next_offset <= fetch_offset);
                         let mut add_bytes = 0usize;
-                        let mut count = 0usize;
                         for batch in tail_cache.iter().skip(start_idx) {
                             if add_bytes > 0 && add_bytes + batch.payload.len() > max_bytes {
                                 break;
                             }
                             add_bytes += batch.payload.len();
-                            count += 1;
-                        }
-                        if count == 1 {
-                            let _ = reply.send(FetchPlan::Hot(FetchResult {
-                                high_watermark: next_offset,
-                                records: tail_cache[start_idx].payload.clone(),
-                            }));
-                            continue;
-                        }
-                        if add_bytes > 0 {
-                            out.reserve(add_bytes);
-                            for batch in tail_cache.iter().skip(start_idx).take(count) {
-                                out.extend_from_slice(&batch.payload);
-                            }
+                            chunks.push(batch.payload.clone());
                         }
                     }
                     FetchPlan::Hot(FetchResult {
                         high_watermark: next_offset,
-                        records: out.freeze(),
+                        records: collect_chunks(chunks),
                     })
                 } else {
                     // Snapshot any hot tail batches (cloning cheap Arc-backed Bytes) so
@@ -1216,25 +1180,6 @@ async fn partition_actor_loop(
                 };
                 let _ = reply.send(plan);
             }
-            PartitionCmd::ListOffsets { timestamp, reply } => {
-                // Kafka convention: -2 = earliest, -1 = latest.
-                let offset = if timestamp == -2 {
-                    let earliest_seg = meta_store
-                        .as_ref()
-                        .and_then(|m| m.get_partition_meta(&topic, partition).ok())
-                        .and_then(|m| m.segments.first().map(|s| s.base_offset));
-                    let earliest_tail = tail_cache.front().map(|b| b.base_offset);
-                    match (earliest_seg, earliest_tail) {
-                        (Some(a), Some(b)) => a.min(b),
-                        (Some(a), None) => a,
-                        (None, Some(b)) => b,
-                        (None, None) => 0,
-                    }
-                } else {
-                    next_offset
-                };
-                let _ = reply.send(offset);
-            }
         }
     }
 }
@@ -1254,7 +1199,8 @@ async fn fetch_cold_and_merge(
     meta_store: Option<&Arc<dyn MetaStore>>,
     cold_reader: Option<&Arc<dyn ColdReader>>,
 ) -> Result<FetchResult> {
-    let mut out = BytesMut::new();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut out_bytes = 0usize;
     let mut cursor = fetch_offset;
     let mut need_cold_fallback = false;
     let warm_upper_bound = tail_start.min(high_watermark);
@@ -1275,7 +1221,6 @@ async fn fetch_cold_and_merge(
                     break;
                 }
                 if !selected.is_empty() && seg.base_offset > expected_next {
-                    // Stop before any metadata offset gap instead of silently skipping offsets.
                     break;
                 }
                 if !selected.is_empty() && seg.next_offset <= expected_next {
@@ -1299,20 +1244,6 @@ async fn fetch_cold_and_merge(
         } else if selected[0].0.base_offset > cursor {
             need_cold_fallback = true;
         } else {
-            if selected.len() == 1
-                && let Some(cached) = selected[0].2.clone()
-                && (tail_batches.is_empty()
-                    || selected[0].0.next_offset < tail_start
-                    || cached.len() >= max_bytes)
-            {
-                return Ok(FetchResult {
-                    high_watermark,
-                    records: cached,
-                });
-            }
-
-            // Issue all cache-miss S3 range reads concurrently through `S3Singleflight`
-            // so concurrent consumer groups share a single S3 GET per segment.
             let miss_futs: Vec<_> = selected
                 .iter()
                 .enumerate()
@@ -1337,72 +1268,39 @@ async fn fetch_cold_and_merge(
                         .collect()
                 };
 
-            if selected.len() == 1 && selected[0].2.is_none() {
-                match fetched_misses.remove(&0).unwrap() {
-                    Ok(bytes) => {
-                        let (seg, cache_key, _) = selected.into_iter().next().unwrap();
-                        warm_cache.lock().unwrap().insert(cache_key, bytes.clone());
-                        if tail_batches.is_empty()
-                            || seg.next_offset < tail_start
-                            || bytes.len() >= max_bytes
-                        {
-                            return Ok(FetchResult {
-                                high_watermark,
-                                records: bytes,
-                            });
+            for (idx, (seg, cache_key, cached)) in selected.into_iter().enumerate() {
+                let bytes = match cached {
+                    Some(b) => b,
+                    None => match fetched_misses.remove(&idx).unwrap() {
+                        Ok(b) => {
+                            warm_cache.lock().unwrap().insert(cache_key, b.clone());
+                            b
                         }
-                        out.extend_from_slice(&bytes);
-                        cursor = seg.next_offset;
-                    }
-                    Err(SingleflightErr::NotFound) => {
-                        need_cold_fallback = true;
-                    }
-                    Err(SingleflightErr::Other(e)) => {
-                        return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
-                    }
-                }
-            } else {
-                out.reserve(planned_bytes);
-                for (idx, (seg, cache_key, cached)) in selected.into_iter().enumerate() {
-                    if let Some(bytes) = cached {
-                        out.extend_from_slice(&bytes);
-                        cursor = seg.next_offset;
-                    } else {
-                        match fetched_misses.remove(&idx).unwrap() {
-                            Ok(bytes) => {
-                                warm_cache.lock().unwrap().insert(cache_key, bytes.clone());
-                                out.extend_from_slice(&bytes);
-                                cursor = seg.next_offset;
-                            }
-                            Err(SingleflightErr::NotFound) => {
-                                need_cold_fallback = true;
-                                break;
-                            }
-                            Err(SingleflightErr::Other(e)) => {
-                                return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
-                            }
+                        Err(SingleflightErr::NotFound) => {
+                            need_cold_fallback = true;
+                            break;
                         }
-                    }
-                }
+                        Err(SingleflightErr::Other(e)) => {
+                            return Err(anyhow::anyhow!("S3 get_range failed: {e}"));
+                        }
+                    },
+                };
+                out_bytes += bytes.len();
+                chunks.push(bytes);
+                cursor = seg.next_offset;
             }
         }
     }
 
     if need_cold_fallback {
-        // If we already collected a contiguous warm prefix before hitting NotFound, return it
-        // directly so the client's next Fetch continues cleanly from `cursor` without over-budget
-        // reads or cursor jumps.
-        if !out.is_empty() {
+        if !chunks.is_empty() {
             return Ok(FetchResult {
                 high_watermark,
-                records: out.freeze(),
+                records: collect_chunks(chunks),
             });
         }
         if let Some(cold) = cold_reader {
             let cold_bytes = cold.cold_fetch(topic, partition, cursor, max_bytes).await?;
-            // Return cold Parquet records directly without splicing `tail_batches`: we do not
-            // assume Parquet reached `tail_start` (it may be truncated by `max_bytes` or followed
-            // by uncompacted warm S3 segments).
             return Ok(FetchResult {
                 high_watermark,
                 records: cold_bytes,
@@ -1412,34 +1310,18 @@ async fn fetch_cold_and_merge(
 
     if !tail_batches.is_empty() && cursor >= tail_start {
         let start_idx = tail_batches.partition_point(|b| b.next_offset <= cursor);
-        let mut add_bytes = 0usize;
-        let mut count = 0usize;
         for batch in tail_batches.iter().skip(start_idx) {
-            if (out.len() + add_bytes > 0)
-                && out.len() + add_bytes + batch.payload.len() > max_bytes
-            {
+            if out_bytes > 0 && out_bytes + batch.payload.len() > max_bytes {
                 break;
             }
-            add_bytes += batch.payload.len();
-            count += 1;
-        }
-        if out.is_empty() && count == 1 {
-            return Ok(FetchResult {
-                high_watermark,
-                records: tail_batches[start_idx].payload.clone(),
-            });
-        }
-        if add_bytes > 0 {
-            out.reserve(add_bytes);
-            for batch in tail_batches.iter().skip(start_idx).take(count) {
-                out.extend_from_slice(&batch.payload);
-            }
+            out_bytes += batch.payload.len();
+            chunks.push(batch.payload.clone());
         }
     }
 
     Ok(FetchResult {
         high_watermark,
-        records: out.freeze(),
+        records: collect_chunks(chunks),
     })
 }
 
@@ -1456,7 +1338,7 @@ pub struct StorageManager {
     cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
-    warm_cache_global_bytes: Arc<AtomicUsize>,
+    warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
     singleflight: Arc<S3Singleflight>,
     ack_mode: AckMode,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
@@ -1475,7 +1357,9 @@ impl StorageManager {
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
-            warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
+                MAX_GLOBAL_WARM_CACHE_BYTES,
+            ))),
             singleflight: Arc::new(S3Singleflight::new(32)),
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
@@ -1519,7 +1403,9 @@ impl StorageManager {
             cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
-            warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
+                MAX_GLOBAL_WARM_CACHE_BYTES,
+            ))),
             singleflight: Arc::new(S3Singleflight::new(32)),
             ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
@@ -1756,7 +1642,7 @@ impl StorageManager {
             self.cold_reader.clone(),
             self.max_tail_cache_bytes,
             Arc::clone(&self.tail_cache_global_bytes),
-            Arc::clone(&self.warm_cache_global_bytes),
+            Arc::clone(&self.warm_cache),
             Arc::clone(&self.singleflight),
             self.ack_mode,
         );
@@ -2010,11 +1896,7 @@ mod singleflight_tests {
         let meta: Arc<dyn MetaStore> =
             Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
         meta.create_topic("t", 1).unwrap();
-        let wc = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
-            1024 * 1024,
-            Arc::new(AtomicUsize::new(0)),
-            1024 * 1024,
-        )));
+        let wc = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(1024 * 1024)));
         let sf = Arc::new(S3Singleflight::new(4));
 
         // Tail starts at offset 10, max_bytes has plenty of room for both batches, yet cold_reader
