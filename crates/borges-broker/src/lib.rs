@@ -277,7 +277,7 @@ where
 
     const PRE_AUTH_MAX_FRAME_BYTES: usize = 512 * 1024;
     loop {
-        let frame_limit = if authenticated {
+        let mut frame_limit = if authenticated {
             max_request_bytes
         } else {
             max_request_bytes.min(PRE_AUTH_MAX_FRAME_BYTES)
@@ -360,9 +360,11 @@ where
                         if !ok {
                             anyhow::bail!("SASL/PLAIN authentication failed");
                         }
-                        // Break inner frame loop so `frame_limit` immediately upgrades from
-                        // PRE_AUTH_MAX_FRAME_BYTES to `max_request_bytes` for pipelined frames.
-                        break;
+                        // Immediately upgrade `frame_limit` in-place and `continue` (not `break`)
+                        // so any pipelined post-auth frame already buffered in `read_buf` is
+                        // processed without stalling in `tokio::select!`.
+                        frame_limit = max_request_bytes;
+                        continue;
                     }
                     other => {
                         anyhow::bail!("rejecting unauthenticated Kafka request {other:?}");
@@ -509,6 +511,9 @@ where
                     }
                 } else if !first.is_empty() {
                     writer.write_all(&first).await?;
+                }
+                if in_flight.is_empty() {
+                    prev_stateful_done = None;
                 }
             }
 
