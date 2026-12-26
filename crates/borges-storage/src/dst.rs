@@ -139,9 +139,16 @@ impl RaftNetwork<TypeConfig> for ChaosRaftNetwork {
         let wire = serde_json::to_vec(&rpc).expect("serialize append_entries");
         let decoded: AppendEntriesRequest<TypeConfig> =
             serde_json::from_slice(&wire).expect("deserialize append_entries");
-        node.append_entries(decoded)
-            .await
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        let resp = node.append_entries(decoded).await.map_err(|e| {
+            RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+        })?;
+        // Asymmetric response-side drop: follower applied the RPC, but leader never sees the reply!
+        if self.router.get_reachable(self.target, self.from).is_none() {
+            return Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other("chaos asymmetric response drop"),
+            )));
+        }
+        Ok(resp)
     }
 
     async fn install_snapshot(
@@ -160,9 +167,15 @@ impl RaftNetwork<TypeConfig> for ChaosRaftNetwork {
         let wire = serde_json::to_vec(&rpc).expect("serialize install_snapshot");
         let decoded: InstallSnapshotRequest<TypeConfig> =
             serde_json::from_slice(&wire).expect("deserialize install_snapshot");
-        node.install_snapshot(decoded)
-            .await
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        let resp = node.install_snapshot(decoded).await.map_err(|e| {
+            RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+        })?;
+        if self.router.get_reachable(self.target, self.from).is_none() {
+            return Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other("chaos asymmetric response drop"),
+            )));
+        }
+        Ok(resp)
     }
 
     async fn vote(
@@ -178,9 +191,15 @@ impl RaftNetwork<TypeConfig> for ChaosRaftNetwork {
         };
         let wire = serde_json::to_vec(&rpc).expect("serialize vote");
         let decoded: VoteRequest<NodeId> = serde_json::from_slice(&wire).expect("deserialize vote");
-        node.vote(decoded)
-            .await
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        let resp = node.vote(decoded).await.map_err(|e| {
+            RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+        })?;
+        if self.router.get_reachable(self.target, self.from).is_none() {
+            return Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other("chaos asymmetric response drop"),
+            )));
+        }
+        Ok(resp)
     }
 }
 
@@ -808,8 +827,11 @@ async fn dst_scenario_4_prolonged_60s_virtual_s3_outage_and_recovery() {
         outage_res.is_err(),
         "Mode A MUST NOT ACK Produce during S3 outage!"
     );
-    // High-watermark must NOT have advanced past 5 (no dirty reads!).
+    // High-watermark must NOT have advanced past 5, and live Fetch must NOT see dirty data!
     assert_eq!(h.high_watermark(), 5);
+    let during = h.fetch(0, 4 * 1024 * 1024).await.unwrap();
+    let during_recs = decode_record_batches(&during.records).unwrap();
+    assert_eq!(during_recs.len(), 5, "dirty read leaked during S3 outage");
     assert!(
         chaos_store
             .injected_put_failures
@@ -840,6 +862,16 @@ async fn dst_scenario_4_prolonged_60s_virtual_s3_outage_and_recovery() {
     assert_eq!(recs.len(), 10);
     for (i, rec) in recs.iter().enumerate() {
         assert_eq!(rec.offset, i as i64);
+        let expected_val = if i < 5 {
+            format!("pre-{i}")
+        } else {
+            format!("post-{i}")
+        };
+        assert_eq!(
+            rec.value.as_deref(),
+            Some(expected_val.as_bytes()),
+            "record value corrupted at offset {i}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1284,21 +1316,32 @@ async fn dst_scenario_7_two_phase_gc_vs_slow_cold_fetch_and_inflight_upload() {
         .await
         .unwrap();
 
-    // Prune both partitions with grace deadline = 10_000ms.
+    // Step 1: Prune ONLY partition 0 — shared `.bst` is still referenced by partition 1,
+    // so it MUST NOT become GC-eligible!
     rafts[lidx]
         .client_write(MetaCommand::PruneSegments {
-            entries: vec![
-                PruneSegmentEntry {
-                    topic: "gc-dst".into(),
-                    partition: 0,
-                    up_to_offset: 10,
-                },
-                PruneSegmentEntry {
-                    topic: "gc-dst".into(),
-                    partition: 1,
-                    up_to_offset: 10,
-                },
-            ],
+            entries: vec![PruneSegmentEntry {
+                topic: "gc-dst".into(),
+                partition: 0,
+                up_to_offset: 10,
+            }],
+            delete_after_ms: 10_000,
+        })
+        .await
+        .unwrap();
+    assert!(
+        sms[lidx].list_gc_eligible_objects(20_000).is_empty(),
+        "shared .bst MUST NOT be GC-eligible while partition 1 still references it!"
+    );
+
+    // Step 2: Now prune partition 1 as well — refcount drops to 0 and `.bst` enters pending GC.
+    rafts[lidx]
+        .client_write(MetaCommand::PruneSegments {
+            entries: vec![PruneSegmentEntry {
+                topic: "gc-dst".into(),
+                partition: 1,
+                up_to_offset: 10,
+            }],
             delete_after_ms: 10_000,
         })
         .await
@@ -1441,29 +1484,55 @@ async fn dst_scenario_8_idempotent_producer_dedup_survives_failover() {
     }
 }
 
-/// DST Determinism Guard: running the seeded PRNG fault schedule twice with the exact same
-/// seed MUST produce byte-identical fault & partition-assignment traces.
-#[test]
-fn dst_determinism_same_seed_produces_identical_trace() {
-    let run_trace = |seed: u64| -> Vec<(u64, bool, u64)> {
-        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
-        let mut next_u64 = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-        (0..200)
-            .map(|_| {
-                let v = next_u64();
-                let drop = (v % 100) < 15;
-                let delay = v % 50;
-                (v, drop, delay)
-            })
-            .collect()
-    };
-    let a = run_trace(0xB06E_5EED);
-    let b = run_trace(0xB06E_5EED);
-    assert_eq!(a, b, "same DST seed must produce identical fault schedule");
-    assert_ne!(a, run_trace(0xB06E_5EEE));
+/// DST Determinism Guard: running the REAL `ChaosObjectStore` fault injector twice with
+/// the exact same seed MUST produce identical per-op success/failure traces, and a
+/// different seed MUST diverge.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dst_determinism_same_seed_produces_identical_trace() {
+    use object_store::ObjectStore;
+    use object_store::PutPayload;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    async fn run_real_chaos_trace(seed: u64) -> Vec<bool> {
+        let store = ChaosObjectStore::new(
+            Arc::new(InMemory::new()),
+            ChaosConfig {
+                seed,
+                put_fail_pct: 35,
+                get_fail_pct: 25,
+                max_delay_ms: 10,
+            },
+        );
+        let mut outcomes = Vec::with_capacity(80);
+        for i in 0..80u32 {
+            let path = ObjectPath::from(format!("det/obj-{i}.bst"));
+            let put_ok = store
+                .put(&path, PutPayload::from_static(b"payload"))
+                .await
+                .is_ok();
+            outcomes.push(put_ok);
+            if put_ok {
+                let get_ok = store.get(&path).await.is_ok();
+                outcomes.push(get_ok);
+            }
+        }
+        outcomes
+    }
+
+    let a = run_real_chaos_trace(0xB06E_5EED).await;
+    let b = run_real_chaos_trace(0xB06E_5EED).await;
+    let c = run_real_chaos_trace(0xB06E_5EEE).await;
+    assert_eq!(
+        a, b,
+        "same seed must produce identical ChaosObjectStore fault trace"
+    );
+    assert_ne!(
+        a, c,
+        "different seed must produce different ChaosObjectStore fault trace"
+    );
+    assert!(
+        a.iter().any(|&ok| !ok),
+        "expected at least one injected fault"
+    );
 }
