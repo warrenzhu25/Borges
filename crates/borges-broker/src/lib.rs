@@ -140,6 +140,7 @@ impl BorgesBroker {
                 "SASL/PLAIN enabled without TLS (--tls-cert/--tls-key); credentials will traverse the network in plaintext!"
             );
         }
+        let _reaper = self.coordinator.spawn_reaper();
         let conn_sem = Arc::new(Semaphore::new(self.max_connections));
         loop {
             let (socket, peer) = match listener.accept().await {
@@ -1646,11 +1647,13 @@ async fn dispatch_request(
                 .map(|p| (p.name.to_string(), p.metadata.clone()))
                 .unwrap_or_default();
             let joined = coordinator
-                .join_group(
+                .join_group_with_timeouts(
                     req.group_id.as_str(),
                     req.member_id.as_str(),
                     proto_name,
                     proto_meta,
+                    req.session_timeout_ms,
+                    req.rebalance_timeout_ms,
                 )
                 .await;
             let resp = JoinGroupResponse::default()

@@ -1,13 +1,18 @@
 //! Classic Kafka Consumer Group Coordinator (JoinGroup / SyncGroup / Heartbeat / LeaveGroup).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use borges_storage::BrokerInfo;
 use bytes::Bytes;
 use tokio::sync::watch;
+
+const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_SESSION_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_SESSION_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_REBALANCE_WAIT: Duration = Duration::from_secs(30);
 
 /// Fixed-seed 64-bit FNV-1a hash (deterministic across processes, OSes, and Rust versions).
 #[inline]
@@ -51,6 +56,8 @@ pub struct MemberState {
     pub member_id: String,
     pub protocol_metadata: Bytes,
     pub assignment: Bytes,
+    pub session_timeout: Duration,
+    pub last_heartbeat: Instant,
 }
 
 #[derive(Debug)]
@@ -58,6 +65,11 @@ struct GroupState {
     generation_id: i32,
     assigned_gen: i32,
     assign_tx: watch::Sender<i32>,
+    /// Monotonic rebalance round counter (`> 0` while `PreparingRebalance`).
+    preparing_round: Option<u64>,
+    next_round: u64,
+    joined_in_round: HashSet<String>,
+    rebalance_tx: watch::Sender<u64>,
     protocol_name: String,
     leader_id: Option<String>,
     members: HashMap<String, MemberState>,
@@ -66,15 +78,133 @@ struct GroupState {
 impl Default for GroupState {
     fn default() -> Self {
         let (assign_tx, _) = watch::channel(0);
+        let (rebalance_tx, _) = watch::channel(0);
         Self {
             generation_id: 0,
             assigned_gen: 0,
             assign_tx,
+            preparing_round: None,
+            next_round: 0,
+            joined_in_round: HashSet::new(),
+            rebalance_tx,
             protocol_name: String::new(),
             leader_id: None,
             members: HashMap::new(),
         }
     }
+}
+
+impl GroupState {
+    fn state_str(&self) -> &'static str {
+        if self.members.is_empty() {
+            "Empty"
+        } else if self.preparing_round.is_some() {
+            "PreparingRebalance"
+        } else {
+            "Stable"
+        }
+    }
+
+    fn ensure_valid_leader(&mut self) {
+        let valid = self
+            .leader_id
+            .as_deref()
+            .is_some_and(|id| self.members.contains_key(id));
+        if !valid {
+            self.leader_id = self.members.keys().min().cloned();
+        }
+    }
+
+    /// Finalizes an active `PreparingRebalance` round: optionally evicts non-joining members,
+    /// bumps `generation_id` once for all joined members, and broadcasts completion.
+    fn finalize_rebalance(&mut self, evict_missing: bool, now: Instant) {
+        let Some(round) = self.preparing_round.take() else {
+            return;
+        };
+        if evict_missing {
+            let joined = &self.joined_in_round;
+            self.members.retain(|id, _| joined.contains(id));
+        }
+        self.joined_in_round.clear();
+        for m in self.members.values_mut() {
+            m.assignment = Bytes::new();
+            m.last_heartbeat = now;
+        }
+        self.ensure_valid_leader();
+        if !self.members.is_empty() {
+            self.generation_id = self.generation_id.checked_add(1).unwrap_or(1);
+        }
+        let _ = self.rebalance_tx.send(round);
+    }
+
+    /// Removes members whose `session_timeout` has elapsed since `last_heartbeat`.
+    /// Returns the number of evicted members.
+    fn evict_expired(&mut self, now: Instant) -> usize {
+        let before = self.members.len();
+        self.members
+            .retain(|_, m| now.saturating_duration_since(m.last_heartbeat) <= m.session_timeout);
+        let removed = before - self.members.len();
+        if removed == 0 {
+            return 0;
+        }
+        self.joined_in_round
+            .retain(|id| self.members.contains_key(id));
+        self.ensure_valid_leader();
+        if self.preparing_round.is_some() {
+            if self.members.is_empty()
+                || self
+                    .members
+                    .keys()
+                    .all(|id| self.joined_in_round.contains(id))
+            {
+                self.finalize_rebalance(false, now);
+            }
+        } else if !self.members.is_empty() {
+            self.generation_id = self.generation_id.checked_add(1).unwrap_or(1);
+        }
+        removed
+    }
+
+    fn build_join_result(&self, member_id: String) -> JoinResult {
+        let leader_id = self.leader_id.clone().unwrap_or_default();
+        let members = if leader_id == member_id {
+            let mut list: Vec<(String, Bytes)> = self
+                .members
+                .values()
+                .map(|m| (m.member_id.clone(), m.protocol_metadata.clone()))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        } else {
+            Vec::new()
+        };
+        JoinResult {
+            generation_id: self.generation_id,
+            protocol_name: self.protocol_name.clone(),
+            leader_id,
+            member_id,
+            members,
+        }
+    }
+}
+
+fn clamp_session_timeout(ms: i32) -> Duration {
+    if ms <= 0 {
+        DEFAULT_SESSION_TIMEOUT
+    } else {
+        Duration::from_millis(ms as u64).clamp(MIN_SESSION_TIMEOUT, MAX_SESSION_TIMEOUT)
+    }
+}
+
+fn clamp_rebalance_wait(rebalance_timeout_ms: i32, session_timeout_ms: i32) -> Duration {
+    let raw = if rebalance_timeout_ms > 0 {
+        rebalance_timeout_ms
+    } else if session_timeout_ms > 0 {
+        session_timeout_ms
+    } else {
+        return Duration::ZERO;
+    };
+    Duration::from_millis(raw as u64).min(MAX_REBALANCE_WAIT)
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +258,31 @@ impl GroupCoordinator {
         Self::default()
     }
 
+    /// Spawns a background reaper task that evicts expired consumer group members every second.
+    pub fn spawn_reaper(&self) -> tokio::task::JoinHandle<()> {
+        let coord = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                coord.evict_expired_members();
+            }
+        })
+    }
+
+    /// Evicts expired members across all groups based on each member's `session_timeout`.
+    pub fn evict_expired_members(&self) -> usize {
+        let now = Instant::now();
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = 0;
+        for group in groups.values_mut() {
+            evicted += group.evict_expired(now);
+        }
+        evicted
+    }
+
+    /// Convenience wrapper using default session timeout and immediate rebalance (for unit tests).
     pub async fn join_group(
         &self,
         group_id: &str,
@@ -135,58 +290,108 @@ impl GroupCoordinator {
         protocol_name: String,
         protocol_metadata: Bytes,
     ) -> JoinResult {
-        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        let group = groups.entry(group_id.to_string()).or_default();
+        self.join_group_with_timeouts(
+            group_id,
+            requested_member_id,
+            protocol_name,
+            protocol_metadata,
+            0,
+            0,
+        )
+        .await
+    }
 
-        let member_id = if requested_member_id.is_empty() {
-            let seq = self.next_member_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            next_unique_member_id(seq)
-        } else {
-            requested_member_id.to_string()
+    /// Joins a consumer group with Kafka `session_timeout_ms` liveness tracking and a
+    /// multi-member `PreparingRebalance` synchronization barrier (`rebalance_timeout_ms`).
+    ///
+    /// When a new or existing member joins a non-empty group with `rebalance_timeout_ms > 0`,
+    /// the group transitions to `PreparingRebalance` (causing existing members' `Heartbeat`
+    /// calls to return `27 REBALANCE_IN_PROGRESS`). Once all known members have called
+    /// `JoinGroup`—or `rebalance_timeout` elapses (evicting non-rejoining members)—the
+    /// coordinator bumps `generation_id` ONCE and releases all waiting members together.
+    pub async fn join_group_with_timeouts(
+        &self,
+        group_id: &str,
+        requested_member_id: &str,
+        protocol_name: String,
+        protocol_metadata: Bytes,
+        session_timeout_ms: i32,
+        rebalance_timeout_ms: i32,
+    ) -> JoinResult {
+        let session_timeout = clamp_session_timeout(session_timeout_ms);
+        let rebalance_wait = clamp_rebalance_wait(rebalance_timeout_ms, session_timeout_ms);
+        let now = Instant::now();
+
+        let wait_state: Option<(String, u64, watch::Receiver<u64>)> = {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            let group = groups.entry(group_id.to_string()).or_default();
+            group.evict_expired(now);
+
+            let member_id = if requested_member_id.is_empty() {
+                let seq = self.next_member_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                next_unique_member_id(seq)
+            } else {
+                requested_member_id.to_string()
+            };
+
+            if !protocol_name.is_empty() {
+                group.protocol_name = protocol_name;
+            }
+            group.members.insert(
+                member_id.clone(),
+                MemberState {
+                    member_id: member_id.clone(),
+                    protocol_metadata,
+                    assignment: Bytes::new(),
+                    session_timeout,
+                    last_heartbeat: now,
+                },
+            );
+
+            let round = match group.preparing_round {
+                Some(r) => r,
+                None => {
+                    group.next_round += 1;
+                    let r = group.next_round;
+                    group.preparing_round = Some(r);
+                    group.joined_in_round.clear();
+                    r
+                }
+            };
+            group.joined_in_round.insert(member_id.clone());
+
+            let all_joined = group
+                .members
+                .keys()
+                .all(|id| group.joined_in_round.contains(id));
+            if all_joined || rebalance_wait.is_zero() {
+                group.finalize_rebalance(false, now);
+                return group.build_join_result(member_id);
+            }
+            Some((member_id, round, group.rebalance_tx.subscribe()))
         };
 
-        group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
-        if !protocol_name.is_empty() {
-            group.protocol_name = protocol_name;
-        }
-        // Clear stale assignments across all members for the new generation.
-        for m in group.members.values_mut() {
-            m.assignment = Bytes::new();
-        }
-        group.members.insert(
-            member_id.clone(),
-            MemberState {
-                member_id: member_id.clone(),
-                protocol_metadata,
-                assignment: Bytes::new(),
-            },
+        let (member_id, my_round, mut rx) = wait_state.unwrap();
+        let completed_in_time = matches!(
+            tokio::time::timeout(rebalance_wait, rx.wait_for(|&done| done >= my_round)).await,
+            Ok(Ok(_))
         );
-        if group.leader_id.is_none()
-            || !group
-                .members
-                .contains_key(group.leader_id.as_deref().unwrap_or(""))
-        {
-            group.leader_id = Some(member_id.clone());
-        }
 
-        let leader_id = group.leader_id.clone().unwrap();
-        let members = if leader_id == member_id {
-            group
-                .members
-                .values()
-                .map(|m| (m.member_id.clone(), m.protocol_metadata.clone()))
-                .collect()
-        } else {
-            Vec::new()
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        let Some(group) = groups.get_mut(group_id) else {
+            return JoinResult {
+                generation_id: 0,
+                protocol_name: String::new(),
+                leader_id: String::new(),
+                member_id,
+                members: Vec::new(),
+            };
         };
-
-        JoinResult {
-            generation_id: group.generation_id,
-            protocol_name: group.protocol_name.clone(),
-            leader_id,
-            member_id,
-            members,
+        if !completed_in_time && group.preparing_round == Some(my_round) {
+            // Rebalance timeout elapsed: evict unresponsive members that failed to rejoin.
+            group.finalize_rebalance(true, Instant::now());
         }
+        group.build_join_result(member_id)
     }
 
     pub async fn sync_group(
@@ -198,8 +403,17 @@ impl GroupCoordinator {
     ) -> Result<Bytes, i16> {
         let wait_rx = {
             let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(g) = groups.get_mut(group_id) {
+                g.evict_expired(Instant::now());
+            }
             verify_member(&groups, group_id, generation_id, member_id)?;
             let group = groups.get_mut(group_id).unwrap();
+            if group.preparing_round.is_some() {
+                return Err(27); // REBALANCE_IN_PROGRESS
+            }
+            if let Some(m) = group.members.get_mut(member_id) {
+                m.last_heartbeat = Instant::now();
+            }
             let is_leader = group.leader_id.as_deref() == Some(member_id);
             if is_leader {
                 // Only the elected group leader may publish assignments for this generation.
@@ -255,7 +469,10 @@ impl GroupCoordinator {
         generation_id: i32,
         member_id: &str,
     ) -> Result<(), i16> {
-        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = groups.get_mut(group_id) {
+            g.evict_expired(Instant::now());
+        }
         if generation_id == -1 && member_id.is_empty() {
             // Standalone assign() consumer or AdminClient offset alter (allowed on unknown/empty groups).
             return match groups.get(group_id) {
@@ -268,10 +485,22 @@ impl GroupCoordinator {
     }
 
     pub async fn heartbeat(&self, group_id: &str, generation_id: i32, member_id: &str) -> i16 {
-        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
-        match verify_member(&groups, group_id, generation_id, member_id) {
-            Ok(_) => 0,
-            Err(code) => code,
+        let now = Instant::now();
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = groups.get_mut(group_id) {
+            g.evict_expired(now);
+        }
+        if let Err(code) = verify_member(&groups, group_id, generation_id, member_id) {
+            return code;
+        }
+        let group = groups.get_mut(group_id).unwrap();
+        if let Some(m) = group.members.get_mut(member_id) {
+            m.last_heartbeat = now;
+        }
+        if group.preparing_round.is_some() {
+            27 // REBALANCE_IN_PROGRESS: tells member to immediately call JoinGroup
+        } else {
+            0
         }
     }
 
@@ -279,6 +508,7 @@ impl GroupCoordinator {
     /// (`0` if removed, `25 UNKNOWN_MEMBER_ID` if absent). Bumps `generation_id` when at
     /// least one member was removed and remaining members must rebalance.
     pub async fn leave_group(&self, group_id: &str, member_ids: &[String]) -> Vec<(String, i16)> {
+        let now = Instant::now();
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let Some(group) = groups.get_mut(group_id) else {
             return member_ids.iter().map(|id| (id.clone(), 25)).collect();
@@ -288,16 +518,26 @@ impl GroupCoordinator {
         for id in member_ids {
             if group.members.remove(id).is_some() {
                 any_removed = true;
-                if group.leader_id.as_deref() == Some(id.as_str()) {
-                    group.leader_id = group.members.keys().min().cloned();
-                }
+                group.joined_in_round.remove(id);
                 results.push((id.clone(), 0));
             } else {
                 results.push((id.clone(), 25)); // UNKNOWN_MEMBER_ID
             }
         }
-        if any_removed && !group.members.is_empty() {
-            group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
+        if any_removed {
+            group.ensure_valid_leader();
+            if group.preparing_round.is_some() {
+                if group.members.is_empty()
+                    || group
+                        .members
+                        .keys()
+                        .all(|id| group.joined_in_round.contains(id))
+                {
+                    group.finalize_rebalance(false, now);
+                }
+            } else if !group.members.is_empty() {
+                group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
+            }
         }
         results
     }
@@ -321,16 +561,13 @@ impl GroupCoordinator {
 
     /// Lists all active consumer groups currently coordinated by this broker.
     pub async fn list_groups(&self) -> Vec<(String, String)> {
-        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         groups
-            .iter()
+            .iter_mut()
             .map(|(gid, g)| {
-                let state = if g.members.is_empty() {
-                    "Empty"
-                } else {
-                    "Stable"
-                };
-                (gid.clone(), state.to_string())
+                g.evict_expired(now);
+                (gid.clone(), g.state_str().to_string())
             })
             .collect()
     }
@@ -340,15 +577,11 @@ impl GroupCoordinator {
         &self,
         group_id: &str,
     ) -> Option<(String, String, Vec<MemberState>)> {
-        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
-        let g = groups.get(group_id)?;
-        let state = if g.members.is_empty() {
-            "Empty"
-        } else {
-            "Stable"
-        };
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        let g = groups.get_mut(group_id)?;
+        g.evict_expired(Instant::now());
         Some((
-            state.to_string(),
+            g.state_str().to_string(),
             g.protocol_name.clone(),
             g.members.values().cloned().collect(),
         ))
@@ -358,6 +591,9 @@ impl GroupCoordinator {
     /// Returns Kafka error code: `0` (NONE), `68` (NON_EMPTY_GROUP), or `69` (GROUP_ID_NOT_FOUND).
     pub async fn delete_group(&self, group_id: &str) -> i16 {
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = groups.get_mut(group_id) {
+            g.evict_expired(Instant::now());
+        }
         match groups.get(group_id) {
             None => 69,                             // GROUP_ID_NOT_FOUND
             Some(g) if !g.members.is_empty() => 68, // NON_EMPTY_GROUP
@@ -546,5 +782,143 @@ mod tests {
         assert_eq!(leave_res, vec![(l.member_id, 0), ("unknown-m".into(), 25)]);
         // Remaining follower's old gen=2 heartbeat now sees ILLEGAL_GENERATION (22) to trigger rejoin.
         assert_eq!(coord.heartbeat("sync-g", 2, &f.member_id).await, 22);
+    }
+
+    #[tokio::test]
+    async fn join_group_barrier_synchronizes_members_and_evicts_non_rejoiners() {
+        let coord = GroupCoordinator::new();
+
+        // 1. Member A joins empty group -> immediately becomes gen=1 leader.
+        let a1 = coord
+            .join_group_with_timeouts(
+                "bar-g",
+                "",
+                "range".into(),
+                Bytes::from_static(b"sub-a"),
+                5000,
+                2000,
+            )
+            .await;
+        assert_eq!(a1.generation_id, 1);
+        assert_eq!(a1.leader_id, a1.member_id);
+        assert_eq!(a1.members.len(), 1);
+
+        // 2. Member B joins with rebalance_timeout=2000ms -> enters PreparingRebalance and waits for A.
+        let c_b = coord.clone();
+        let b_task = tokio::spawn(async move {
+            c_b.join_group_with_timeouts(
+                "bar-g",
+                "",
+                "range".into(),
+                Bytes::from_static(b"sub-b"),
+                5000,
+                2000,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // While B is waiting at the barrier, A's heartbeat MUST get 27 (REBALANCE_IN_PROGRESS).
+        assert_eq!(coord.heartbeat("bar-g", 1, &a1.member_id).await, 27);
+        assert_eq!(
+            coord.describe_group("bar-g").await.unwrap().0,
+            "PreparingRebalance"
+        );
+
+        // 3. A responds by calling JoinGroup -> barrier releases BOTH A and B on gen=2!
+        let a2 = coord
+            .join_group_with_timeouts(
+                "bar-g",
+                &a1.member_id,
+                "range".into(),
+                Bytes::from_static(b"sub-a"),
+                5000,
+                2000,
+            )
+            .await;
+        let b2 = b_task.await.unwrap();
+        assert_eq!(a2.generation_id, 2);
+        assert_eq!(b2.generation_id, 2);
+        assert_eq!(a2.leader_id, b2.leader_id);
+        // Exactly one leader sees both members; follower sees empty list.
+        if a2.leader_id == a2.member_id {
+            assert_eq!(a2.members.len(), 2);
+            assert!(b2.members.is_empty());
+        } else {
+            assert_eq!(b2.members.len(), 2);
+            assert!(a2.members.is_empty());
+        }
+        assert_eq!(coord.describe_group("bar-g").await.unwrap().0, "Stable");
+
+        // 4. Rebalance timeout eviction: C joins with 80ms rebalance timeout, A & B never rejoin ->
+        //    after 80ms A & B are evicted and C becomes sole gen=3 leader!
+        let c3 = coord
+            .join_group_with_timeouts(
+                "bar-g",
+                "",
+                "range".into(),
+                Bytes::from_static(b"sub-c"),
+                5000,
+                80,
+            )
+            .await;
+        assert_eq!(c3.generation_id, 3);
+        assert_eq!(c3.leader_id, c3.member_id);
+        assert_eq!(c3.members.len(), 1);
+        assert_eq!(coord.heartbeat("bar-g", 2, &a1.member_id).await, 25);
+        assert_eq!(coord.heartbeat("bar-g", 2, &b2.member_id).await, 25);
+    }
+
+    #[tokio::test]
+    async fn session_timeout_evicts_silent_member_and_notifies_survivor() {
+        let coord = GroupCoordinator::new();
+
+        // A has short 80ms session timeout; B joins and A rejoins through the barrier into gen=2.
+        let a1 = coord
+            .join_group_with_timeouts(
+                "ttl-g",
+                "",
+                "range".into(),
+                Bytes::from_static(b"a"),
+                80,
+                500,
+            )
+            .await;
+        let c_b = coord.clone();
+        let b_task = tokio::spawn(async move {
+            c_b.join_group_with_timeouts(
+                "ttl-g",
+                "",
+                "range".into(),
+                Bytes::from_static(b"b"),
+                5000,
+                500,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let a = coord
+            .join_group_with_timeouts(
+                "ttl-g",
+                &a1.member_id,
+                "range".into(),
+                Bytes::from_static(b"a"),
+                80,
+                500,
+            )
+            .await;
+        let b = b_task.await.unwrap();
+        assert_eq!(a.generation_id, 2);
+        assert_eq!(b.generation_id, 2);
+
+        // Wait past A's 80ms session timeout while B stays alive.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let evicted = coord.evict_expired_members();
+        assert_eq!(evicted, 1);
+
+        // A is gone (25 UNKNOWN_MEMBER_ID); B sees bumped generation (22 ILLEGAL_GENERATION).
+        assert_eq!(coord.heartbeat("ttl-g", 2, &a.member_id).await, 25);
+        assert_eq!(coord.heartbeat("ttl-g", 2, &b.member_id).await, 22);
+        assert_eq!(coord.heartbeat("ttl-g", 3, &b.member_id).await, 0);
     }
 }
