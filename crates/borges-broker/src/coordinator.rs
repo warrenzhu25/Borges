@@ -332,4 +332,85 @@ mod tests {
             "expected ~25% (100/400) groups moved on 3->4, got {moved}"
         );
     }
+
+    #[tokio::test]
+    async fn coordinator_fencing_heartbeat_leave_evict_mutant_killers() {
+        let coord = GroupCoordinator::new();
+
+        // 1. Standalone offset commit (gen=-1, member="") allowed on unknown/empty group.
+        assert_eq!(coord.validate_offset_commit("g1", -1, "").await, Ok(()));
+        // Managed commit (gen=0, member="") rejected on unknown group.
+        assert_eq!(coord.validate_offset_commit("g1", 0, "").await, Err(25));
+        // Heartbeat on unknown group -> 25 (UNKNOWN_MEMBER_ID).
+        assert_eq!(coord.heartbeat("g1", 1, "m1").await, 25);
+
+        // 2. First member joins -> becomes leader, receives non-empty members list, gen=1.
+        let j1 = coord
+            .join_group("g1", "", "range".into(), Bytes::from_static(b"meta1"))
+            .await;
+        assert_eq!(j1.generation_id, 1);
+        assert_eq!(j1.leader_id, j1.member_id);
+        assert_eq!(j1.members.len(), 1);
+        assert_eq!(j1.protocol_name, "range");
+
+        // 3. Second member joins with empty protocol -> preserves "range", follower gets empty members list!
+        let j2 = coord
+            .join_group("g1", "", String::new(), Bytes::from_static(b"meta2"))
+            .await;
+        assert_eq!(j2.generation_id, 2);
+        assert_eq!(j2.leader_id, j1.member_id);
+        assert_ne!(j2.member_id, j1.member_id);
+        assert!(
+            j2.members.is_empty(),
+            "non-leader must receive empty members list"
+        );
+        assert_eq!(j2.protocol_name, "range");
+
+        // 4. Standalone offset commit (gen=-1, member="") REJECTED while group has active members!
+        assert_eq!(coord.validate_offset_commit("g1", -1, "").await, Err(22));
+        // Valid gen=2 commit accepted; stale gen=1 rejected with 22; unknown member with 25.
+        assert_eq!(
+            coord.validate_offset_commit("g1", 2, &j1.member_id).await,
+            Ok(())
+        );
+        assert_eq!(
+            coord.validate_offset_commit("g1", 1, &j1.member_id).await,
+            Err(22)
+        );
+        assert_eq!(
+            coord.validate_offset_commit("g1", 2, "ghost").await,
+            Err(25)
+        );
+
+        // 5. Heartbeat checks: valid -> 0, stale gen -> 22, unknown member -> 25.
+        assert_eq!(coord.heartbeat("g1", 2, &j1.member_id).await, 0);
+        assert_eq!(coord.heartbeat("g1", 1, &j1.member_id).await, 22);
+        assert_eq!(coord.heartbeat("g1", 2, "ghost").await, 25);
+
+        // 6. Leader leaves -> member 2 becomes leader; if all leave -> standalone commit allowed again.
+        coord
+            .leave_group("g1", std::slice::from_ref(&j1.member_id))
+            .await;
+        assert_eq!(coord.heartbeat("g1", 2, &j1.member_id).await, 25);
+        let j2_rejoin = coord
+            .join_group(
+                "g1",
+                &j2.member_id,
+                "range".into(),
+                Bytes::from_static(b"m2"),
+            )
+            .await;
+        assert_eq!(j2_rejoin.leader_id, j2.member_id);
+        assert_eq!(j2_rejoin.members.len(), 1);
+
+        coord
+            .leave_group("g1", std::slice::from_ref(&j2.member_id))
+            .await;
+        assert_eq!(coord.validate_offset_commit("g1", -1, "").await, Ok(()));
+
+        // 7. Evict group removes all cached state.
+        assert!(coord.describe_group("g1").await.is_some());
+        coord.evict_group("g1").await;
+        assert!(coord.describe_group("g1").await.is_none());
+    }
 }

@@ -410,15 +410,28 @@ enum SimEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SimDefect {
     None,
-    /// Swaps the stored `record_id` of two adjacent offsets in S3 payload (invisible to
-    /// set-equality + contiguous-offset checks, caught immediately by Ordered-History Oracle!).
+    /// 1. Swaps the stored `record_id` of two adjacent offsets in S3 payload.
     SwapAdjacentRecordOrder,
-    /// Drops a live S3 object during GC without checking `is_object_referenced`.
+    /// 2. Drops a live S3 object during GC without checking `is_object_referenced`.
     GcDeleteLiveObject,
-    /// Drops a committed record payload from the uploaded S3 object.
+    /// 3. Drops a committed record payload from the uploaded S3 object.
     DropCommittedRecord,
-    /// Overwrites the new record payload with the previous offset's `record_id` (duplicate + loss).
+    /// 4. Overwrites the new record payload with the previous offset's `record_id` (dup + loss).
     DuplicatePreviousRecord,
+    /// 5. Injects an unissued phantom record ID into a live S3 object.
+    PhantomUnackedRecordInS3,
+    /// 6. Commits a segment with a +1 offset gap (`base_offset + 1`).
+    CommitOutOfOrderOffsetGap,
+    /// 7. Advances `pm.next_offset` ahead of the last committed segment's `next_offset`.
+    PrematureTailMismatch,
+    /// 8. Marks a rejected stale-lease write as `Acked` in the client oracle (lost acked write).
+    AckRejectedWriteAsDurable,
+    /// 9. Deletes a shared 2-partition Streamset object immediately after only 1 partition prunes.
+    GcDeleteSharedStreamsetEarly,
+    /// 10. Forces a zombie stale-epoch commit into `MetaStateData` bypassing lease fencing.
+    BypassLeaseFencingZombieCommit,
+    /// 11. Appends a duplicate overlapping segment covering an already-committed offset.
+    DuplicateOffsetAcrossSegments,
 }
 
 #[derive(Debug, Clone)]
@@ -617,6 +630,19 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                         {
                             obj_records.insert((p, off), prev_rec);
                         }
+                    } else if defect == SimDefect::PhantomUnackedRecordInS3
+                        && !obj_records.is_empty()
+                    {
+                        let first_key = *obj_records.keys().next().unwrap();
+                        obj_records.insert(first_key, 0xDEAD_BEEF_9999);
+                    } else if defect == SimDefect::CommitOutOfOrderOffsetGap && !commits.is_empty()
+                    {
+                        let c0 = &mut commits[0];
+                        let pk = MetaStateData::part_key(&c0.topic, c0.partition);
+                        if !meta.partitions[&pk].segments.is_empty() {
+                            c0.entry.base_offset += 1;
+                            c0.entry.next_offset += 1;
+                        }
                     }
 
                     s3_payloads.insert(obj_key.clone(), obj_records);
@@ -624,10 +650,24 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                         commit_id: Some(commit_id.clone()),
                         commits: commits.clone(),
                     });
-                    if defect == SimDefect::GcDeleteLiveObject
-                        && matches!(resp, MetaResponse::CommitResult(Ok(())))
-                    {
-                        s3_payloads.remove(&obj_key);
+                    if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
+                        if defect == SimDefect::GcDeleteLiveObject {
+                            s3_payloads.remove(&obj_key);
+                        } else if defect == SimDefect::PrematureTailMismatch
+                            && let Some(c0) = commits.first()
+                        {
+                            let pk = MetaStateData::part_key(&c0.topic, c0.partition);
+                            meta.partitions.get_mut(&pk).unwrap().next_offset += 5;
+                        } else if defect == SimDefect::DuplicateOffsetAcrossSegments
+                            && let Some(c0) = commits.first()
+                        {
+                            let pk = MetaStateData::part_key(&c0.topic, c0.partition);
+                            meta.partitions
+                                .get_mut(&pk)
+                                .unwrap()
+                                .segments
+                                .push(c0.entry.clone());
+                        }
                     }
                     if matches!(resp, MetaResponse::CommitResult(Ok(()))) {
                         if *lose_reply {
@@ -699,12 +739,43 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                     });
                     if matches!(resp, MetaResponse::CommitResult(Err(_))) {
                         milestones.stale_lease_commit_rejected += 1;
-                        oracle.record_write(
-                            rec_id,
-                            *partition,
-                            pm.next_offset,
-                            WriteOutcome::Rejected,
-                        );
+                        if defect == SimDefect::AckRejectedWriteAsDurable {
+                            oracle.record_write(
+                                rec_id,
+                                *partition,
+                                pm.next_offset,
+                                WriteOutcome::Acked,
+                            );
+                        } else if defect == SimDefect::BypassLeaseFencingZombieCommit {
+                            // Inject zombie segment directly into metadata bypassing epoch check!
+                            let zkey = format!("streamsets/zombie-{rec_id}.bst");
+                            let mut zobj = BTreeMap::new();
+                            zobj.insert((*partition, pm.next_offset), rec_id);
+                            s3_payloads.insert(zkey.clone(), zobj);
+                            let m = meta.partitions.get_mut(&pk).unwrap();
+                            m.segments.push(SegmentEntry {
+                                base_offset: pm.next_offset,
+                                next_offset: pm.next_offset + 1,
+                                object_key: zkey,
+                                byte_offset: 0,
+                                byte_len: 16,
+                                max_timestamp_ms: 0,
+                            });
+                            m.next_offset += 1;
+                            oracle.record_write(
+                                rec_id,
+                                *partition,
+                                pm.next_offset,
+                                WriteOutcome::Rejected,
+                            );
+                        } else {
+                            oracle.record_write(
+                                rec_id,
+                                *partition,
+                                pm.next_offset,
+                                WriteOutcome::Rejected,
+                            );
+                        }
                     } else {
                         return Err(format!(
                             "STALE LEASE VIOLATION: zombie epoch {stale_epoch} accepted on {pk} (actual {})",
@@ -770,6 +841,9 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                     oracle.mark_pruned(*partition, prune_up_to);
 
                     if other_refs_same {
+                        if defect == SimDefect::GcDeleteSharedStreamsetEarly {
+                            s3_payloads.remove(&target_obj);
+                        }
                         if meta.pending_gc_objects.contains_key(&target_obj) {
                             return Err(format!(
                                 "SHARED GC VIOLATION: {target_obj} tombstoned while p{other_p} still references it"
@@ -1132,8 +1206,8 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
 }
 
 #[test]
-fn layer3a_sync_dst_mutation_self_test_catches_all_four_defects() {
-    let trace = generate_action_trace(42, 80, SwarmProfile::full());
+fn layer3a_sync_dst_mutation_self_test_catches_all_eleven_defects() {
+    let trace = generate_action_trace(42, 120, SwarmProfile::full());
     let cases = [
         (SimDefect::SwapAdjacentRecordOrder, "ORDERING VIOLATION"),
         (SimDefect::GcDeleteLiveObject, "GC DATA LOSS"),
@@ -1141,6 +1215,25 @@ fn layer3a_sync_dst_mutation_self_test_catches_all_four_defects() {
         (
             SimDefect::DuplicatePreviousRecord,
             "DURABILITY/DUP VIOLATION",
+        ),
+        (SimDefect::PhantomUnackedRecordInS3, "PHANTOM RECORD"),
+        (
+            SimDefect::CommitOutOfOrderOffsetGap,
+            "non-contiguous segments",
+        ),
+        (SimDefect::PrematureTailMismatch, "tail mismatch"),
+        (
+            SimDefect::AckRejectedWriteAsDurable,
+            "DURABILITY/DUP VIOLATION",
+        ),
+        (SimDefect::GcDeleteSharedStreamsetEarly, "GC DATA LOSS"),
+        (
+            SimDefect::BypassLeaseFencingZombieCommit,
+            "REJECTED WRITE LEAKED",
+        ),
+        (
+            SimDefect::DuplicateOffsetAcrossSegments,
+            "non-contiguous segments",
         ),
     ];
     for (defect, expected_substr) in cases {
