@@ -662,7 +662,9 @@ async fn run_adversarial_suite() -> Result<()> {
     // ------------------------------------------------------------------
     // Scenario 1: Partition Fan-Out Scaling (10 -> 200 -> 1000 partitions, 256B small msgs)
     // ------------------------------------------------------------------
-    println!("[Scenario 1] Partition Fan-Out Scaling (256B high-entropy msgs, io_uring WAL)");
+    println!(
+        "[Scenario 1] Partition Fan-Out Scaling (256B high-entropy msgs, group-commit pwrite WAL)"
+    );
     for num_parts in [10usize, 200, 1000] {
         let dir =
             std::env::temp_dir().join(format!("borges-adv-s1-{num_parts}-{}", std::process::id()));
@@ -1153,12 +1155,17 @@ async fn run_universal_kafka_bench(
                 None
             };
 
-            let chan_cap = if open_loop_interval.is_some() {
+            let in_flight_cap = if open_loop_interval.is_some() {
                 in_flight.max(4096)
             } else {
-                in_flight
+                in_flight.max(1)
             };
-            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::channel::<Instant>(chan_cap);
+            let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(in_flight_cap));
+            let writer_sem = Arc::clone(&in_flight_sem);
+            let (ts_tx, mut ts_rx) = tokio::sync::mpsc::channel::<(
+                Instant,
+                tokio::sync::OwnedSemaphorePermit,
+            )>(in_flight_cap);
             let writer_task = tokio::spawn(async move {
                 let mut seq = 0usize;
                 loop {
@@ -1171,6 +1178,11 @@ async fn run_universal_kafka_bench(
                     }
                     let t0 = if let Some(iv) = open_loop_interval {
                         let scheduled = start + iv.mul_f64(seq as f64);
+                        if let Some(dl) = deadline
+                            && scheduled >= dl
+                        {
+                            break;
+                        }
                         let now = Instant::now();
                         if scheduled > now {
                             tokio::time::sleep(scheduled - now).await;
@@ -1179,14 +1191,19 @@ async fn run_universal_kafka_bench(
                     } else {
                         Instant::now()
                     };
+                    let permit = writer_sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("in-flight semaphore closed"))?;
                     let frame = match &single_frame {
                         Some(f) => f.clone(),
                         None => {
-                            let pid = ((cid + seq * clients) as i32) % partitions.max(1);
+                            let pid = ((cid + seq) as i32) % partitions.max(1);
                             encode_produce(pid, batch.clone())?
                         }
                     };
-                    if ts_tx.send(t0).await.is_err() {
+                    if ts_tx.send((t0, permit)).await.is_err() {
                         anyhow::bail!("reader exited");
                     }
                     writer.write_all(&frame).await?;
@@ -1204,7 +1221,7 @@ async fn run_universal_kafka_bench(
             });
             let mut len_buf = [0u8; 4];
             let mut resp_buf = Vec::new();
-            while let Some(t0) = ts_rx.recv().await {
+            while let Some((t0, _permit)) = ts_rx.recv().await {
                 reader.read_exact(&mut len_buf).await?;
                 let rlen = i32::from_be_bytes(len_buf) as usize;
                 resp_buf.resize(rlen, 0);
@@ -1413,6 +1430,11 @@ async fn run_universal_kafka_fetch_bench(
                     let hwm = part.high_watermark;
                     let rec_bytes = part.records.as_ref().map_or(0, |b| b.len());
                     if rec_bytes == 0 {
+                        if offset < hwm {
+                            anyhow::bail!(
+                                "Fetch returned 0 bytes on partition {pid} at offset {offset} < hwm {hwm}"
+                            );
+                        }
                         break;
                     }
                     total_bytes += rec_bytes;
@@ -1421,9 +1443,13 @@ async fn run_universal_kafka_fetch_bench(
                     total_batches += bcount;
                     match next_off {
                         Some(n) if n > offset => offset = n,
-                        _ => break,
+                        _ => {
+                            anyhow::bail!(
+                                "Fetch failed to advance offset on partition {pid} (offset={offset}, hwm={hwm}, rec_bytes={rec_bytes})"
+                            );
+                        }
                     }
-                    if hwm > 0 && offset >= hwm {
+                    if offset >= hwm {
                         break;
                     }
                 }
@@ -1510,18 +1536,25 @@ async fn run_tcp_bench(
     );
     let server_task = tokio::spawn(async move { broker.serve(listener).await });
 
+    let compacted_rows = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let compaction_errs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let compaction_task = if concurrent_compaction {
         let compactor = LakehouseCompactor::new(store, meta, 2)?;
+        let rows_ctr = Arc::clone(&compacted_rows);
+        let errs_ctr = Arc::clone(&compaction_errs);
         Some(tokio::spawn(async move {
-            let mut total_compacted = 0usize;
             loop {
-                if let Ok(rep) = compactor.compact_topic("bench").await {
-                    total_compacted += rep.rows_compacted;
+                match compactor.compact_topic("bench").await {
+                    Ok(rep) => {
+                        rows_ctr
+                            .fetch_add(rep.rows_compacted, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        errs_ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(error = %e, "concurrent compaction cycle failed");
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if total_compacted == usize::MAX {
-                    break;
-                }
             }
         }))
     } else {
@@ -1597,6 +1630,11 @@ async fn run_tcp_bench(
         t.abort();
     }
     server_task.abort();
+    if concurrent_compaction {
+        let rows = compacted_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let errs = compaction_errs.load(std::sync::atomic::Ordering::Relaxed);
+        println!("concurrent_compaction: rows_compacted={rows}, errors={errs}");
+    }
 
     all_lats.sort_unstable();
     let pct = |v: &[u64], p: f64| v[((v.len() - 1) as f64 * p) as usize];
@@ -1811,7 +1849,12 @@ async fn run_bench_autoscale_handover(
                     let _ = ResponseHeader::decode(&mut bytes, FetchResponse::header_version(11))
                         .unwrap();
                     let resp = FetchResponse::decode(&mut bytes, 11).unwrap();
-                    assert_eq!(resp.responses[0].partitions[0].error_code, 0);
+                    let part = &resp.responses[0].partitions[0];
+                    assert_eq!(part.error_code, 0);
+                    assert!(
+                        part.records.as_ref().is_some_and(|b| !b.is_empty()),
+                        "autoscale cold fetch returned empty records"
+                    );
                     lats.push(t0.elapsed().as_micros() as u64);
                 }
                 lats
