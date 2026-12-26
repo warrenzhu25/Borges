@@ -32,9 +32,9 @@
 
 `GroupCoordinator` 在本机内存中通过读写锁维护所负责消费组的软状态（成员表、协议名、`leader_id`、单调递增的 `generation_id` 与分配发布状态 `assigned_gen`）：
 
-- **`JoinGroup`**：对空 `member_id` 使用进程启动随机数（`BOOT_NONCE`）加原子序号生成 `borges-m-{nonce}-{seq}`，避免跨重启或跨协调器切换时发生成员 ID 碰撞；每次加入递增 `generation_id` 并清空全员旧分配；若当前无 Leader 或旧 Leader 已不在成员表，选举新加入者为 Leader。仅 Leader 收到完整成员列表，Follower 收到空列表。
-- **`SyncGroup`**：严格校验成员存在（否则返回 `25 UNKNOWN_MEMBER_ID`）与世代号匹配（否则返回 `22 ILLEGAL_GENERATION`）。**仅允许 elected Leader 写入本代分配表**并广播 `assign_tx`；若 Follower 先于 Leader 抵达，会在释放锁后通过 `watch` 通道阻塞等待 Leader 发布本代分配（超时返回 `27 REBALANCE_IN_PROGRESS`），防止 Follower 拿到空分配导致分区被永久孤立。
-- **`Heartbeat` 与 `LeaveGroup`**：`Heartbeat` 在读锁下校验成员存在与世代匹配；`LeaveGroup` 按协议版本（`v0..v2` 单成员、`v3+` 多成员列表）逐个移除成员并返回逐成员错误码（未知成员返回 `25`），若旧 Leader 离组则按字典序最小成员 ID 确定性选出新 Leader；只要实际移除了成员且组内仍有剩余成员，立刻递增 `generation_id` 通知其余成员重平衡。
+- **`JoinGroup`（多成员同步屏障）**：对空 `member_id` 使用进程启动随机数（`BOOT_NONCE`）加原子序号生成 `borges-m-{nonce}-{seq}`，避免跨重启或跨协调器切换时发生成员 ID 碰撞；当已有活跃成员的消费组收到新的 `JoinGroup`（且 `rebalance_timeout_ms > 0`）时，组进入 `PreparingRebalance` 状态，在途成员的 `Heartbeat` 会立即收到 `27 REBALANCE_IN_PROGRESS` 触发重新入组。所有已知成员全部到达——或达到 `rebalance_timeout` 驱逐未重连的僵尸成员——后，协调器**统一递增一次 `generation_id`**、清空旧分配并唤醒全部等待者，使所有成员汇聚在同一个世代，彻底消除并发入组时的世代乒乓。仅 Leader 收到排序后的完整成员列表，Follower 收到空列表。
+- **`SyncGroup`**：严格校验成员存在（否则返回 `25 UNKNOWN_MEMBER_ID`）、世代号匹配（否则返回 `22 ILLEGAL_GENERATION`）且未处于 `PreparingRebalance`（否则返回 `27`）。**仅允许 elected Leader 写入本代分配表**并广播 `assign_tx`；若 Follower 先于 Leader 抵达，会在释放锁后通过 `watch` 通道阻塞等待 Leader 发布本代分配（超时返回 `27 REBALANCE_IN_PROGRESS`），防止 Follower 拿到空分配导致分区被永久孤立。
+- **`Heartbeat`、`session_timeout_ms` 驱逐与 `LeaveGroup`**：每个成员记录 `session_timeout` 与 `last_heartbeat`，每次 `JoinGroup`/`SyncGroup`/`Heartbeat` 都会刷新心跳时间戳；入口惰性检查与 `BorgesBroker::serve` 启动的每秒后台 `spawn_reaper` 任务共同清理超时失联成员（若剩余成员非空则自动升代通知存活成员重平衡，若处于 `PreparingRebalance` 且剩余成员均已入组则立即放行屏障）。`LeaveGroup` 按协议版本（`v0..v2` 单成员、`v3+` 多成员列表）逐个移除成员并返回逐成员错误码（未知成员返回 `25`），若旧 Leader 离组则按字典序最小成员 ID 确定性选出新 Leader。
 - **`OffsetCommit` 与 `OffsetFetch`**：`validate_offset_commit` 区分无组独立提交（`generation_id == -1 && member_id.is_empty()`，仅当组无活跃受管成员时放行，否则返回 `22`）与受管提交（必须同时命中活跃成员与当前 `generation_id`）。通过内存围栏后写入共享存储，存储瞬时失败返回可重试错误码 `15`（`COORDINATOR_NOT_AVAILABLE`）。`OffsetFetch` 统一支持 v0–v7 单组与 v8 批量多组，以及 `topics == null` 查询全部分区偏移。
 
 ---
@@ -58,16 +58,14 @@
 
 ---
 
-## 四、当前仍保留的架构级边界与修复路线
+## 四、当前仍保留的架构级边界与演进路线
 
-在把协调器推向完整生产级 Classic Consumer Group 语义之前，还有四项必须正视的边界：
+在引入多成员 `JoinGroup` 同步屏障（`PreparingRebalance`）与 `session_timeout_ms` 惰性+后台驱逐后，标准多客户端重平衡与僵尸成员清理已经闭环；剩余两项中长期演进边界如下：
 
-1. **多成员并发 `JoinGroup` 缺少四态汇聚状态机**：当前每次 `JoinGroup` 都会立即自增 `generation_id` 并返回，缺少 `Empty / PreparingRebalance / CompletingRebalance / Stable` 汇聚窗口与心跳 `27 REBALANCE_IN_PROGRESS` 响应。对于单成员消费组完全正常，但 2 个及以上标准客户端并发重平衡时可能互相作废世代导致难以收敛，需要引入带 `rebalance_timeout` 的 Join 汇聚屏障。
-2. **存活视图不一致窗口与 Raft 侧端到端围栏**：HRW 保证相同输入产生相同输出，但不保证扩缩容瞬间所有节点看到同一份存活视图；此外 `validate_offset_commit` 释放读锁后才异步写 `MetaStore`，在途提交缺乏存储层 `coordinator_epoch` 校验。根治方案是在 Raft 状态机 apply 时校验协调器归属或单调持久化 `group_epoch`，并对 `OffsetFetch` 使用线性一致读。
-3. **缺少成员心跳超时清理与主动后台驱逐**：若消费进程被 `SIGKILL` 强杀且未发 `LeaveGroup`，其成员记录会滞留在内存中（若死掉的是 Leader 还会阻塞改选）；同时纯惰性 `evict_group` 在组迁走后若无回访请求，可能导致内存残留与回切时旧状态复活。需引入基于 `AtomicU64` 心跳时间戳的后台周期巡检，同时踢出超时成员并清理已失去归属的组。
-4. **协议协商与管理 API 联动**：当前 `JoinGroup` 直接采用 `protocols.first()` 而非多成员交集协商；`OffsetCommit` 暂未持久化 `metadata` 与 `leader_epoch`；`OffsetFetch` v0–v1 协议本身不含顶层错误码，需在低版本客户端场景下逐分区回填 `16`。
+1. **存活视图不一致窗口与 Raft 侧端到端围栏**：HRW 保证相同输入产生相同输出，但不保证扩缩容瞬间所有节点看到同一份存活视图；此外 `validate_offset_commit` 释放锁后才异步写 `MetaStore`，在途提交缺乏存储层 `coordinator_epoch` 校验。根治方案是在 Raft 状态机 apply 时校验协调器归属或单调持久化 `group_epoch`，并对 `OffsetFetch` 使用线性一致读。
+2. **协议协商与管理 API 细节**：当前 `JoinGroup` 直接采用 `protocols.first()` 而非多成员交集协商；`OffsetCommit` 暂未持久化 `metadata` 与 `leader_epoch`；`OffsetFetch` v0–v1 协议本身不含顶层错误码，需在低版本客户端场景下逐分区回填 `16`。
 
-归根结底，消费组协调必须分别回答三个彼此相关、却不能互相替代的问题：**Rendezvous 哈希回答的是“大家看到同一份成员名单时，谁来负责这个消费组”；世代围栏回答的是“成员变化之后，哪些请求仍然有效”；而持久化层的所有权校验回答的是“协调器本身变化之后，谁还有权修改已提交的偏移量”。**
+归根结底，消费组协调必须分别回答三个彼此相关、却不能互相替代的问题：**Rendezvous 哈希回答的是“大家看到同一份成员名单时，谁来负责这个消费组”；世代围栏与同步屏障回答的是“成员变化之后，如何把存活成员汇聚到同一世代并拒绝过期请求”；而持久化层的所有权校验回答的是“协调器本身变化之后，谁还有权修改已提交的偏移量”。**
 
 ---
 
@@ -76,6 +74,8 @@
 协调器单元测试（位于 `crates/borges-broker/src/coordinator.rs`）：
 - Rendezvous 确定性、输入顺序无关性与 3 扩 4 最小扰动：`rendezvous_coordinator_is_deterministic_and_minimal_disruption`
 - 世代围栏、独立提交保护、SyncGroup 屏障、离组升代与驱逐：`coordinator_fencing_heartbeat_leave_evict_mutant_killers`
+- 多成员 `JoinGroup` 同步屏障、`27 REBALANCE_IN_PROGRESS` 唤醒与超时未重连驱逐：`join_group_barrier_synchronizes_members_and_evicts_non_rejoiners`
+- `session_timeout_ms` 静默成员驱逐与存活成员升代通知：`session_timeout_evicts_silent_member_and_notifies_survivor`
 
 Broker TCP 集成与实机 E2E：
 - 消费组完整生命周期与重启偏移持久化：`consumer_group_lifecycle_and_offset_persistence_across_restart`（`crates/borges-broker/src/tests.rs`）
