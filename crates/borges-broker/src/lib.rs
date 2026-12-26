@@ -1340,126 +1340,61 @@ async fn dispatch_request(
             // Clamp long-poll wait to [0, 30_000] ms; `min_bytes <= 0` returns immediately.
             let max_wait_ms = req.max_wait_ms.clamp(0, 30_000) as u64;
             let want_long_poll = max_wait_ms > 0 && req.min_bytes > 0;
-            let single_partition = req.topics.len() == 1 && req.topics[0].partitions.len() == 1;
-            let mut total_records_bytes = 0usize;
-            let topic_resps = if single_partition {
-                let topic = req.topics.into_iter().next().unwrap();
+
+            // Resolve ACL, leader, and partition handles once for both single- and multi-partition Fetch.
+            let mut resolved = Vec::with_capacity(req.topics.len());
+            let mut any_ready = false;
+            let mut waiters = Vec::new();
+            for topic in req.topics {
                 let topic_name = topic.topic.to_string();
-                let part = topic.partitions.into_iter().next().unwrap();
-                let pid = part.partition;
-                let p_max = if part.partition_max_bytes > 0 {
-                    (part.partition_max_bytes as usize).min(max_bytes)
-                } else {
-                    max_bytes
-                };
-                let part_resp = if !sasl_auth.is_none_or(|a| a.can_read(principal, &topic_name)) {
-                    FetchPartitionData::default()
-                        .with_partition_index(pid)
-                        .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
-                } else if !is_partition_leader(cluster, &topic_name, pid) {
-                    FetchPartitionData::default()
-                        .with_partition_index(pid)
-                        .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
-                } else {
-                    match storage.get_or_create_partition(&topic_name, pid).await {
-                        Some(handle) => {
-                            let cur_hwm = handle.high_watermark();
-                            let log_start = storage
-                                .meta_store()
-                                .and_then(|m| m.get_partition_meta(&topic_name, pid).ok())
-                                .map_or(0, |pm| pm.log_start_offset);
-                            if part.fetch_offset > cur_hwm || part.fetch_offset < log_start {
-                                FetchPartitionData::default()
-                                    .with_partition_index(pid)
-                                    .with_error_code(1) // OFFSET_OUT_OF_RANGE
-                                    .with_high_watermark(cur_hwm)
-                                    .with_last_stable_offset(cur_hwm)
-                                    .with_log_start_offset(log_start)
-                            } else {
-                                // Race-free long-poll via watch::Receiver: only park when caught up.
-                                if want_long_poll && part.fetch_offset == cur_hwm {
-                                    let mut hwm_rx = handle.subscribe_hwm();
-                                    let deadline = tokio::time::Instant::now()
-                                        + std::time::Duration::from_millis(max_wait_ms);
-                                    while *hwm_rx.borrow_and_update() <= part.fetch_offset {
-                                        match tokio::time::timeout_at(deadline, hwm_rx.changed())
-                                            .await
-                                        {
-                                            Ok(Ok(())) => {}
-                                            Ok(Err(_)) | Err(_) => break,
-                                        }
-                                    }
-                                }
-                                match handle.fetch(part.fetch_offset, p_max).await {
-                                    Ok(res) => {
-                                        total_records_bytes += res.records.len();
-                                        FetchPartitionData::default()
-                                            .with_partition_index(pid)
-                                            .with_error_code(0)
-                                            .with_high_watermark(res.high_watermark)
-                                            .with_last_stable_offset(res.high_watermark)
-                                            .with_log_start_offset(log_start)
-                                            .with_records(Some(res.records))
-                                    }
-                                    Err(e) => {
-                                        warn!(topic = %topic_name, partition = pid, error = %e, "fetch failed");
-                                        FetchPartitionData::default()
-                                            .with_partition_index(pid)
-                                            .with_error_code(-1)
-                                    }
-                                }
-                            }
-                        }
-                        None => FetchPartitionData::default()
-                            .with_partition_index(pid)
-                            .with_error_code(3),
-                    }
-                };
-                vec![
-                    FetchableTopicResponse::default()
-                        .with_topic(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partitions(vec![part_resp]),
-                ]
-            } else {
-                // Resolve handles first so multi-partition Fetch can long-poll across all
-                // requested partitions and wake as soon as ANY partition receives new data.
-                let mut resolved = Vec::with_capacity(req.topics.len());
-                let mut any_ready = false;
-                let mut waiters = Vec::new();
-                for topic in req.topics {
-                    let topic_name = topic.topic.to_string();
-                    let mut parts = Vec::with_capacity(topic.partitions.len());
-                    for part in topic.partitions {
-                        let pid = part.partition;
-                        let p_max = if part.partition_max_bytes > 0 {
-                            (part.partition_max_bytes as usize).min(max_bytes)
+                let can_read = sasl_auth.is_none_or(|a| a.can_read(principal, &topic_name));
+                let mut parts = Vec::with_capacity(topic.partitions.len());
+                for part in topic.partitions {
+                    let pid = part.partition;
+                    let p_max = if part.partition_max_bytes > 0 {
+                        (part.partition_max_bytes as usize).min(max_bytes)
+                    } else {
+                        max_bytes
+                    };
+                    let access: std::result::Result<borges_storage::PartitionHandle, i16> =
+                        if !can_read {
+                            Err(29) // TOPIC_AUTHORIZATION_FAILED
+                        } else if !is_partition_leader(cluster, &topic_name, pid) {
+                            Err(6) // NOT_LEADER_OR_FOLLOWER
                         } else {
-                            max_bytes
+                            storage
+                                .get_or_create_partition(&topic_name, pid)
+                                .await
+                                .ok_or(3) // UNKNOWN_TOPIC_OR_PARTITION
                         };
-                        if !is_partition_leader(cluster, &topic_name, pid) {
-                            any_ready = true;
-                            parts.push((pid, part.fetch_offset, p_max, None, true));
-                            continue;
-                        }
-                        let handle = storage.get_or_create_partition(&topic_name, pid).await;
-                        if let Some(ref h) = handle {
+                    match &access {
+                        Ok(h) => {
                             let hwm = h.high_watermark();
                             if part.fetch_offset != hwm {
                                 any_ready = true;
                             } else if want_long_poll {
                                 waiters.push((h.subscribe_hwm(), part.fetch_offset));
                             }
-                        } else {
-                            any_ready = true;
                         }
-                        parts.push((pid, part.fetch_offset, p_max, handle, false));
+                        Err(_) => any_ready = true,
                     }
-                    resolved.push((topic_name, parts));
+                    parts.push((pid, part.fetch_offset, p_max, access));
                 }
+                resolved.push((topic_name, parts));
+            }
 
-                if want_long_poll && !any_ready && !waiters.is_empty() {
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+            if want_long_poll && !any_ready && !waiters.is_empty() {
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+                if waiters.len() == 1 {
+                    let (mut rx, target_off) = waiters.into_iter().next().unwrap();
+                    while *rx.borrow_and_update() <= target_off {
+                        match tokio::time::timeout_at(deadline, rx.changed()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
+                    }
+                } else {
                     let wait_futs = waiters.into_iter().map(|(mut rx, target_off)| {
                         Box::pin(async move {
                             while *rx.borrow_and_update() <= target_off {
@@ -1473,64 +1408,79 @@ async fn dispatch_request(
                         tokio::time::timeout_at(deadline, futures::future::select_all(wait_futs))
                             .await;
                 }
+            }
 
+            let fetch_part = |topic_name: String,
+                              pid: i32,
+                              fetch_offset: i64,
+                              p_max: usize,
+                              access: std::result::Result<borges_storage::PartitionHandle, i16>| async move {
+                match access {
+                    Err(code) => (
+                        0usize,
+                        FetchPartitionData::default()
+                            .with_partition_index(pid)
+                            .with_error_code(code),
+                    ),
+                    Ok(handle) => {
+                        let hwm = handle.high_watermark();
+                        let log_start = handle.log_start_offset();
+                        if fetch_offset < log_start || fetch_offset > hwm {
+                            return (
+                                0,
+                                FetchPartitionData::default()
+                                    .with_partition_index(pid)
+                                    .with_error_code(1) // OFFSET_OUT_OF_RANGE
+                                    .with_high_watermark(hwm)
+                                    .with_last_stable_offset(hwm)
+                                    .with_log_start_offset(log_start),
+                            );
+                        }
+                        match handle.fetch(fetch_offset, p_max).await {
+                            Ok(res) => {
+                                let len = res.records.len();
+                                (
+                                    len,
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(0)
+                                        .with_high_watermark(res.high_watermark)
+                                        .with_last_stable_offset(res.high_watermark)
+                                        .with_log_start_offset(log_start)
+                                        .with_records(Some(res.records)),
+                                )
+                            }
+                            Err(e) => {
+                                warn!(topic = %topic_name, partition = pid, error = %e, "fetch failed");
+                                (
+                                    0,
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(-1),
+                                )
+                            }
+                        }
+                    }
+                }
+            };
+
+            let mut total_records_bytes = 0usize;
+            let topic_resps = if resolved.len() == 1 && resolved[0].1.len() == 1 {
+                let (topic_name, mut parts) = resolved.into_iter().next().unwrap();
+                let (pid, fetch_offset, p_max, access) = parts.pop().unwrap();
+                let (len, part_resp) =
+                    fetch_part(topic_name.clone(), pid, fetch_offset, p_max, access).await;
+                total_records_bytes += len;
+                vec![
+                    FetchableTopicResponse::default()
+                        .with_topic(TopicName(StrBytes::from_string(topic_name)))
+                        .with_partitions(vec![part_resp]),
+                ]
+            } else {
                 let topic_futs = resolved.into_iter().map(|(topic_name, parts)| async move {
-                    let part_futs = parts.into_iter().map(
-                        |(pid, fetch_offset, p_max, handle, not_leader)| async move {
-                            if not_leader {
-                                return (
-                                    0,
-                                    FetchPartitionData::default()
-                                        .with_partition_index(pid)
-                                        .with_error_code(6), // NOT_LEADER_OR_FOLLOWER
-                                );
-                            }
-                            match handle {
-                                Some(handle) => {
-                                    let hwm = handle.high_watermark();
-                                    let log_start = handle.log_start_offset();
-                                    if fetch_offset < log_start || fetch_offset > hwm {
-                                        return (
-                                            0,
-                                            FetchPartitionData::default()
-                                                .with_partition_index(pid)
-                                                .with_error_code(1) // OFFSET_OUT_OF_RANGE
-                                                .with_high_watermark(hwm)
-                                                .with_last_stable_offset(hwm)
-                                                .with_log_start_offset(log_start),
-                                        );
-                                    }
-                                    match handle.fetch(fetch_offset, p_max).await {
-                                        Ok(res) => {
-                                            let len = res.records.len();
-                                            (
-                                                len,
-                                                FetchPartitionData::default()
-                                                    .with_partition_index(pid)
-                                                    .with_error_code(0)
-                                                    .with_high_watermark(res.high_watermark)
-                                                    .with_last_stable_offset(res.high_watermark)
-                                                    .with_log_start_offset(log_start)
-                                                    .with_records(Some(res.records)),
-                                            )
-                                        }
-                                        Err(_) => (
-                                            0,
-                                            FetchPartitionData::default()
-                                                .with_partition_index(pid)
-                                                .with_error_code(-1),
-                                        ),
-                                    }
-                                }
-                                None => (
-                                    0,
-                                    FetchPartitionData::default()
-                                        .with_partition_index(pid)
-                                        .with_error_code(3),
-                                ),
-                            }
-                        },
-                    );
+                    let part_futs = parts.into_iter().map(|(pid, off, p_max, access)| {
+                        fetch_part(topic_name.clone(), pid, off, p_max, access)
+                    });
                     let results = futures::future::join_all(part_futs).await;
                     let mut topic_bytes = 0usize;
                     let mut part_resps = Vec::with_capacity(results.len());
@@ -1999,8 +1949,19 @@ async fn dispatch_request(
             let mut topics_out = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let tname = t.topic.to_string();
+                let can_read = sasl_auth.is_none_or(|a| a.can_read(principal, &tname));
                 let mut parts_out = Vec::with_capacity(t.partitions.len());
                 for p in t.partitions {
+                    if !can_read {
+                        parts_out.push(
+                            EpochEndOffset::default()
+                                .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
+                                .with_partition(p.partition)
+                                .with_leader_epoch(-1)
+                                .with_end_offset(-1),
+                        );
+                        continue;
+                    }
                     if !is_partition_leader(cluster, &tname, p.partition) {
                         parts_out.push(
                             EpochEndOffset::default()
