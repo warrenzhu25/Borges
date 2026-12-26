@@ -1,7 +1,8 @@
 //! Multi-partition Streamset flusher.
 //!
 //! Coalesces committed Kafka `RecordBatch`es from multiple partitions into a single
-//! immutable object in `ObjectStore` (`streamsets/seg-{id:016x}.bst`), minimizing
+//! immutable object in `ObjectStore`
+//! (`streamsets/{shard:02x}/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst`), minimizing
 //! S3 PUT calls and enabling zero-data-movement broker failover.
 
 use std::collections::BTreeMap;
@@ -146,7 +147,9 @@ impl StreamsetFlusher {
         cfg: StreamsetConfig,
     ) -> Self {
         let (tx, rx) = mpsc::channel(32_768);
-        let max_buffered_bytes = cfg.max_buffered_bytes.max(1);
+        let max_buffered_bytes = cfg
+            .max_buffered_bytes
+            .clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
         let byte_budget = Arc::new(Semaphore::new(max_buffered_bytes));
         let buffered_bytes = Arc::new(AtomicU64::new(0));
         let backpressure_rejects = Arc::new(AtomicU64::new(0));
@@ -173,10 +176,19 @@ impl StreamsetFlusher {
     }
 
     pub async fn enqueue(&self, batch: PendingBatch) -> Result<()> {
-        let charge = batch.payload.len().max(1).min(self.max_buffered_bytes);
+        if batch.payload.len() > self.max_buffered_bytes {
+            self.backpressure_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err(anyhow::anyhow!(
+                "batch payload ({} bytes) exceeds flusher max_buffered_bytes ({})",
+                batch.payload.len(),
+                self.max_buffered_bytes
+            ));
+        }
+        let charge = batch.payload.len().max(1);
         let charge_u32 = u32::try_from(charge).unwrap_or(u32::MAX);
-        let permit = match tokio::time::timeout(
-            self.enqueue_timeout,
+        let deadline = tokio::time::Instant::now() + self.enqueue_timeout;
+        let permit = match tokio::time::timeout_at(
+            deadline,
             Arc::clone(&self.byte_budget).acquire_many_owned(charge_u32),
         )
         .await
@@ -200,10 +212,19 @@ impl StreamsetFlusher {
             bytes: bytes_u64,
             buffered_bytes: Arc::clone(&self.buffered_bytes),
         };
-        self.tx
-            .send(FlusherCmd::Enqueue(batch, guard))
+        match tokio::time::timeout_at(deadline, self.tx.send(FlusherCmd::Enqueue(batch, guard)))
             .await
-            .map_err(|_| anyhow::anyhow!("StreamsetFlusher task stopped"))
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(anyhow::anyhow!("StreamsetFlusher task stopped")),
+            Err(_) => {
+                self.backpressure_rejects.fetch_add(1, Ordering::Relaxed);
+                Err(anyhow::anyhow!(
+                    "flusher command queue saturated; enqueue timed out after {:?}",
+                    self.enqueue_timeout
+                ))
+            }
+        }
     }
 
     pub async fn flush_now(&self) -> Result<FlushStats> {
@@ -832,6 +853,9 @@ pub async fn run_orphan_s3_sweeper_once(
     };
 
     let min_age_ms = u64::try_from(min_age.as_millis()).unwrap_or(u64::MAX);
+    if min_age_ms == 0 {
+        anyhow::bail!("orphan S3 sweeper refuses to run with min_age < 1ms");
+    }
     while let Some(obj) = list_stream.try_next().await? {
         let key = obj.location.to_string();
         if !key.ends_with(".bst") {
@@ -839,7 +863,7 @@ pub async fn run_orphan_s3_sweeper_once(
         }
         stats.scanned += 1;
         let last_mod_ms = obj.last_modified.timestamp_millis().max(0) as u64;
-        if now_ms.saturating_sub(last_mod_ms) < min_age_ms {
+        if last_mod_ms == 0 || now_ms.saturating_sub(last_mod_ms) < min_age_ms {
             stats.skipped_too_young += 1;
             continue;
         }
