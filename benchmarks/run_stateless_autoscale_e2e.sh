@@ -100,7 +100,7 @@ echo "=== Consuming all 2,000 verifiable records from surviving 3 brokers + S3 =
 "$KAFKA_BIN/kafka-console-consumer.sh" \
   --bootstrap-server 127.0.0.1:19191,127.0.0.1:19192,127.0.0.1:19193 \
   --topic elastic-e2e --from-beginning \
-  --property print.partition=true --property print.offset=true \
+  --formatter-property print.partition=true --formatter-property print.offset=true \
   --timeout-ms 10000 \
   >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
 
