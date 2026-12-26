@@ -195,9 +195,15 @@ impl LakehouseCompactor {
             });
         }
 
-        // 3. Write immutable Parquet file and commit updated snapshot.
+        // 3. Write immutable Parquet file with a unique nonce suffix so concurrent compactors
+        //    never overwrite the same data object, then commit updated snapshot.
         let next_snap_id = snap.snapshot_id + 1;
-        let object_key = format!("lakehouse/{topic}/data/part-{next_snap_id:016x}.parquet");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64)
+            ^ (std::process::id() as u64).rotate_left(32);
+        let object_key =
+            format!("lakehouse/{topic}/data/part-{next_snap_id:016x}-{nonce:016x}.parquet");
         let parquet_len = parquet_bytes.len();
         self.store
             .put(
@@ -251,11 +257,6 @@ impl LakehouseCompactor {
         grace_window: Duration,
         dry_run: bool,
     ) -> Result<CompactionGcCycleReport> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u64, |d| d.as_millis() as u64);
-        let delete_after_ms = now_ms.saturating_add(grace_window.as_millis() as u64);
-
         let topics = self.meta.list_topics()?;
         let mut total_rows = 0usize;
         let mut prune_entries = Vec::new();
@@ -282,7 +283,16 @@ impl LakehouseCompactor {
             }
         }
 
-        let segments_pruned = if !prune_entries.is_empty() {
+        // Compute `now_ms` and `delete_after_ms` AFTER compaction finishes so slow compaction
+        // never eats into the two-phase GC grace window. Respect `dry_run` by skipping Phase 1
+        // destructive metadata pruning when `dry_run == true`.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_millis() as u64);
+        let grace_ms = u64::try_from(grace_window.as_millis()).unwrap_or(u64::MAX);
+        let delete_after_ms = now_ms.saturating_add(grace_ms);
+
+        let segments_pruned = if !dry_run && !prune_entries.is_empty() {
             let meta = Arc::clone(&self.meta);
             tokio::task::spawn_blocking(move || {
                 meta.prune_segments(&prune_entries, delete_after_ms)
@@ -359,16 +369,18 @@ impl LakehouseCompactor {
         max_bytes: usize,
     ) -> Result<Bytes> {
         let snap = self.load_snapshot(topic).await?;
-        let candidate_keys: Vec<String> = snap
+        let mut candidates: Vec<(i64, String)> = snap
             .data_files
             .iter()
-            .filter(|f| {
+            .filter_map(|f| {
                 f.partitions
                     .iter()
-                    .any(|p| p.partition == partition && p.max_offset >= fetch_offset)
+                    .find(|p| p.partition == partition && p.max_offset >= fetch_offset)
+                    .map(|p| (p.min_offset, f.object_key.clone()))
             })
-            .map(|f| f.object_key.clone())
             .collect();
+        candidates.sort_by_key(|(min_off, _)| *min_off);
+        let candidate_keys: Vec<String> = candidates.into_iter().map(|(_, k)| k).collect();
 
         if candidate_keys.is_empty() {
             return Ok(Bytes::new());
@@ -515,27 +527,27 @@ fn read_parquet_partition_records(
             .column(0)
             .as_any()
             .downcast_ref::<Int32Array>()
-            .unwrap();
+            .context("Parquet column 0 (_partition) is not Int32")?;
         let offs = batch
             .column(1)
             .as_any()
             .downcast_ref::<Int64Array>()
-            .unwrap();
+            .context("Parquet column 1 (_offset) is not Int64")?;
         let tss = batch
             .column(2)
             .as_any()
             .downcast_ref::<Int64Array>()
-            .unwrap();
+            .context("Parquet column 2 (_timestamp) is not Int64")?;
         let keys = batch
             .column(3)
             .as_any()
             .downcast_ref::<BinaryArray>()
-            .unwrap();
+            .context("Parquet column 3 (_key) is not Binary")?;
         let vals = batch
             .column(4)
             .as_any()
             .downcast_ref::<BinaryArray>()
-            .unwrap();
+            .context("Parquet column 4 (_value) is not Binary")?;
 
         for row in 0..batch.num_rows() {
             if parts.value(row) == partition && offs.value(row) >= fetch_offset {
