@@ -10,14 +10,25 @@ use anyhow::{Context, Result};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-/// SASL/PLAIN credential verifier with constant-time password comparison and
-/// optional minimal Admin ACL principal allowlist.
+/// Topic-level data-plane ACL rule (`principal:topic_prefix:r|w|rw`).
+#[derive(Clone, Debug)]
+pub struct TopicAclRule {
+    pub principal: String,
+    pub topic_prefix: String,
+    pub allow_read: bool,
+    pub allow_write: bool,
+}
+
+/// SASL/PLAIN credential verifier with constant-time password comparison,
+/// optional Admin ACL allowlist, and optional Topic-level Read/Write ACLs.
 #[derive(Clone, Default)]
 pub struct SaslPlainAuth {
     users: Arc<HashMap<String, String>>,
     /// When `Some`, only listed principals may invoke cluster/topic admin APIs
     /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
     admins: Option<Arc<HashSet<String>>>,
+    /// When `Some`, non-admin principals must match a topic ACL rule to Produce (`w`) or Fetch/ListOffsets (`r`).
+    topic_acls: Option<Arc<Vec<TopicAclRule>>>,
 }
 
 impl std::fmt::Debug for SaslPlainAuth {
@@ -25,6 +36,10 @@ impl std::fmt::Debug for SaslPlainAuth {
         f.debug_struct("SaslPlainAuth")
             .field("user_count", &self.users.len())
             .field("admin_count", &self.admins.as_ref().map(|a| a.len()))
+            .field(
+                "topic_acl_count",
+                &self.topic_acls.as_ref().map(|a| a.len()),
+            )
             .finish()
     }
 }
@@ -34,6 +49,7 @@ impl SaslPlainAuth {
         Self {
             users: Arc::new(users),
             admins: None,
+            topic_acls: None,
         }
     }
 
@@ -94,6 +110,79 @@ impl SaslPlainAuth {
             return true;
         };
         principal.is_some_and(|p| admins.contains(p))
+    }
+
+    /// Configures comma-separated topic-level ACL rules (`user:topic_prefix:r|w|rw`).
+    /// Use `*` as `topic_prefix` for wildcard topic match. Admins always have full access.
+    pub fn with_topic_acls(mut self, spec: &str) -> Result<Self> {
+        let mut rules = Vec::new();
+        for (idx, raw) in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            let parts: Vec<&str> = raw.split(':').collect();
+            if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() {
+                anyhow::bail!(
+                    "invalid topic ACL entry #{} (expected user:topic_prefix:r|w|rw)",
+                    idx + 1
+                );
+            }
+            let (allow_read, allow_write) = match parts[2] {
+                "r" => (true, false),
+                "w" => (false, true),
+                "rw" | "wr" => (true, true),
+                other => anyhow::bail!(
+                    "invalid topic ACL permission '{other}' at entry #{} (expected r, w, or rw)",
+                    idx + 1
+                ),
+            };
+            rules.push(TopicAclRule {
+                principal: parts[0].to_string(),
+                topic_prefix: parts[1].to_string(),
+                allow_read,
+                allow_write,
+            });
+        }
+        self.topic_acls = Some(Arc::new(rules));
+        Ok(self)
+    }
+
+    /// Returns `true` if `principal` is authorized to read (`Fetch`/`ListOffsets`) from `topic`.
+    pub fn can_read(&self, principal: Option<&str>, topic: &str) -> bool {
+        let Some(ref rules) = self.topic_acls else {
+            return true;
+        };
+        if self.admins.is_some() && self.is_admin(principal) {
+            return true;
+        }
+        let Some(p) = principal else {
+            return false;
+        };
+        rules.iter().any(|r| {
+            r.allow_read
+                && r.principal == p
+                && (r.topic_prefix == "*" || topic.starts_with(&r.topic_prefix))
+        })
+    }
+
+    /// Returns `true` if `principal` is authorized to write (`Produce`) to `topic`.
+    pub fn can_write(&self, principal: Option<&str>, topic: &str) -> bool {
+        let Some(ref rules) = self.topic_acls else {
+            return true;
+        };
+        if self.admins.is_some() && self.is_admin(principal) {
+            return true;
+        }
+        let Some(p) = principal else {
+            return false;
+        };
+        rules.iter().any(|r| {
+            r.allow_write
+                && r.principal == p
+                && (r.topic_prefix == "*" || topic.starts_with(&r.topic_prefix))
+        })
     }
 
     /// Parses comma-separated `user:pass,user2:pass2` entries into a `SaslPlainAuth`.
@@ -182,4 +271,40 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
         .with_single_cert(certs, key)
         .context("building rustls ServerConfig")?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sasl_file_commas_authzid_and_topic_acls() {
+        let path = std::env::temp_dir().join(format!("borges-sec-test-{}.txt", std::process::id()));
+        std::fs::write(&path, "# comment\nalice:pass,with,commas\nbob:pw2\n").unwrap();
+        let auth = SaslPlainAuth::from_file(&path)
+            .unwrap()
+            .with_admins("alice")
+            .unwrap()
+            .with_topic_acls("bob:orders-:r,bob:events-:rw")
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // Password with commas works & mismatched authzid is rejected.
+        assert_eq!(
+            auth.verify_plain(b"\0alice\0pass,with,commas").as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            auth.verify_plain(b"bob\0alice\0pass,with,commas"),
+            None,
+            "mismatched non-empty authzid MUST be rejected"
+        );
+
+        // Topic-level Read/Write ACLs: admin has full access, bob is restricted by prefix+op.
+        assert!(auth.can_write(Some("alice"), "anything"));
+        assert!(auth.can_read(Some("bob"), "orders-2026"));
+        assert!(!auth.can_write(Some("bob"), "orders-2026"));
+        assert!(auth.can_write(Some("bob"), "events-prod"));
+        assert!(!auth.can_read(Some("bob"), "secret-topic"));
+    }
 }

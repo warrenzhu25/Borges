@@ -138,6 +138,11 @@ impl BorgesBroker {
             max_request_bytes = self.max_request_bytes,
             "Borges broker listening"
         );
+        if self.sasl_auth.is_some() && self.tls_acceptor.is_none() {
+            warn!(
+                "SASL/PLAIN enabled without TLS (--tls-cert/--tls-key); credentials will traverse the network in plaintext!"
+            );
+        }
         let conn_sem = Arc::new(Semaphore::new(self.max_connections));
         loop {
             let (socket, peer) = match listener.accept().await {
@@ -245,6 +250,7 @@ where
     let mut eof = false;
     let mut authenticated = sasl_auth.is_none();
     let mut is_admin = sasl_auth.is_none();
+    let mut principal: Option<String> = None;
 
     const PRE_AUTH_MAX_FRAME_BYTES: usize = 512 * 1024;
     loop {
@@ -307,6 +313,7 @@ where
                             is_admin = sasl_auth
                                 .as_ref()
                                 .is_none_or(|a| a.is_admin(Some(user.as_str())));
+                            principal = Some(user.clone());
                             (0, None)
                         } else {
                             (
@@ -360,6 +367,8 @@ where
             let coord = coordinator.clone();
             let cl = cluster.clone();
             let met = Arc::clone(&metrics);
+            let sa = sasl_auth.clone();
+            let pr = principal.clone();
             in_flight.push_back(async move {
                 if let Some(prev) = wait_prev {
                     let _ = prev.await;
@@ -375,6 +384,8 @@ where
                     cl,
                     met,
                     is_admin,
+                    sa,
+                    pr,
                 )
                 .await;
                 if let Some(tx) = signal_done {
@@ -433,6 +444,8 @@ async fn dispatch_request_owned(
     cluster: Option<Arc<dyn ClusterMeta>>,
     metrics: Arc<BrokerMetrics>,
     is_admin: bool,
+    sasl_auth: Option<SaslPlainAuth>,
+    principal: Option<String>,
 ) -> Result<Bytes> {
     let body_len = body.len() as u64;
     let started = std::time::Instant::now();
@@ -446,6 +459,8 @@ async fn dispatch_request_owned(
         &coordinator,
         cluster.as_deref(),
         is_admin,
+        sasl_auth.as_ref(),
+        principal.as_deref(),
     )
     .await;
     let elapsed = started.elapsed();
@@ -560,6 +575,8 @@ async fn dispatch_request(
     coordinator: &GroupCoordinator,
     cluster: Option<&dyn ClusterMeta>,
     is_admin: bool,
+    sasl_auth: Option<&SaslPlainAuth>,
+    principal: Option<&str>,
 ) -> Result<Bytes> {
     match api_key {
         ApiKey::ApiVersions => {
@@ -1069,7 +1086,11 @@ async fn dispatch_request(
                 let part = topic.partition_data.into_iter().next().unwrap();
                 let pid = part.index;
                 let raw = part.records.unwrap_or_default();
-                let part_resp = if !is_partition_leader(cluster, &topic_name, pid) {
+                let part_resp = if !sasl_auth.is_none_or(|a| a.can_write(principal, &topic_name)) {
+                    PartitionProduceResponse::default()
+                        .with_index(pid)
+                        .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
+                } else if !is_partition_leader(cluster, &topic_name, pid) {
                     PartitionProduceResponse::default()
                         .with_index(pid)
                         .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
@@ -1108,6 +1129,11 @@ async fn dispatch_request(
                         async move {
                             let pid = part.index;
                             let raw = part.records.unwrap_or_default();
+                            if !sasl_auth.is_none_or(|a| a.can_write(principal, tname)) {
+                                return PartitionProduceResponse::default()
+                                    .with_index(pid)
+                                    .with_error_code(29); // TOPIC_AUTHORIZATION_FAILED
+                            }
                             if !is_partition_leader(cluster, tname, pid) {
                                 return PartitionProduceResponse::default()
                                     .with_index(pid)
@@ -1170,7 +1196,11 @@ async fn dispatch_request(
                 } else {
                     max_bytes
                 };
-                let part_resp = if !is_partition_leader(cluster, &topic_name, pid) {
+                let part_resp = if !sasl_auth.is_none_or(|a| a.can_read(principal, &topic_name)) {
+                    FetchPartitionData::default()
+                        .with_partition_index(pid)
+                        .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
+                } else if !is_partition_leader(cluster, &topic_name, pid) {
                     FetchPartitionData::default()
                         .with_partition_index(pid)
                         .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
@@ -1383,7 +1413,11 @@ async fn dispatch_request(
                 let mut part_resps = Vec::with_capacity(topic.partitions.len());
                 for part in topic.partitions {
                     let pid = part.partition_index;
-                    let (error_code, offset) = if !is_partition_leader(cluster, &topic_name, pid) {
+                    let (error_code, offset) = if !sasl_auth
+                        .is_none_or(|a| a.can_read(principal, &topic_name))
+                    {
+                        (29, -1) // TOPIC_AUTHORIZATION_FAILED
+                    } else if !is_partition_leader(cluster, &topic_name, pid) {
                         (6, -1) // NOT_LEADER_OR_FOLLOWER
                     } else {
                         match storage.get_or_create_partition(&topic_name, pid).await {

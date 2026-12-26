@@ -862,4 +862,80 @@ mod tests {
         let declared_len = i32::from_be_bytes(encoded[0..4].try_into().unwrap()) as usize;
         assert_eq!(declared_len + 4, encoded.len());
     }
+
+    #[test]
+    fn fuzz_5000_randomized_malformed_frames_and_decompression_bomb_never_panic() {
+        // 1. Deterministic 5,000-iteration fuzz across all decoders & recompression paths.
+        let mut rng: u64 = 0x5EED_F022_2026_0001;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let valid_seed = build_single_record_batch(0, b"fk", b"fuzz-valid-seed-payload");
+        for i in 0..5_000usize {
+            let mut buf = if i % 2 == 0 {
+                // Mutate a valid Kafka v2 RecordBatch (flips headers, varints, codecs, lengths)
+                let mut v = valid_seed.to_vec();
+                let flips = 1 + (next_u64() as usize % 6);
+                for _ in 0..flips {
+                    let idx = next_u64() as usize % v.len();
+                    v[idx] ^= (next_u64() & 0xff) as u8;
+                }
+                let cut = next_u64() as usize % (v.len() + 1);
+                v.truncate(cut);
+                v
+            } else {
+                // Pure random garbage bytes of length 0..160
+                let len = next_u64() as usize % 160;
+                (0..len).map(|_| (next_u64() & 0xff) as u8).collect()
+            };
+            let _ = inspect_record_batch_meta(&buf);
+            let _ = decode_record_batches(&buf);
+            let _ = patch_record_batch_offsets(Bytes::copy_from_slice(&buf), 10);
+            let _ = recompress_record_batch(&buf, (i % 6) as i16);
+            let mut b = Bytes::from(std::mem::take(&mut buf));
+            let _ = decode_request_header(&mut b);
+        }
+
+        // 2. Real gzip decompression bomb (> MAX_DECOMPRESSED_BATCH_BYTES = 64 MiB from ~65 KiB input).
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..66 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let gz_bomb = enc.finish().unwrap();
+        assert!(
+            gz_bomb.len() < 512 * 1024,
+            "bomb should compress to < 512 KiB"
+        );
+        let mut crc_body = BytesMut::new();
+        crc_body.put_i16(1); // gzip
+        crc_body.put_i32(0);
+        crc_body.put_i64(0);
+        crc_body.put_i64(0);
+        crc_body.put_i64(-1);
+        crc_body.put_i16(-1);
+        crc_body.put_i32(-1);
+        crc_body.put_i32(1);
+        crc_body.put_slice(&gz_bomb);
+        let crc = crc32c::crc32c(&crc_body);
+        let mut frame = BytesMut::new();
+        frame.put_i64(0);
+        frame.put_i32((4 + 1 + 4 + crc_body.len()) as i32);
+        frame.put_i32(0);
+        frame.put_u8(2);
+        frame.put_u32(crc);
+        frame.put_slice(&crc_body);
+        let err = decode_record_batches(&frame).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "gzip decompression bomb MUST be rejected with size-limit error, got: {err}"
+        );
+    }
 }

@@ -218,6 +218,9 @@ enum Command {
         /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
         #[arg(long)]
         sasl_admins: Option<String>,
+        /// Optional comma-separated topic-level Read/Write ACL rules (`user:topic_prefix:r|w|rw`).
+        #[arg(long)]
+        sasl_acls: Option<String>,
         /// Maximum concurrent Kafka client TCP connections per broker (default 4096).
         #[arg(long, default_value_t = borges_broker::DEFAULT_MAX_CONNECTIONS)]
         max_connections: usize,
@@ -415,6 +418,7 @@ async fn async_main() -> Result<()> {
             sasl_users,
             sasl_users_file,
             sasl_admins,
+            sasl_acls,
             max_connections,
             max_request_bytes,
         } => {
@@ -697,6 +701,9 @@ async fn async_main() -> Result<()> {
             if let Some(mut auth) = sasl_auth {
                 if let Some(ref admins) = sasl_admins {
                     auth = auth.with_admins(admins)?;
+                }
+                if let Some(ref acls) = sasl_acls {
+                    auth = auth.with_topic_acls(acls)?;
                 }
                 broker = broker.with_sasl_plain(auth);
             }
