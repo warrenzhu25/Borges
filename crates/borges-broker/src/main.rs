@@ -140,13 +140,15 @@ enum Command {
         /// Optional shared object-store directory for multi-partition Streamset tiering.
         #[arg(long)]
         object_store_dir: Option<PathBuf>,
-        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333` for SeaweedFS/MinIO/AWS).
+        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333` for SeaweedFS/MinIO).
+        /// Omit when targeting native AWS S3 with `--s3-bucket` + `--s3-region` (uses IRSA/IMDSv2/env creds).
         #[arg(long)]
         s3_endpoint: Option<String>,
-        /// S3 bucket name (used with `--s3-endpoint`).
-        #[arg(long, default_value = "borges")]
-        s3_bucket: String,
-        /// S3 region (used with `--s3-endpoint`).
+        /// S3 bucket name. Passing `--s3-bucket` alone enables native AWS S3 (virtual-hosted style,
+        /// standard AWS credential chain); passing `--s3-endpoint` defaults the bucket to `borges`.
+        #[arg(long)]
+        s3_bucket: Option<String>,
+        /// S3 region (used with `--s3-bucket` or `--s3-endpoint`).
         #[arg(long, default_value = "us-east-1")]
         s3_region: String,
         /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
@@ -243,6 +245,9 @@ enum Command {
         /// Optional comma-separated topic-level Read/Write ACL rules (`user:topic_prefix:r|w|rw`).
         #[arg(long)]
         sasl_acls: Option<String>,
+        /// Optional comma-separated consumer group ACL rules (`user:group_prefix`).
+        #[arg(long)]
+        sasl_group_acls: Option<String>,
         /// Maximum concurrent Kafka client TCP connections per broker (default 4096).
         #[arg(long, default_value_t = borges_broker::DEFAULT_MAX_CONNECTIONS)]
         max_connections: usize,
@@ -442,6 +447,7 @@ async fn async_main() -> Result<()> {
             sasl_users_file,
             sasl_admins,
             sasl_acls,
+            sasl_group_acls,
             max_connections,
             max_request_bytes,
         } => {
@@ -468,44 +474,49 @@ async fn async_main() -> Result<()> {
             let adv_host = advertised_host.unwrap_or_else(|| listen.ip().to_string());
             let adv_port = advertised_port.unwrap_or(listen.port() as i32);
 
-            let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> =
-                if let Some(endpoint) = s3_endpoint {
-                    // Start from standard AWS env/IMDS/IRSA credential chain; only apply explicit
-                    // CLI keys when provided (keeping dev defaults only if no env creds exist).
-                    let mut builder = AmazonS3Builder::from_env()
-                        .with_endpoint(&endpoint)
-                        .with_bucket_name(&s3_bucket)
-                        .with_region(&s3_region)
+            let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> = if s3_endpoint
+                .is_some()
+                || s3_bucket.is_some()
+            {
+                let bucket = s3_bucket.unwrap_or_else(|| "borges".to_string());
+                // Start from standard AWS env/IMDSv2/IRSA credential chain; only apply explicit
+                // CLI keys when provided (keeping dev defaults only for localhost custom endpoints).
+                let mut builder = AmazonS3Builder::from_env()
+                    .with_bucket_name(&bucket)
+                    .with_region(&s3_region);
+                let is_localhost_endpoint = s3_endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("http://127.0.0.1"));
+                if let Some(ref endpoint) = s3_endpoint {
+                    builder = builder
+                        .with_endpoint(endpoint)
                         .with_allow_http(endpoint.starts_with("http://"))
                         .with_virtual_hosted_style_request(false);
-                    if let Some(ak) = s3_access_key.as_deref() {
-                        builder = builder.with_access_key_id(ak);
-                    } else if std::env::var("AWS_ACCESS_KEY_ID").is_err()
-                        && endpoint.starts_with("http://127.0.0.1")
-                    {
-                        builder = builder.with_access_key_id("borges");
-                    }
-                    if let Some(sk) = s3_secret_key.as_deref() {
-                        builder = builder.with_secret_access_key(sk);
-                    } else if std::env::var("AWS_SECRET_ACCESS_KEY").is_err()
-                        && endpoint.starts_with("http://127.0.0.1")
-                    {
-                        builder = builder.with_secret_access_key("borges123");
-                    }
-                    let s3 = builder.build()?;
-                    let default_meta = wal_path
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("/tmp"))
-                        .join("meta.redb");
-                    Some((Arc::new(s3), meta_path.unwrap_or(default_meta)))
-                } else if let Some(dir) = object_store_dir {
-                    std::fs::create_dir_all(&dir)?;
-                    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
-                    let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.redb"));
-                    Some((store, meta_file))
-                } else {
-                    None
-                };
+                }
+                if let Some(ak) = s3_access_key.as_deref() {
+                    builder = builder.with_access_key_id(ak);
+                } else if std::env::var("AWS_ACCESS_KEY_ID").is_err() && is_localhost_endpoint {
+                    builder = builder.with_access_key_id("borges");
+                }
+                if let Some(sk) = s3_secret_key.as_deref() {
+                    builder = builder.with_secret_access_key(sk);
+                } else if std::env::var("AWS_SECRET_ACCESS_KEY").is_err() && is_localhost_endpoint {
+                    builder = builder.with_secret_access_key("borges123");
+                }
+                let s3 = builder.build()?;
+                let default_meta = wal_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("/tmp"))
+                    .join("meta.redb");
+                Some((Arc::new(s3), meta_path.unwrap_or(default_meta)))
+            } else if let Some(dir) = object_store_dir {
+                std::fs::create_dir_all(&dir)?;
+                let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
+                let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.redb"));
+                Some((store, meta_file))
+            } else {
+                None
+            };
 
             let effective_ack = match (ack, sync_s3_acks, shared_store.is_some()) {
                 (Some(a), _, _) => AckMode::from(a),
@@ -747,6 +758,9 @@ async fn async_main() -> Result<()> {
                 }
                 if let Some(ref acls) = sasl_acls {
                     auth = auth.with_topic_acls(acls)?;
+                }
+                if let Some(ref gacls) = sasl_group_acls {
+                    auth = auth.with_group_acls(gacls)?;
                 }
                 broker = broker.with_sasl_plain(auth);
             }

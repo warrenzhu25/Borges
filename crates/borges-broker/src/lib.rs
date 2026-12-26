@@ -1642,6 +1642,12 @@ async fn dispatch_request(
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(body, api_version)?;
+            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
+                let resp = JoinGroupResponse::default()
+                    .with_error_code(30) // GROUP_AUTHORIZATION_FAILED
+                    .with_generation_id(-1);
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = JoinGroupResponse::default()
                     .with_error_code(16) // NOT_COORDINATOR
@@ -1685,6 +1691,10 @@ async fn dispatch_request(
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(body, api_version)?;
+            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
+                let resp = SyncGroupResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = SyncGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
@@ -1712,6 +1722,10 @@ async fn dispatch_request(
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(body, api_version)?;
+            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
+                let resp = HeartbeatResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = HeartbeatResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
@@ -1728,6 +1742,10 @@ async fn dispatch_request(
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(body, api_version)?;
+            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
+                let resp = LeaveGroupResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
+                return Ok(encode_response(correlation_id, api_version, &resp)?);
+            }
             if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = LeaveGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
@@ -1766,7 +1784,10 @@ async fn dispatch_request(
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(body, api_version)?;
             let group_id = req.group_id.to_string();
-            let fence_err = if ensure_group_coordinator(cluster, coordinator, &group_id).await {
+            let fence_err = if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &group_id))
+            {
+                Some(30) // GROUP_AUTHORIZATION_FAILED
+            } else if ensure_group_coordinator(cluster, coordinator, &group_id).await {
                 coordinator
                     .validate_offset_commit(
                         &group_id,
@@ -1820,6 +1841,14 @@ async fn dispatch_request(
                 let mut group_resps = Vec::with_capacity(req.groups.len());
                 for g in req.groups {
                     let gid = g.group_id.to_string();
+                    if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &gid)) {
+                        group_resps.push(
+                            OffsetFetchResponseGroup::default()
+                                .with_group_id(g.group_id)
+                                .with_error_code(30), // GROUP_AUTHORIZATION_FAILED
+                        );
+                        continue;
+                    }
                     if !ensure_group_coordinator(cluster, coordinator, &gid).await {
                         group_resps.push(
                             OffsetFetchResponseGroup::default()
@@ -1862,6 +1891,10 @@ async fn dispatch_request(
                 OffsetFetchResponse::default().with_groups(group_resps)
             } else {
                 let gid = req.group_id.to_string();
+                if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &gid)) {
+                    let resp = OffsetFetchResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
+                    return Ok(encode_response(correlation_id, api_version, &resp)?);
+                }
                 if !ensure_group_coordinator(cluster, coordinator, &gid).await {
                     let resp = OffsetFetchResponse::default().with_error_code(16); // NOT_COORDINATOR
                     return Ok(encode_response(correlation_id, api_version, &resp)?);

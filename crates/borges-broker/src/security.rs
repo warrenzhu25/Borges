@@ -19,16 +19,26 @@ pub struct TopicAclRule {
     pub allow_write: bool,
 }
 
+/// Consumer-group ACL rule (`principal:group_prefix`).
+#[derive(Clone, Debug)]
+pub struct GroupAclRule {
+    pub principal: String,
+    pub group_prefix: String,
+}
+
 /// SASL/PLAIN credential verifier with constant-time password comparison,
-/// optional Admin ACL allowlist, and optional Topic-level Read/Write ACLs.
+/// fail-closed Admin ACL allowlist, optional Topic-level Read/Write ACLs,
+/// and optional Consumer Group ACLs.
 #[derive(Clone, Default)]
 pub struct SaslPlainAuth {
     users: Arc<HashMap<String, String>>,
-    /// When `Some`, only listed principals may invoke cluster/topic admin APIs
+    /// Fail-closed admin allowlist: only listed principals may invoke cluster/topic admin APIs
     /// (`CreateTopics`, `DeleteTopics`, `CreatePartitions`, `IncrementalAlterConfigs`, `DeleteGroups`).
     admins: Option<Arc<HashSet<String>>>,
     /// When `Some`, non-admin principals must match a topic ACL rule to Produce (`w`) or Fetch/ListOffsets (`r`).
     topic_acls: Option<Arc<Vec<TopicAclRule>>>,
+    /// When `Some`, non-admin principals must match a group ACL rule to join/heartbeat/commit/fetch a consumer group.
+    group_acls: Option<Arc<Vec<GroupAclRule>>>,
 }
 
 impl std::fmt::Debug for SaslPlainAuth {
@@ -40,6 +50,10 @@ impl std::fmt::Debug for SaslPlainAuth {
                 "topic_acl_count",
                 &self.topic_acls.as_ref().map(|a| a.len()),
             )
+            .field(
+                "group_acl_count",
+                &self.group_acls.as_ref().map(|a| a.len()),
+            )
             .finish()
     }
 }
@@ -50,6 +64,7 @@ impl SaslPlainAuth {
             users: Arc::new(users),
             admins: None,
             topic_acls: None,
+            group_acls: None,
         }
     }
 
@@ -105,11 +120,59 @@ impl SaslPlainAuth {
     }
 
     /// Returns `true` if `principal` is allowed to invoke Admin APIs.
+    /// Fail-closed: when `--sasl-admins` is not configured, NO principal has admin rights.
     pub fn is_admin(&self, principal: Option<&str>) -> bool {
         let Some(ref admins) = self.admins else {
-            return true;
+            return false;
         };
         principal.is_some_and(|p| admins.contains(p))
+    }
+
+    /// Configures comma-separated consumer group ACL rules (`user:group_prefix`).
+    /// Use `*` as `group_prefix` for wildcard match. Admins always have full access.
+    pub fn with_group_acls(mut self, spec: &str) -> Result<Self> {
+        let mut rules = Vec::new();
+        for (idx, raw) in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            let Some((principal, prefix)) = raw.split_once(':') else {
+                anyhow::bail!(
+                    "invalid group ACL entry #{} (expected user:group_prefix)",
+                    idx + 1
+                );
+            };
+            if principal.is_empty() || prefix.is_empty() {
+                anyhow::bail!(
+                    "empty principal or group_prefix in group ACL entry #{}",
+                    idx + 1
+                );
+            }
+            rules.push(GroupAclRule {
+                principal: principal.to_string(),
+                group_prefix: prefix.to_string(),
+            });
+        }
+        self.group_acls = Some(Arc::new(rules));
+        Ok(self)
+    }
+
+    /// Returns `true` if `principal` is authorized to access consumer group `group_id`.
+    pub fn can_access_group(&self, principal: Option<&str>, group_id: &str) -> bool {
+        let Some(ref rules) = self.group_acls else {
+            return true;
+        };
+        if self.is_admin(principal) {
+            return true;
+        }
+        let Some(p) = principal else {
+            return false;
+        };
+        rules.iter().any(|r| {
+            r.principal == p && (r.group_prefix == "*" || group_id.starts_with(&r.group_prefix))
+        })
     }
 
     /// Configures comma-separated topic-level ACL rules (`user:topic_prefix:r|w|rw`).
@@ -277,8 +340,14 @@ mod tests {
             .with_admins("alice")
             .unwrap()
             .with_topic_acls("bob:orders-:r,bob:events-:rw")
+            .unwrap()
+            .with_group_acls("bob:analytics-")
             .unwrap();
         let _ = std::fs::remove_file(&path);
+
+        // Fail-closed: omitting with_admins MUST deny admin access to every user.
+        let no_admins = SaslPlainAuth::parse_users("alice:pw").unwrap();
+        assert!(!no_admins.is_admin(Some("alice")));
 
         // Password with commas works & mismatched authzid is rejected.
         assert_eq!(
@@ -297,5 +366,10 @@ mod tests {
         assert!(!auth.can_write(Some("bob"), "orders-2026"));
         assert!(auth.can_write(Some("bob"), "events-prod"));
         assert!(!auth.can_read(Some("bob"), "secret-topic"));
+
+        // Consumer group ACLs: admin has full access, bob is restricted to `analytics-`.
+        assert!(auth.can_access_group(Some("alice"), "any-group"));
+        assert!(auth.can_access_group(Some("bob"), "analytics-v1"));
+        assert!(!auth.can_access_group(Some("bob"), "billing-v1"));
     }
 }
