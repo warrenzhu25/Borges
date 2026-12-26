@@ -65,6 +65,8 @@ const KEY_SNAP_DATA: &str = "snap_data";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SmHeader {
+    #[serde(default)]
+    schema_version: u32,
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     next_streamset_id: u64,
@@ -77,6 +79,37 @@ struct SmHeader {
     recent_commit_ids: std::collections::VecDeque<String>,
     #[serde(default)]
     pending_gc_objects: BTreeMap<String, u64>,
+}
+
+impl SmHeader {
+    fn from_state(s: &MetaStateData) -> Self {
+        Self {
+            schema_version: s.schema_version,
+            last_applied: s.last_applied,
+            last_membership: s.last_membership.clone(),
+            next_streamset_id: s.next_streamset_id,
+            next_topic_id: s.next_topic_id,
+            topic_ids: s.topic_ids.clone(),
+            topic_configs: s.topic_configs.clone(),
+            recent_commit_ids: s.recent_commit_ids.clone(),
+            pending_gc_objects: s.pending_gc_objects.clone(),
+        }
+    }
+
+    fn into_state(self) -> MetaStateData {
+        MetaStateData {
+            schema_version: self.schema_version,
+            last_applied: self.last_applied,
+            last_membership: self.last_membership,
+            next_streamset_id: self.next_streamset_id,
+            next_topic_id: self.next_topic_id,
+            topic_ids: self.topic_ids,
+            topic_configs: self.topic_configs,
+            recent_commit_ids: self.recent_commit_ids,
+            pending_gc_objects: self.pending_gc_objects,
+            ..Default::default()
+        }
+    }
 }
 
 struct SmDelta {
@@ -449,17 +482,7 @@ impl RedbRaftStateMachine {
             let tbl = rtxn.open_table(SM_TABLE)?;
             if let Some(v) = tbl.get(KEY_SM_HEADER)? {
                 let hdr: SmHeader = serde_json::from_slice(v.value())?;
-                let mut data = MetaStateData {
-                    last_applied: hdr.last_applied,
-                    last_membership: hdr.last_membership,
-                    next_streamset_id: hdr.next_streamset_id,
-                    next_topic_id: hdr.next_topic_id,
-                    topic_ids: hdr.topic_ids,
-                    topic_configs: hdr.topic_configs,
-                    recent_commit_ids: hdr.recent_commit_ids,
-                    pending_gc_objects: hdr.pending_gc_objects,
-                    ..Default::default()
-                };
+                let mut data = hdr.into_state();
                 for entry in rtxn.open_table(SM_TOPICS_TABLE)?.iter()? {
                     let (k, v) = entry?;
                     data.topics.insert(k.value().to_string(), v.value());
@@ -487,16 +510,7 @@ impl RedbRaftStateMachine {
                 // Atomically migrate legacy monolithic `KEY_SM_STATE` into normalized
                 // per-entity tables + `KEY_SM_HEADER` so subsequent delta writes never drop
                 // untouched legacy topics/partitions/offsets/brokers on restart.
-                let header_bytes = serde_json::to_vec(&SmHeader {
-                    last_applied: legacy.last_applied,
-                    last_membership: legacy.last_membership.clone(),
-                    next_streamset_id: legacy.next_streamset_id,
-                    next_topic_id: legacy.next_topic_id,
-                    topic_ids: legacy.topic_ids.clone(),
-                    topic_configs: legacy.topic_configs.clone(),
-                    recent_commit_ids: legacy.recent_commit_ids.clone(),
-                    pending_gc_objects: legacy.pending_gc_objects.clone(),
-                })?;
+                let header_bytes = serde_json::to_vec(&SmHeader::from_state(&legacy))?;
                 let mut wtxn = db.begin_write()?;
                 wtxn.set_durability(Durability::Immediate);
                 {
@@ -733,17 +747,8 @@ impl RedbRaftStateMachine {
         snap_meta_bytes: Vec<u8>,
         snap_data_bytes: Vec<u8>,
     ) -> std::result::Result<(), StorageError<NodeId>> {
-        let header_bytes = serde_json::to_vec(&SmHeader {
-            last_applied: data.last_applied,
-            last_membership: data.last_membership,
-            next_streamset_id: data.next_streamset_id,
-            next_topic_id: data.next_topic_id,
-            topic_ids: data.topic_ids,
-            topic_configs: data.topic_configs,
-            recent_commit_ids: data.recent_commit_ids,
-            pending_gc_objects: data.pending_gc_objects,
-        })
-        .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+        let header_bytes = serde_json::to_vec(&SmHeader::from_state(&data))
+            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
         let partitions: Vec<(String, Vec<u8>)> = data
             .partitions
             .into_iter()
@@ -982,95 +987,154 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 match entry.payload {
                     EntryPayload::Blank => resps.push(MetaResponse::Unit),
                     EntryPayload::Normal(cmd) => {
-                        match &cmd {
+                        // Snapshot pre-delete keys only when DeleteTopic is about to run,
+                        // and record dirty/deleted sets based on the ACTUAL `g.apply()` outcome
+                        // so rejected commands (e.g. CreateTopic(0) after DeleteTopic) never
+                        // resurrect deleted keys in redb!
+                        let pre_delete = if let MetaCommand::DeleteTopic { ref topic, .. } = cmd {
+                            let prefix = format!("{topic}:");
+                            let parts: Vec<String> = g
+                                .partitions
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .cloned()
+                                .collect();
+                            let offs: Vec<String> = g
+                                .consumer_offsets
+                                .keys()
+                                .filter(|k| {
+                                    MetaStateData::parse_offset_key(k)
+                                        .is_some_and(|(_, t, _)| t == topic)
+                                })
+                                .cloned()
+                                .collect();
+                            Some((topic.clone(), parts, offs))
+                        } else {
+                            None
+                        };
+                        let cmd_tag = match &cmd {
                             MetaCommand::RegisterBroker(info) => {
-                                dirty_brokers.insert(info.broker_id);
-                                all_partitions_dirty = true;
+                                Some((0u8, info.broker_id, String::new(), 0i32, Vec::new()))
                             }
                             MetaCommand::MarkBrokerDead { broker_id, .. }
                             | MetaCommand::DrainBroker { broker_id, .. } => {
-                                dirty_brokers.insert(*broker_id);
-                                all_partitions_dirty = true;
+                                Some((1, *broker_id, String::new(), 0, Vec::new()))
                             }
                             MetaCommand::RebalancePartitions => {
-                                all_partitions_dirty = true;
+                                Some((2, 0, String::new(), 0, Vec::new()))
                             }
                             MetaCommand::CreateTopic {
                                 topic,
                                 num_partitions,
-                            } => {
-                                deleted_topics.remove(topic);
-                                dirty_topics.insert(topic.clone());
-                                for pid in 0..(*num_partitions).max(1) {
-                                    let pk = MetaStateData::part_key(topic, pid);
-                                    deleted_partitions.remove(&pk);
-                                    dirty_partitions.insert(pk);
-                                }
-                            }
+                            } => Some((3, 0, topic.clone(), *num_partitions, Vec::new())),
                             MetaCommand::ExpandTopicPartitions { topic, new_count } => {
-                                deleted_topics.remove(topic);
-                                dirty_topics.insert(topic.clone());
-                                for pid in 0..(*new_count).max(1) {
-                                    let pk = MetaStateData::part_key(topic, pid);
-                                    deleted_partitions.remove(&pk);
-                                    dirty_partitions.insert(pk);
-                                }
+                                Some((4, 0, topic.clone(), *new_count, Vec::new()))
                             }
-                            MetaCommand::DeleteTopic { topic, .. } => {
-                                dirty_topics.remove(topic);
-                                deleted_topics.insert(topic.clone());
-                                let prefix = format!("{topic}:");
-                                for k in g.partitions.keys() {
-                                    if k.starts_with(&prefix) {
-                                        dirty_partitions.remove(k);
-                                        deleted_partitions.insert(k.clone());
-                                    }
-                                }
-                                let topic_mid = format!(":{topic}:");
-                                for k in g.consumer_offsets.keys() {
-                                    if k.contains(&topic_mid)
-                                        && k.rsplit_once(':')
-                                            .and_then(|(p, _)| p.split_once(':'))
-                                            .is_some_and(|(_, t)| t == topic)
-                                    {
-                                        dirty_offsets.remove(k);
-                                        deleted_offsets.insert(k.clone());
-                                    }
-                                }
+                            MetaCommand::DeleteTopic { .. } => {
+                                Some((5, 0, String::new(), 0, Vec::new()))
                             }
-                            MetaCommand::AcquirePartitionLease { topic, partition } => {
-                                dirty_partitions.insert(MetaStateData::part_key(topic, *partition));
-                            }
-                            MetaCommand::CommitStreamset { commits, .. } => {
-                                for c in commits {
-                                    dirty_partitions
-                                        .insert(MetaStateData::part_key(&c.topic, c.partition));
-                                }
-                            }
-                            MetaCommand::NextStreamsetId => {}
+                            MetaCommand::AcquirePartitionLease { topic, partition } => Some((
+                                6,
+                                0,
+                                MetaStateData::part_key(topic, *partition),
+                                0,
+                                Vec::new(),
+                            )),
+                            MetaCommand::CommitStreamset { commits, .. } => Some((
+                                7,
+                                0,
+                                String::new(),
+                                0,
+                                commits
+                                    .iter()
+                                    .map(|c| MetaStateData::part_key(&c.topic, c.partition))
+                                    .collect(),
+                            )),
                             MetaCommand::CommitConsumerOffset {
                                 group_id,
                                 topic,
                                 partition,
                                 ..
-                            } => {
-                                let ok = MetaStateData::offset_key(group_id, topic, *partition);
-                                deleted_offsets.remove(&ok);
-                                dirty_offsets.insert(ok);
-                            }
-                            MetaCommand::PruneSegments { entries, .. } => {
-                                for e in entries {
-                                    dirty_partitions
-                                        .insert(MetaStateData::part_key(&e.topic, e.partition));
-                                }
-                            }
-                            MetaCommand::CompleteGcObjects { .. }
-                            | MetaCommand::AlterTopicConfig { .. } => {}
+                            } => Some((
+                                8,
+                                0,
+                                MetaStateData::offset_key(group_id, topic, *partition),
+                                0,
+                                Vec::new(),
+                            )),
+                            MetaCommand::PruneSegments { entries, .. } => Some((
+                                9,
+                                0,
+                                String::new(),
+                                0,
+                                entries
+                                    .iter()
+                                    .map(|e| MetaStateData::part_key(&e.topic, e.partition))
+                                    .collect(),
+                            )),
                             MetaCommand::EnforceRetention { .. } => {
-                                all_partitions_dirty = true;
+                                Some((10, 0, String::new(), 0, Vec::new()))
+                            }
+                            MetaCommand::NextStreamsetId
+                            | MetaCommand::CompleteGcObjects { .. }
+                            | MetaCommand::AlterTopicConfig { .. } => None,
+                        };
+                        let resp = g.apply(cmd);
+                        if let Some((tag, bid, key, count, keys)) = cmd_tag {
+                            match tag {
+                                0 | 1 => {
+                                    dirty_brokers.insert(bid);
+                                    all_partitions_dirty = true;
+                                }
+                                2 | 10 => {
+                                    all_partitions_dirty = true;
+                                }
+                                3 | 4 if matches!(resp, MetaResponse::Bool(true)) => {
+                                    deleted_topics.remove(&key);
+                                    dirty_topics.insert(key.clone());
+                                    for pid in 0..count.max(1) {
+                                        let pk = MetaStateData::part_key(&key, pid);
+                                        deleted_partitions.remove(&pk);
+                                        dirty_partitions.insert(pk);
+                                    }
+                                }
+                                5 if matches!(resp, MetaResponse::Bool(true)) => {
+                                    if let Some((topic, parts, offs)) = pre_delete {
+                                        dirty_topics.remove(&topic);
+                                        deleted_topics.insert(topic);
+                                        for pk in parts {
+                                            dirty_partitions.remove(&pk);
+                                            deleted_partitions.insert(pk);
+                                        }
+                                        for ok in offs {
+                                            dirty_offsets.remove(&ok);
+                                            deleted_offsets.insert(ok);
+                                        }
+                                    }
+                                }
+                                6 => {
+                                    deleted_partitions.remove(&key);
+                                    dirty_partitions.insert(key);
+                                }
+                                7 if matches!(resp, MetaResponse::CommitResult(Ok(()))) => {
+                                    for pk in keys {
+                                        deleted_partitions.remove(&pk);
+                                        dirty_partitions.insert(pk);
+                                    }
+                                }
+                                8 => {
+                                    deleted_offsets.remove(&key);
+                                    dirty_offsets.insert(key);
+                                }
+                                9 => {
+                                    for pk in keys {
+                                        dirty_partitions.insert(pk);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        resps.push(g.apply(cmd));
+                        resps.push(resp);
                     }
                     EntryPayload::Membership(mem) => {
                         g.last_membership = StoredMembership::new(Some(entry.log_id), mem);
@@ -1079,17 +1143,8 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                 }
             }
 
-            let header_bytes = serde_json::to_vec(&SmHeader {
-                last_applied: g.last_applied,
-                last_membership: g.last_membership.clone(),
-                next_streamset_id: g.next_streamset_id,
-                next_topic_id: g.next_topic_id,
-                topic_ids: g.topic_ids.clone(),
-                topic_configs: g.topic_configs.clone(),
-                recent_commit_ids: g.recent_commit_ids.clone(),
-                pending_gc_objects: g.pending_gc_objects.clone(),
-            })
-            .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
+            let header_bytes = serde_json::to_vec(&SmHeader::from_state(&g))
+                .map_err(|e| io_err(ErrorSubject::StateMachine, ErrorVerb::Write, e))?;
 
             let topics: Vec<(String, i32)> = dirty_topics
                 .into_iter()
@@ -1165,6 +1220,17 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         let raw_blob = snapshot.into_inner();
         let mut data: MetaStateData = serde_json::from_slice(&raw_blob)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+        if data.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
+            return Err(io_err(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Read,
+                anyhow::anyhow!(
+                    "incompatible snapshot schema_version={} > supported={}",
+                    data.schema_version,
+                    crate::raft_meta::META_SCHEMA_VERSION
+                ),
+            ));
+        }
         data.last_applied = meta.last_log_id;
         data.last_membership = meta.last_membership.clone();
         let snap_meta_bytes = serde_json::to_vec(meta)
