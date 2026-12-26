@@ -6,7 +6,8 @@ Cloud-native, Kafka-compatible streaming storage & Lakehouse engine in Rust (Apa
 - **Single async runtime (`Tokio`)**: 100% native compatibility with `kafka-protocol`, `object_store`, `arrow`/`parquet`, and `rayon` CPU-pool isolation.
 - **Shared-nothing Partition Actors (`borges-storage`)**: Lock-free per-partition offset state & in-memory `TailCache`, backed by multi-partition `StreamsetFlusher` (coalescing multiple partitions into a single immutable object in `ObjectStore`) and `MetaStore` (`lease_epoch` fencing for zero-data-movement stateless broker failover).
 - **Zero-copy `RecordBatch` v2 passthrough (`borges-proto`)**: Patches `baseOffset` in-place without decompression or CRC recomputation.
-- **Pluggable `WalBackend` (`borges-wal`)**: Dedicated OS thread with 64 MiB `fallocate` preallocation + single-buffer coalesced group commit via `io-uring` (`IO_LINK` Write + `FSYNC_DATASYNC`), auto-falling back to `pwritev` + `fdatasync` on restricted kernels/containers, plus a `null` baseline.
+- **Pluggable `WalBackend` (`borges-wal`)**: Dedicated OS thread with 64 MiB `fallocate` preallocation + single-buffer depth-1 coalesced group commit via `pwrite` + `fdatasync` (used in `--ack wal` mode; bypassed entirely in `--ack s3` zero-local-disk mode), plus a `null` baseline.
+- **Persistent Raft Metadata & Consumer Groups (`borges-storage`, `borges-broker`)**: 3-node `openraft` controller with `raft-log.redb` + snapshot-only `raft-sm.redb` (eliminating per-apply dual fsync), stateless data brokers with O(1) local metadata cache updates, Rendezvous consumer group routing, multi-member `JoinGroup` rebalance barrier, and `session_timeout_ms` member eviction.
 - **Zero-ETL Lakehouse (`borges-lakehouse`)**: Dedicated `rayon` CPU-pool compactor encoding committed Streamsets into Zstd Parquet with Iceberg-style `TableSnapshot` (`committed_kafka_offsets` for Exactly-Once) and cold Kafka replay directly from Parquet after Streamset GC.
 
 ## Engineering Deep-Dive Series (`docs/`)
@@ -29,24 +30,23 @@ Isolated per-scenario cold restarts, identical 4 logical CPUs (`taskset -c 0-3`)
 | **`1,000p-512b` Full Fetch** | **3,421.0 MiB/s (6.15M batches/s)** | 1,986.0 MiB/s (3.57M batches/s) |
 | **`1,000p-512b` Peak RAM (`VmHWM`) & Disk WAF** | **724 MiB** (996k cached) · **WAF 1.62×** | 1,507 MiB (468k cached) · WAF 8.19× |
 
-## Early Performance Validation Results (16 Concurrent Kafka TCP Clients, 4 KiB Batches, `--release`)
+## Performance Validation Results (16 Concurrent Kafka TCP Clients, 4 KiB Batches, `--release`)
 
 | Configuration | Throughput | TCP Produce P50 | TCP Produce P99 | TCP Produce P99.9 |
 | :--- | :--- | :--- | :--- | :--- |
-| `wal=null` (pure TCP + Kafka proto + Actor) | 63,945 batches/s (254.1 MiB/s) | 0.15 ms | 1.45 ms | 6.48 ms |
-| `wal=pwritev` (coalesced + 64 MiB `fallocate`) | 2,918 batches/s (11.6 MiB/s) | 4.15 ms | 59.95 ms | 82.70 ms |
-| `wal=io_uring` (coalesced + 64 MiB `fallocate`) | 2,760 batches/s (11.0 MiB/s) | 4.46 ms | 69.04 ms | 111.58 ms |
-| `wal=io_uring` + **concurrent `rayon` Parquet compaction** | 2,677 batches/s (10.6 MiB/s) | 4.58 ms | 75.63 ms | 100.68 ms |
+| `wal=null` (pure TCP + Kafka proto + Actor) | **66,553 batches/s (264.5 MiB/s)** | **0.14 ms** | **1.25 ms** | 9.07 ms |
+| `wal=pwrite` (depth-1 group commit + 64 MiB `fallocate`) | **3,061 batches/s (12.2 MiB/s)** | **4.00 ms** | 62.41 ms | 88.30 ms |
+| `wal=null` (`64c × 512B` small-message fan-in) | **164,827 batches/s (91.6 MiB/s)** | **0.37 ms** | **0.73 ms** | **0.96 ms** |
 
 Key validated conclusions:
-1. **Tokio is not the bottleneck**: Pure TCP + Kafka protocol throughput (64k batches/s, 154 µs P50) is >20x faster than durable disk `fdatasync` (~4.2 ms P50).
-2. **Coalesced group commit + `fallocate` matters more than `io_uring` vs `pwritev`**: Eliminating per-request `IO_LINK` serialization and ext4 metadata journal flushes cut P99.9 by **2.7x** (224 ms → 83 ms) and increased throughput by **+23%–38%**.
+1. **Tokio is not the bottleneck**: Pure TCP + Kafka protocol throughput (66.5k batches/s at 4 KiB, 164.8k batches/s at 512 B) is >20x faster than durable disk `fdatasync` (~4.0 ms P50).
+2. **Coalesced group commit + `fallocate` outperforms `io_uring` complexity**: Dropping `io_uring` 4-depth & `.jumbo` lanes removed >600 LOC while improving `16p-4k` by **+2.1%** and `1,000p-512b` by **+12.6%**.
 3. **Dedicated `rayon` CPU-pool isolation works**: Continuous background Zstd Parquet compaction adds **zero P99.9 degradation** to foreground Kafka TCP Produce.
 
 ## Quick Start
 ```bash
-cargo test
-cargo run --release -- bench-tcp --wal-mode null
-cargo run --release -- bench-tcp --wal-mode io-uring --concurrent-compaction
-cargo run --release -- serve --listen 127.0.0.1:9092 --object-store-dir /tmp/borges-obj
+cargo test --workspace --all-features
+cargo run --release -p borges-bench -- bench-tcp --wal-mode null
+cargo run --release -p borges-bench -- bench-tcp --wal-mode pwritev --concurrent-compaction
+cargo run --release -p borges-broker -- serve --listen 127.0.0.1:9092 --object-store-dir /tmp/borges-obj --ack s3
 ```
