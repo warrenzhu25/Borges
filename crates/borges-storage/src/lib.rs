@@ -1600,7 +1600,10 @@ impl StorageManager {
             let topics = self.topics.read().await;
             if let Some(parts) = topics.get(topic)
                 && let Some(Some(handle)) = parts.get(pid)
-                && meta_epoch.is_none_or(|e| handle.lease_epoch == e)
+                // Only stale when MetaStore has advanced PAST our handle's epoch;
+                // a Raft follower's local SM may briefly lag behind our own just-committed
+                // AcquirePartitionLease (`e < handle.lease_epoch`) and must NOT self-fence.
+                && meta_epoch.is_none_or(|e| e <= handle.lease_epoch)
             {
                 return Some(handle.clone());
             }
@@ -1619,7 +1622,7 @@ impl StorageManager {
             .and_then(|m| m.get_partition_meta(topic, partition).ok())
             .map(|m| m.lease_epoch);
         if let Some(existing) = &parts[pid]
-            && meta_epoch.is_none_or(|e| existing.lease_epoch == e)
+            && meta_epoch.is_none_or(|e| e <= existing.lease_epoch)
         {
             return Some(existing.clone());
         }
