@@ -84,8 +84,13 @@ wait_port_ready() {
   exit 1
 }
 
-echo "=== S3 3-Tier Benchmark Environment ==="
-echo "Git SHA: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "=== Local SeaweedFS Loopback S3-Compatible Benchmark (NOT cloud AWS S3) ==="
+FS_TYPE="$(findmnt -no FSTYPE -T "$DATA_DIR" 2>/dev/null || df -T "$DATA_DIR" | awk 'NR==2{print $2}')"
+if [[ "$FS_TYPE" == "tmpfs" || "$FS_TYPE" == "overlay" ]]; then
+  echo "ERROR: DATA_DIR=$DATA_DIR is on $FS_TYPE (must be a real block filesystem)" >&2
+  exit 1
+fi
+echo "Git SHA: $(git rev-parse --short HEAD 2>/dev/null || echo unknown) | FS=$FS_TYPE"
 echo "CPUs:    broker=$BROKER_CPUS | seaweedfs=$S3_CPUS | client=$CLIENT_CPUS"
 echo "Timing:  warmup=${WARMUP_SECS}s | steady=${DURATION_SECS}s"
 echo
@@ -143,12 +148,14 @@ echo -n "Broker #1 end memory: "
 awk '/VmRSS|VmHWM/{printf "%s=%s%s ", $1, $2, $3}' "/proc/$BPID/status"
 echo
 
-# Give StreamsetFlusher 1s to finish final in-flight S3 upload before failover
+# Give StreamsetFlusher 1s to finish final in-flight S3 upload, then hard-kill (SIGKILL) Broker #1.
 sleep 1
-stop_proc "$BPID"; BPID=""
+kill -9 "$BPID" 2>/dev/null || true
+wait "$BPID" 2>/dev/null || true
+BPID=""
 
 echo
-echo "--- Phase 4: Stateless Broker #2 Failover (empty local WAL, shared S3 + MetaStore) ---"
+echo "--- Phase 4: Fresh-WAL Broker #2 Takeover after SIGKILL (empty local WAL, shared S3 + MetaStore) ---"
 taskset -c "$BROKER_CPUS" "$BIN" serve \
   --listen 127.0.0.1:19092 \
   --wal-path "$WORK_DIR/b2/broker.wal" \

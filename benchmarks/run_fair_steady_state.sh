@@ -122,23 +122,26 @@ print_proc_metrics() {
 
 echo "=== Environment Fingerprint ==="
 echo "Git SHA: $(git rev-parse --short HEAD) (dirty=$(git status --porcelain | wc -l))"
+VIRT_ENV="$(systemd-detect-virt 2>/dev/null || echo unknown)"
 echo "Rustc:   $(rustc --version)"
-echo "Kernel:  $(uname -sr)"
+echo "Kernel:  $(uname -sr) (virt=$VIRT_ENV)"
 echo "FS:      DATA_DIR=$DATA_DIR fstype=$FS_TYPE"
 echo "CPUs:    broker=$BROKER_CPUS ($BROKER_CORES logical CPUs) | client=$CLIENT_CPUS"
 echo "Timing:  warmup=${WARMUP_SECS}s | steady=${DURATION_SECS}s | open_loop_rate=${OPEN_LOOP_RATE}/s"
+echo "Note:    RF=1 single-node local-disk comparison; Borges retains 100% of data via local object-store tiering (--ack wal)."
 
 run_borges_case() {
   local case_name="$1" topic="$2" parts="$3" payload="$4" rr_flag="$5"
   local dir="$WORK_DIR/borges-$case_name"
   local log="$WORK_DIR/borges-$case_name.log"
-  mkdir -p "$dir"
+  mkdir -p "$dir/obj"
   assert_port_free 19092
 
   echo ""
-  echo "=== BORGES [$case_name] (WAL-only RF=1, taskset $BROKER_CPUS, shards=$WAL_SHARDS, DirectSync + Ring Pool + CRC32C) ==="
+  echo "=== BORGES [$case_name] (RF=1, --ack wal + 100% local object-store retention, taskset $BROKER_CPUS, shards=$WAL_SHARDS, DirectSync) ==="
   RUST_LOG=warn TOKIO_WORKER_THREADS="$BROKER_CORES" taskset -c "$BROKER_CPUS" "$BIN" serve \
     --listen 127.0.0.1:19092 --wal-path "$dir/broker.wal" --wal-shards "$WAL_SHARDS" --sync-policy direct-sync \
+    --object-store-dir "$dir/obj" --ack wal \
     > "$log" 2>&1 &
   BPID=$!
   wait_port_ready 19092 "$BPID" "$log"
@@ -191,11 +194,11 @@ redpanda:
 EOF
 
   echo ""
-  echo "=== REDPANDA [$case_name] (RF=1, taskset $BROKER_CPUS, --smp $BROKER_CORES, default durable) ==="
-  taskset -c "$BROKER_CPUS" "$REDPANDA_DIR/lib/ld.so" --library-path "$REDPANDA_DIR/lib" \
+  echo "=== REDPANDA [$case_name] (RF=1, --cpuset $BROKER_CPUS, Seastar reactor pinning + polling enabled, default durable) ==="
+  "$REDPANDA_DIR/lib/ld.so" --library-path "$REDPANDA_DIR/lib" \
     "$REDPANDA_DIR/libexec/redpanda" \
     --redpanda-cfg "$dir/redpanda.yaml" \
-    --smp "$BROKER_CORES" --memory 4G --overprovisioned --reserve-memory 0M \
+    --cpuset "$BROKER_CPUS" --memory 4G --reserve-memory 0M \
     --default-log-level=warn > "$log" 2>&1 &
   RPID=$!
   wait_port_ready 19093 "$RPID" "$log"
