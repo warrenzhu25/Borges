@@ -935,21 +935,41 @@ async fn dispatch_request(
                             .meta_store()
                             .and_then(|m| m.get_topic_config(&tname).ok())
                             .unwrap_or_default();
+                        let default_cfg = borges_storage::TopicConfig::default();
                         let pairs = [
-                            ("retention.ms", cfg.retention_ms.to_string()),
-                            ("retention.bytes", cfg.retention_bytes.to_string()),
-                            ("max.message.bytes", cfg.max_message_bytes.to_string()),
-                            ("cleanup.policy", cfg.cleanup_policy),
+                            (
+                                "retention.ms",
+                                cfg.retention_ms.to_string(),
+                                cfg.retention_ms != default_cfg.retention_ms,
+                            ),
+                            (
+                                "retention.bytes",
+                                cfg.retention_bytes.to_string(),
+                                cfg.retention_bytes != default_cfg.retention_bytes,
+                            ),
+                            (
+                                "max.message.bytes",
+                                cfg.max_message_bytes.to_string(),
+                                cfg.max_message_bytes != default_cfg.max_message_bytes,
+                            ),
+                            (
+                                "cleanup.policy",
+                                cfg.cleanup_policy.clone(),
+                                cfg.cleanup_policy != default_cfg.cleanup_policy,
+                            ),
                         ];
-                        for (k, v) in pairs {
+                        for (k, v, is_dynamic) in pairs {
                             let requested = r.configuration_keys.as_ref().is_none_or(|keys| {
                                 keys.is_empty() || keys.iter().any(|rk| rk.as_str() == k)
                             });
                             if requested {
+                                // Kafka ConfigSource: 1 = DYNAMIC_TOPIC_CONFIG, 5 = DEFAULT_CONFIG.
+                                let src: i8 = if is_dynamic { 1 } else { 5 };
                                 configs.push(
                                     kafka_protocol::messages::describe_configs_response::DescribeConfigsResourceResult::default()
                                         .with_name(StrBytes::from_static_str(k))
-                                        .with_value(Some(StrBytes::from_string(v))),
+                                        .with_value(Some(StrBytes::from_string(v)))
+                                        .with_config_source(src),
                                 );
                             }
                         }
