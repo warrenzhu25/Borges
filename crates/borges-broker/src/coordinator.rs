@@ -141,6 +141,7 @@ impl GroupCoordinator {
     pub async fn sync_group(
         &self,
         group_id: &str,
+        generation_id: i32,
         member_id: &str,
         assignments: Vec<(String, Bytes)>,
     ) -> Result<Bytes, i16> {
@@ -148,6 +149,12 @@ impl GroupCoordinator {
         let Some(group) = groups.get_mut(group_id) else {
             return Err(25); // UNKNOWN_MEMBER_ID
         };
+        if !group.members.contains_key(member_id) {
+            return Err(25); // UNKNOWN_MEMBER_ID
+        }
+        if group.generation_id != generation_id {
+            return Err(22); // ILLEGAL_GENERATION
+        }
         if !assignments.is_empty() {
             for (target_member, bytes) in assignments {
                 if let Some(m) = group.members.get_mut(&target_member) {
@@ -159,6 +166,36 @@ impl GroupCoordinator {
             Some(m) => Ok(m.assignment.clone()),
             None => Err(25), // UNKNOWN_MEMBER_ID
         }
+    }
+
+    /// Validates `OffsetCommit` generation and membership fencing.
+    /// Standalone/Admin commits (`generation_id == -1 && member_id.is_empty()`) are permitted
+    /// when no active managed members hold the group; any managed commit MUST match the current
+    /// generation and an active member (otherwise `22 ILLEGAL_GENERATION` or `25 UNKNOWN_MEMBER_ID`).
+    pub async fn validate_offset_commit(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        member_id: &str,
+    ) -> Result<(), i16> {
+        let groups = self.groups.read().await;
+        if generation_id < 0 && member_id.is_empty() {
+            // Standalone assign() consumer or AdminClient offset alter (allowed on unknown/empty groups).
+            return match groups.get(group_id) {
+                Some(g) if !g.members.is_empty() => Err(22), // ILLEGAL_GENERATION
+                _ => Ok(()),
+            };
+        }
+        let Some(group) = groups.get(group_id) else {
+            return Err(25); // UNKNOWN_MEMBER_ID
+        };
+        if !group.members.contains_key(member_id) {
+            return Err(25); // UNKNOWN_MEMBER_ID
+        }
+        if group.generation_id != generation_id {
+            return Err(22); // ILLEGAL_GENERATION
+        }
+        Ok(())
     }
 
     pub async fn heartbeat(&self, group_id: &str, generation_id: i32, member_id: &str) -> i16 {

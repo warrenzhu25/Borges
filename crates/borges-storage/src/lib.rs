@@ -1463,6 +1463,18 @@ impl StorageManager {
         }
     }
 
+    pub async fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
+        if let Some(meta) = &self.meta_store {
+            meta.list_consumer_offsets(group_id)
+        } else {
+            let g = self.mem_consumer_offsets.read().await;
+            Ok(g.iter()
+                .filter(|((gid, _, _), _)| gid == group_id)
+                .map(|((_, topic, pid), &off)| (topic.clone(), *pid, off))
+                .collect())
+        }
+    }
+
     pub fn wal_backend_name(&self) -> &'static str {
         self.wal.backend_name()
     }

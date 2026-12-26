@@ -2629,3 +2629,148 @@ async fn p0_1_acks_zero_no_wire_response_and_pipelined_fifo_order() -> Result<()
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[tokio::test]
+async fn p0_2_cg_generation_fencing_and_offset_fetch_null_topics() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("borges-p0-2-cg-fence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+    let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+    let broker = BorgesBroker::new(
+        BrokerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: 0,
+        },
+        storage,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = broker.serve(listener).await;
+    });
+
+    let mut s = TcpStream::connect(addr).await?;
+
+    // 1. Member 1 joins -> generation 1.
+    let join1 = JoinGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str("grp-fence")))
+        .with_protocol_type(StrBytes::from_static_str("consumer"))
+        .with_protocols(vec![
+            kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol::default()
+                .with_name(StrBytes::from_static_str("range")),
+        ]);
+    let jr1: JoinGroupResponse = round_trip(&mut s, ApiKey::JoinGroup, 5, 1, &join1).await?;
+    assert_eq!(jr1.error_code, 0);
+    assert_eq!(jr1.generation_id, 1);
+    let m1 = jr1.member_id.clone();
+
+    // 2. Member 2 joins -> generation bumps to 2 (rebalance!).
+    let jr2: JoinGroupResponse = round_trip(&mut s, ApiKey::JoinGroup, 5, 2, &join1).await?;
+    assert_eq!(jr2.error_code, 0);
+    assert_eq!(jr2.generation_id, 2);
+
+    // 3. Stale SyncGroup from Member 1 with generation=1 MUST fail with 22 (ILLEGAL_GENERATION).
+    let stale_sync = SyncGroupRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str("grp-fence")))
+        .with_generation_id(1)
+        .with_member_id(m1.clone());
+    let sr: SyncGroupResponse = round_trip(&mut s, ApiKey::SyncGroup, 4, 3, &stale_sync).await?;
+    assert_eq!(
+        sr.error_code, 22,
+        "stale generation SyncGroup MUST return ILLEGAL_GENERATION (22)"
+    );
+
+    // 4. Stale OffsetCommit from Member 1 with generation=1 MUST fail with 22 (ILLEGAL_GENERATION);
+    //    Unknown member MUST fail with 25 (UNKNOWN_MEMBER_ID).
+    let make_commit = |gen_id: i32, mid: StrBytes, topic: &'static str, off: i64| {
+        OffsetCommitRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("grp-fence")))
+            .with_generation_id_or_member_epoch(gen_id)
+            .with_member_id(mid)
+            .with_topics(vec![
+                kafka_protocol::messages::offset_commit_request::OffsetCommitRequestTopic::default()
+                    .with_name(TopicName(StrBytes::from_static_str(topic)))
+                    .with_partitions(vec![
+                        kafka_protocol::messages::offset_commit_request::OffsetCommitRequestPartition::default()
+                            .with_partition_index(0)
+                            .with_committed_offset(off),
+                    ]),
+            ])
+    };
+    let stale_oc: OffsetCommitResponse = round_trip(
+        &mut s,
+        ApiKey::OffsetCommit,
+        8,
+        4,
+        &make_commit(1, m1.clone(), "t-a", 10),
+    )
+    .await?;
+    assert_eq!(stale_oc.topics[0].partitions[0].error_code, 22);
+
+    let unknown_oc: OffsetCommitResponse = round_trip(
+        &mut s,
+        ApiKey::OffsetCommit,
+        8,
+        5,
+        &make_commit(2, StrBytes::from_static_str("ghost-member"), "t-a", 10),
+    )
+    .await?;
+    assert_eq!(unknown_oc.topics[0].partitions[0].error_code, 25);
+
+    // 5. Valid generation=2 OffsetCommits across 2 topics MUST succeed.
+    let ok_a: OffsetCommitResponse = round_trip(
+        &mut s,
+        ApiKey::OffsetCommit,
+        8,
+        6,
+        &make_commit(2, m1.clone(), "t-a", 42),
+    )
+    .await?;
+    assert_eq!(ok_a.topics[0].partitions[0].error_code, 0);
+    let ok_b: OffsetCommitResponse = round_trip(
+        &mut s,
+        ApiKey::OffsetCommit,
+        8,
+        7,
+        &make_commit(2, m1.clone(), "t-b", 99),
+    )
+    .await?;
+    assert_eq!(ok_b.topics[0].partitions[0].error_code, 0);
+
+    // 6. OffsetFetch(v8, topics=None) MUST return ALL committed offsets for `grp-fence` (t-a=42, t-b=99),
+    //    whereas topics=Some(vec![]) MUST return empty!
+    let fetch_all = OffsetFetchRequest::default().with_groups(vec![
+        kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("grp-fence")))
+            .with_topics(None),
+    ]);
+    let of_all: OffsetFetchResponse =
+        round_trip(&mut s, ApiKey::OffsetFetch, 8, 8, &fetch_all).await?;
+    assert_eq!(of_all.groups[0].error_code, 0);
+    assert_eq!(of_all.groups[0].topics.len(), 2);
+    assert_eq!(of_all.groups[0].topics[0].name.as_str(), "t-a");
+    assert_eq!(
+        of_all.groups[0].topics[0].partitions[0].committed_offset,
+        42
+    );
+    assert_eq!(of_all.groups[0].topics[1].name.as_str(), "t-b");
+    assert_eq!(
+        of_all.groups[0].topics[1].partitions[0].committed_offset,
+        99
+    );
+
+    let fetch_empty = OffsetFetchRequest::default().with_groups(vec![
+        kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("grp-fence")))
+            .with_topics(Some(vec![])),
+    ]);
+    let of_empty: OffsetFetchResponse =
+        round_trip(&mut s, ApiKey::OffsetFetch, 8, 9, &fetch_empty).await?;
+    assert_eq!(of_empty.groups[0].error_code, 0);
+    assert!(of_empty.groups[0].topics.is_empty());
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}

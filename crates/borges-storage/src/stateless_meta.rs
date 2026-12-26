@@ -403,6 +403,20 @@ impl MetaStore for StatelessClusterMetaStore {
             .copied())
     }
 
+    fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
+        let g = self.cache.read().unwrap();
+        let prefix = format!("{group_id}:");
+        Ok(g.consumer_offsets
+            .iter()
+            .filter_map(|(k, &off)| {
+                let rest = k.strip_prefix(&prefix)?;
+                let (topic, pid_s) = rest.rsplit_once(':')?;
+                let pid = pid_s.parse::<i32>().ok()?;
+                Some((topic.to_string(), pid, off))
+            })
+            .collect())
+    }
+
     fn prune_segments(
         &self,
         entries: &[crate::meta::PruneSegmentEntry],

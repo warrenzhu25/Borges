@@ -205,6 +205,12 @@ pub trait MetaStore: Send + Sync {
         partition: i32,
     ) -> Result<Option<i64>>;
 
+    /// Lists all committed `(topic, partition, offset)` entries for `group_id`
+    /// (used by Kafka `OffsetFetch` when `topics` is `null`).
+    fn list_consumer_offsets(&self, _group_id: &str) -> Result<Vec<(String, i32, i64)>> {
+        Ok(Vec::new())
+    }
+
     /// Phase 1 of two-phase S3 Streamset GC: atomically prunes segment metadata whose
     /// `next_offset <= up_to_offset` and schedules any Streamset object with zero
     /// remaining cross-partition references for deletion after `delete_after_ms`.
@@ -490,6 +496,24 @@ impl MetaStore for RedbMetaStore {
         let table = read_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
         let key = PersistedState::offset_key(group_id, topic, partition);
         Ok(table.get(key.as_str())?.map(|v| v.value()))
+    }
+
+    fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
+        let prefix = format!("{group_id}:");
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            let ks = k.value();
+            if let Some(rest) = ks.strip_prefix(&prefix)
+                && let Some((topic, pid_s)) = rest.rsplit_once(':')
+                && let Ok(pid) = pid_s.parse::<i32>()
+            {
+                out.push((topic.to_string(), pid, v.value()));
+            }
+        }
+        Ok(out)
     }
 
     fn is_object_referenced(&self, object_key: &str) -> Result<bool> {

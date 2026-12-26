@@ -1518,7 +1518,12 @@ async fn dispatch_request(
                 .map(|a| (a.member_id.to_string(), a.assignment))
                 .collect();
             let resp = match coordinator
-                .sync_group(req.group_id.as_str(), req.member_id.as_str(), assignments)
+                .sync_group(
+                    req.group_id.as_str(),
+                    req.generation_id,
+                    req.member_id.as_str(),
+                    assignments,
+                )
                 .await
             {
                 Ok(assignment) => SyncGroupResponse::default()
@@ -1585,13 +1590,25 @@ async fn dispatch_request(
             if !is_coord {
                 coordinator.evict_group(&group_id).await;
             }
+            let fence_err = if is_coord {
+                coordinator
+                    .validate_offset_commit(
+                        &group_id,
+                        req.generation_id_or_member_epoch,
+                        req.member_id.as_str(),
+                    )
+                    .await
+                    .err()
+            } else {
+                Some(16) // NOT_COORDINATOR
+            };
             let mut topic_resps = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let topic_name = t.name.to_string();
                 let mut part_resps = Vec::with_capacity(t.partitions.len());
                 for p in t.partitions {
-                    let code = if !is_coord {
-                        16 // NOT_COORDINATOR
+                    let code = if let Some(err_code) = fence_err {
+                        err_code
                     } else {
                         match storage
                             .commit_consumer_offset(
@@ -1637,39 +1654,76 @@ async fn dispatch_request(
                         continue;
                     }
                     let mut topics_out = Vec::new();
-                    for t in g.topics.unwrap_or_default() {
-                        let tname = t.name.to_string();
-                        let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
-                        for pid in t.partition_indexes {
-                            let (committed, err_code) = match storage
-                                .fetch_consumer_offset(&gid, &tname, pid)
-                                .await
-                            {
-                                Ok(Some(off)) => (off, 0),
-                                Ok(None) => (-1, 0),
-                                Err(e) => {
-                                    warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
-                                    (-1, -1)
+                    let mut group_err: i16 = 0;
+                    match g.topics {
+                        None => match storage.list_consumer_offsets(&gid).await {
+                            Ok(all) => {
+                                let mut by_topic: std::collections::BTreeMap<
+                                    String,
+                                    Vec<(i32, i64)>,
+                                > = std::collections::BTreeMap::new();
+                                for (tname, pid, off) in all {
+                                    by_topic.entry(tname).or_default().push((pid, off));
                                 }
-                            };
-                            parts_out.push(
-                                OffsetFetchResponsePartitions::default()
-                                    .with_partition_index(pid)
-                                    .with_committed_offset(committed)
-                                    .with_error_code(err_code),
-                            );
+                                for (tname, mut parts) in by_topic {
+                                    parts.sort_by_key(|&(pid, _)| pid);
+                                    let parts_out = parts
+                                        .into_iter()
+                                        .map(|(pid, off)| {
+                                            OffsetFetchResponsePartitions::default()
+                                                .with_partition_index(pid)
+                                                .with_committed_offset(off)
+                                                .with_error_code(0)
+                                        })
+                                        .collect();
+                                    topics_out.push(
+                                        OffsetFetchResponseTopics::default()
+                                            .with_name(TopicName(StrBytes::from_string(tname)))
+                                            .with_partitions(parts_out),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!(group = %gid, error = %e, "list_consumer_offsets failed");
+                                group_err = -1;
+                            }
+                        },
+                        Some(req_topics) => {
+                            for t in req_topics {
+                                let tname = t.name.to_string();
+                                let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
+                                for pid in t.partition_indexes {
+                                    let (committed, err_code) = match storage
+                                        .fetch_consumer_offset(&gid, &tname, pid)
+                                        .await
+                                    {
+                                        Ok(Some(off)) => (off, 0),
+                                        Ok(None) => (-1, 0),
+                                        Err(e) => {
+                                            warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
+                                            (-1, -1)
+                                        }
+                                    };
+                                    parts_out.push(
+                                        OffsetFetchResponsePartitions::default()
+                                            .with_partition_index(pid)
+                                            .with_committed_offset(committed)
+                                            .with_error_code(err_code),
+                                    );
+                                }
+                                topics_out.push(
+                                    OffsetFetchResponseTopics::default()
+                                        .with_name(TopicName(StrBytes::from_string(tname)))
+                                        .with_partitions(parts_out),
+                                );
+                            }
                         }
-                        topics_out.push(
-                            OffsetFetchResponseTopics::default()
-                                .with_name(TopicName(StrBytes::from_string(tname)))
-                                .with_partitions(parts_out),
-                        );
                     }
                     group_resps.push(
                         OffsetFetchResponseGroup::default()
                             .with_group_id(g.group_id)
                             .with_topics(topics_out)
-                            .with_error_code(0),
+                            .with_error_code(group_err),
                     );
                 }
                 OffsetFetchResponse::default().with_groups(group_resps)
@@ -1681,37 +1735,72 @@ async fn dispatch_request(
                     return Ok(encode_response(correlation_id, api_version, &resp)?);
                 }
                 let mut topics_out = Vec::new();
-                for t in req.topics.unwrap_or_default() {
-                    let tname = t.name.to_string();
-                    let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
-                    for pid in t.partition_indexes {
-                        let (committed, err_code) = match storage
-                            .fetch_consumer_offset(&gid, &tname, pid)
-                            .await
-                        {
-                            Ok(Some(off)) => (off, 0),
-                            Ok(None) => (-1, 0),
-                            Err(e) => {
-                                warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
-                                (-1, -1)
+                let mut top_err: i16 = 0;
+                match req.topics {
+                    None => match storage.list_consumer_offsets(&gid).await {
+                        Ok(all) => {
+                            let mut by_topic: std::collections::BTreeMap<String, Vec<(i32, i64)>> =
+                                std::collections::BTreeMap::new();
+                            for (tname, pid, off) in all {
+                                by_topic.entry(tname).or_default().push((pid, off));
                             }
-                        };
-                        parts_out.push(
-                            OffsetFetchResponsePartition::default()
-                                .with_partition_index(pid)
-                                .with_committed_offset(committed)
-                                .with_error_code(err_code),
-                        );
+                            for (tname, mut parts) in by_topic {
+                                parts.sort_by_key(|&(pid, _)| pid);
+                                let parts_out = parts
+                                    .into_iter()
+                                    .map(|(pid, off)| {
+                                        OffsetFetchResponsePartition::default()
+                                            .with_partition_index(pid)
+                                            .with_committed_offset(off)
+                                            .with_error_code(0)
+                                    })
+                                    .collect();
+                                topics_out.push(
+                                    OffsetFetchResponseTopic::default()
+                                        .with_name(TopicName(StrBytes::from_string(tname)))
+                                        .with_partitions(parts_out),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(group = %gid, error = %e, "list_consumer_offsets failed");
+                            top_err = -1;
+                        }
+                    },
+                    Some(req_topics) => {
+                        for t in req_topics {
+                            let tname = t.name.to_string();
+                            let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
+                            for pid in t.partition_indexes {
+                                let (committed, err_code) = match storage
+                                    .fetch_consumer_offset(&gid, &tname, pid)
+                                    .await
+                                {
+                                    Ok(Some(off)) => (off, 0),
+                                    Ok(None) => (-1, 0),
+                                    Err(e) => {
+                                        warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
+                                        (-1, -1)
+                                    }
+                                };
+                                parts_out.push(
+                                    OffsetFetchResponsePartition::default()
+                                        .with_partition_index(pid)
+                                        .with_committed_offset(committed)
+                                        .with_error_code(err_code),
+                                );
+                            }
+                            topics_out.push(
+                                OffsetFetchResponseTopic::default()
+                                    .with_name(TopicName(StrBytes::from_string(tname)))
+                                    .with_partitions(parts_out),
+                            );
+                        }
                     }
-                    topics_out.push(
-                        OffsetFetchResponseTopic::default()
-                            .with_name(TopicName(StrBytes::from_string(tname)))
-                            .with_partitions(parts_out),
-                    );
                 }
                 OffsetFetchResponse::default()
                     .with_topics(topics_out)
-                    .with_error_code(0)
+                    .with_error_code(top_err)
             };
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }

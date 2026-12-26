@@ -561,6 +561,20 @@ impl RedbRaftStateMachine {
             .copied()
     }
 
+    pub fn list_consumer_offsets(&self, group_id: &str) -> Vec<(String, i32, i64)> {
+        let g = self.state.read().unwrap();
+        let prefix = format!("{group_id}:");
+        g.consumer_offsets
+            .iter()
+            .filter_map(|(k, &off)| {
+                let rest = k.strip_prefix(&prefix)?;
+                let (topic, pid_s) = rest.rsplit_once(':')?;
+                let pid = pid_s.parse::<i32>().ok()?;
+                Some((topic.to_string(), pid, off))
+            })
+            .collect()
+    }
+
     pub fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
         let g = self.state.read().unwrap();
         g.brokers.values().filter(|b| b.alive).cloned().collect()
@@ -1640,6 +1654,10 @@ impl MetaStore for NetworkRaftMetaStore {
         partition: i32,
     ) -> Result<Option<i64>> {
         Ok(self.sm.fetch_consumer_offset(group_id, topic, partition))
+    }
+
+    fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
+        Ok(self.sm.list_consumer_offsets(group_id))
     }
 
     fn prune_segments(&self, entries: &[PruneSegmentEntry], delete_after_ms: u64) -> Result<usize> {
