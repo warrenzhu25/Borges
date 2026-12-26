@@ -192,6 +192,7 @@ impl RollingSegmentPool {
                     let mut p = base_path.as_os_str().to_os_string();
                     p.push(format!(".seg{seg_idx:06}"));
                     let seg_path = PathBuf::from(p);
+                    let existed_before = seg_path.exists();
                     match WalBackend::open_wal_file_with_direct(
                         &seg_path,
                         sync_policy,
@@ -199,7 +200,9 @@ impl RollingSegmentPool {
                     ) {
                         Ok(file) => {
                             if ready_tx.send(file).is_err() {
-                                let _ = std::fs::remove_file(&seg_path);
+                                if !existed_before {
+                                    let _ = std::fs::remove_file(&seg_path);
+                                }
                                 return;
                             }
                         }
@@ -358,7 +361,13 @@ impl WalBackend {
         sync_policy: SyncPolicy,
         want_direct: bool,
     ) -> Result<File> {
-        let (file, _, _) = Self::open_wal_file_inner(path, sync_policy, want_direct)?;
+        let (file, _, actual_direct) = Self::open_wal_file_inner(path, sync_policy, want_direct)?;
+        if want_direct && !actual_direct {
+            anyhow::bail!(
+                "WAL segment {} downgraded from O_DIRECT|O_DSYNC; refusing unsynced segment",
+                path.display()
+            );
+        }
         Ok(file)
     }
 
@@ -385,10 +394,17 @@ impl WalBackend {
         }
         let file = match opts.open(path) {
             Ok(f) => f,
-            Err(_) if direct_enabled => {
+            Err(e)
+                if direct_enabled
+                    && matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                    ) =>
+            {
                 // Fallback if filesystem (e.g. tmpfs) rejects O_DIRECT.
                 warn!(
                     path = %path.display(),
+                    error = %e,
                     "O_DIRECT unsupported on filesystem; falling back to buffered fdatasync"
                 );
                 direct_enabled = false;
@@ -761,12 +777,14 @@ fn pwritev_worker_loop(
     pool: RollingSegmentPool,
     rx: Receiver<WriteReq>,
 ) {
+    #[cfg(not(unix))]
     use std::io::{Seek, SeekFrom};
-    if let Err(e) = file.seek(SeekFrom::Start(offset)) {
-        warn!("WAL seek failed: {e}");
-    }
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+
     let mut segment_base_offset: u64 = 0;
     let mut generation: u32 = initial_generation;
+    let mut poisoned_err: Option<String> = None;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_REQS);
     let mut write_buf = AlignedBuf::with_capacity(256 * 1024);
     while let Ok(first) = rx.recv() {
@@ -782,6 +800,12 @@ fn pwritev_worker_loop(
                 }
                 Err(_) => break,
             }
+        }
+        if let Some(ref msg) = poisoned_err {
+            for req in batch.drain(..) {
+                let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
+            }
+            continue;
         }
         let batch_size = batch.len();
         let io_start = Instant::now();
@@ -800,7 +824,6 @@ fn pwritev_worker_loop(
             segment_base_offset += offset;
             offset = 0;
             generation = generation.wrapping_add(1).max(1);
-            let _ = file.seek(SeekFrom::Start(0));
         }
         let mut rel_offsets = Vec::with_capacity(batch_size);
         write_buf.clear();
@@ -815,16 +838,25 @@ fn pwritev_worker_loop(
         }
         let write_len = write_buf.len() as u64;
         let write_start = offset;
-        offset += write_len;
-        let io_err = file
-            .write_all(write_buf.as_slice())
+        #[cfg(unix)]
+        let write_res = file.write_all_at(write_buf.as_slice(), write_start);
+        #[cfg(not(unix))]
+        let write_res = file
+            .seek(SeekFrom::Start(write_start))
+            .and_then(|_| file.write_all(write_buf.as_slice()));
+        let io_err = write_res
             .and_then(|()| match sync_policy {
                 SyncPolicy::EveryBatch => file.sync_data(),
                 SyncPolicy::DirectSync if !direct => file.sync_data(),
                 SyncPolicy::DirectSync | SyncPolicy::OsBuffered => Ok(()),
             })
             .err()
-            .map(|e| e.to_string());
+            .map(|e| format!("WAL pwritev error: {e}"));
+        if io_err.is_none() {
+            offset += write_len;
+        } else {
+            poisoned_err = io_err.clone();
+        }
         let io_ns = io_start.elapsed().as_nanos() as u64;
 
         for (req, rel_off) in batch.drain(..).zip(rel_offsets) {
@@ -839,7 +871,7 @@ fn pwritev_worker_loop(
                     io_ns,
                     group_batch_size: batch_size,
                 }),
-                Some(msg) => Err(anyhow::anyhow!("WAL pwritev error: {msg}")),
+                Some(msg) => Err(anyhow::anyhow!("{msg}")),
             };
             let _ = req.ack.send(res);
         }
