@@ -216,6 +216,15 @@ impl MetaStateData {
         format!("{group_id}:{topic}:{partition}")
     }
 
+    /// Parses `"{group_id}:{topic}:{partition}"` from the right so `group_id` containing `:`
+    /// (valid in Kafka!) is handled unambiguously, since Kafka topic names never contain `:`.
+    pub(crate) fn parse_offset_key(key: &str) -> Option<(&str, &str, i32)> {
+        let (prefix, pid_s) = key.rsplit_once(':')?;
+        let pid = pid_s.parse::<i32>().ok()?;
+        let (group_id, topic) = prefix.rsplit_once(':')?;
+        Some((group_id, topic, pid))
+    }
+
     fn alive_broker_ids(&self) -> Vec<i32> {
         self.brokers
             .values()
@@ -558,14 +567,20 @@ impl MetaStateData {
                 topic,
                 delete_after_ms,
             } => {
-                let Some(num_partitions) = self.topics.remove(&topic) else {
+                if self.topics.remove(&topic).is_none() {
                     return MetaResponse::Bool(false);
-                };
+                }
                 self.topic_ids.remove(&topic);
                 self.topic_configs.remove(&topic);
                 let mut candidate_keys = std::collections::BTreeSet::<String>::new();
-                for pid in 0..num_partitions {
-                    let key = Self::part_key(&topic, pid);
+                let part_prefix = format!("{topic}:");
+                let dead_parts: Vec<String> = self
+                    .partitions
+                    .keys()
+                    .filter(|k| k.starts_with(&part_prefix))
+                    .cloned()
+                    .collect();
+                for key in dead_parts {
                     if let Some(meta) = self.partitions.remove(&key) {
                         for seg in meta.segments {
                             candidate_keys.insert(seg.object_key);
@@ -573,14 +588,9 @@ impl MetaStateData {
                     }
                 }
                 // Purge consumer group offsets for the deleted topic so a recreated topic
-                // with the same name never inherits stale committed offsets.
-                let topic_mid = format!(":{topic}:");
-                self.consumer_offsets.retain(|k, _| {
-                    !k.contains(&topic_mid)
-                        || k.rsplit_once(':')
-                            .and_then(|(prefix, _)| prefix.split_once(':'))
-                            .is_none_or(|(_, t)| t != topic)
-                });
+                // with the same name never inherits stale committed offsets (handles `:` in group_id).
+                self.consumer_offsets
+                    .retain(|k, _| Self::parse_offset_key(k).is_none_or(|(_, t, _)| t != topic));
                 self.enqueue_unreferenced_for_gc(candidate_keys, delete_after_ms);
                 MetaResponse::Bool(true)
             }
@@ -597,6 +607,7 @@ impl MetaStateData {
                     return MetaResponse::CommitResult(Ok(()));
                 }
                 let mut staged_next: BTreeMap<String, i64> = BTreeMap::new();
+                let mut plan: Vec<Option<String>> = Vec::with_capacity(commits.len());
                 for c in &commits {
                     if c.entry.base_offset >= c.entry.next_offset {
                         return MetaResponse::CommitResult(Err(format!(
@@ -613,8 +624,7 @@ impl MetaStateData {
                         )));
                     }
                     // Pre-validate strict contiguity and monotonicity atomically before
-                    // mutating any partition, checking both existing segments and earlier
-                    // commits in the same batch.
+                    // mutating any partition, computing `is_noop` exactly ONCE per commit.
                     let mut is_noop = false;
                     let base_next = self.partitions.get(&key).map_or(0, |m| m.next_offset);
                     if let Some(meta) = self.partitions.get(&key) {
@@ -632,18 +642,22 @@ impl MetaStateData {
                         });
                         let is_already_pruned = c.entry.next_offset <= meta.log_start_offset;
                         is_noop = is_idempotent_dup || is_exact_seg_dup || is_already_pruned;
-                        let overlaps_existing = meta.segments.iter().any(|s| {
-                            c.entry.base_offset < s.next_offset
-                                && s.base_offset < c.entry.next_offset
-                        });
-                        if !is_noop && overlaps_existing {
-                            return MetaResponse::CommitResult(Err(format!(
-                                "overlap:{}:{}:{}:{}",
-                                c.topic, c.partition, c.entry.base_offset, meta.next_offset
-                            )));
+                        if !is_noop {
+                            let overlaps_existing = meta.segments.iter().any(|s| {
+                                c.entry.base_offset < s.next_offset
+                                    && s.base_offset < c.entry.next_offset
+                            });
+                            if overlaps_existing {
+                                return MetaResponse::CommitResult(Err(format!(
+                                    "overlap:{}:{}:{}:{}",
+                                    c.topic, c.partition, c.entry.base_offset, meta.next_offset
+                                )));
+                            }
                         }
                     }
-                    if !is_noop {
+                    if is_noop {
+                        plan.push(None);
+                    } else {
                         let expected_next = *staged_next.get(&key).unwrap_or(&base_next);
                         if c.entry.base_offset < expected_next {
                             return MetaResponse::CommitResult(Err(format!(
@@ -657,28 +671,15 @@ impl MetaStateData {
                                 c.topic, c.partition, c.entry.base_offset, expected_next
                             )));
                         }
-                        staged_next.insert(key, c.entry.next_offset);
+                        staged_next.insert(key.clone(), c.entry.next_offset);
+                        plan.push(Some(key));
                     }
                 }
-                for c in commits {
-                    let key = Self::part_key(&c.topic, c.partition);
-                    let meta = self.partitions.entry(key).or_default();
-                    let is_idempotent_dup = !c.producer_updates.is_empty()
-                        && c.producer_updates.iter().all(|(pid, incoming)| {
-                            meta.producer_states.get(pid).is_some_and(|existing| {
-                                incoming.producer_epoch == existing.producer_epoch
-                                    && incoming.last_sequence <= existing.last_sequence
-                            })
-                        });
-                    let is_exact_seg_dup = meta.segments.iter().any(|s| {
-                        s.base_offset == c.entry.base_offset
-                            && s.next_offset == c.entry.next_offset
-                            && s.object_key == c.entry.object_key
-                    });
-                    let is_already_pruned = c.entry.next_offset <= meta.log_start_offset;
-                    if is_idempotent_dup || is_exact_seg_dup || is_already_pruned {
+                for (c, maybe_key) in commits.into_iter().zip(plan) {
+                    let Some(key) = maybe_key else {
                         continue;
-                    }
+                    };
+                    let meta = self.partitions.entry(key).or_default();
                     // Guard against tombstone resurrection: if an object key is being
                     // actively referenced, it must not remain scheduled for GC.
                     self.pending_gc_objects.remove(&c.entry.object_key);
@@ -687,8 +688,12 @@ impl MetaStateData {
                         meta.segment_max_timestamps
                             .insert(c.entry.base_offset, c.entry.max_timestamp_ms);
                     }
+                    debug_assert!(
+                        meta.segments
+                            .last()
+                            .is_none_or(|last| last.next_offset <= c.entry.base_offset)
+                    );
                     meta.segments.push(c.entry);
-                    meta.segments.sort_by_key(|s| s.base_offset);
                     for (pid, pstate) in c.producer_updates {
                         let should_update = meta.producer_states.get(&pid).is_none_or(|cur| {
                             pstate.producer_epoch > cur.producer_epoch
