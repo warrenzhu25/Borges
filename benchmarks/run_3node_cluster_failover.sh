@@ -13,6 +13,7 @@
 #      the 2 surviving brokers + shared S3 with zero data loss.
 
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
@@ -28,20 +29,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$BIN" ]]; then
-  cargo build --release --bin borges-broker
-fi
+ensure_broker_bin
 
-mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3"
-"$WEED" server \
-  -dir="$WORK/weed" -ip=127.0.0.1 \
-  -master.port=19334 -volume.port=18081 \
-  -filer -filer.port=18889 \
-  -s3 -s3.port=18334 -s3.autoCreateBucket -s3.allowEmptyFolder \
-  >"$WORK/weed.log" 2>&1 &
-WPID=$!
-for _ in $(seq 1 80); do ss -ltn "sport = :18334" | grep -q ":18334" && break; sleep 0.1; done
-curl -fsS -X PUT http://127.0.0.1:18334/borges >/dev/null 2>&1 || true
+mkdir -p "$WORK/b1" "$WORK/b2" "$WORK/b3"
+start_seaweedfs "$WORK" 19334 18081 18889 18334 WPID
 
 PEERS="1=127.0.0.1:19101,2=127.0.0.1:19102,3=127.0.0.1:19103"
 TOKEN="cluster-e2e-secret"
@@ -59,9 +50,9 @@ B2=$!
   --raft-listen 127.0.0.1:19103 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 
-for port in 19091 19092 19093; do
-  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
-done
+wait_port_ready_pid 19091 "$B1" "broker-1" "$WORK/b1.log"
+wait_port_ready_pid 19092 "$B2" "broker-2" "$WORK/b2.log"
+wait_port_ready_pid 19093 "$B3" "broker-3" "$WORK/b3.log"
 echo "=== All 3 Borges brokers online ==="
 
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19091 --create --topic cluster-e2e --partitions 6 --replication-factor 1

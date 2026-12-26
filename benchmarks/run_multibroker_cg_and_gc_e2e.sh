@@ -5,6 +5,7 @@
 # Apache Kafka 4.x Java Producer & Consumer.
 
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
@@ -20,20 +21,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$BIN" ]]; then
-  cargo build --release --bin borges-broker
-fi
+ensure_broker_bin
 
-mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4" "$WORK/b5"
-"$WEED" server \
-  -dir="$WORK/weed" -ip=127.0.0.1 \
-  -master.port=19336 -volume.port=18083 \
-  -filer -filer.port=18891 \
-  -s3 -s3.port=18336 -s3.autoCreateBucket -s3.allowEmptyFolder \
-  >"$WORK/weed.log" 2>&1 &
-WPID=$!
-for _ in $(seq 1 80); do ss -ltn "sport = :18336" | grep -q ":18336" && break; sleep 0.1; done
-curl -fsS -X PUT http://127.0.0.1:18336/borges >/dev/null 2>&1 || true
+mkdir -p "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4" "$WORK/b5"
+start_seaweedfs "$WORK" 19336 18083 18891 18336 WPID
 
 PEERS="1=127.0.0.1:19301,2=127.0.0.1:19302,3=127.0.0.1:19303"
 CONTROLLERS="127.0.0.1:19301,127.0.0.1:19302,127.0.0.1:19303"
@@ -57,16 +48,16 @@ B2=$!
   --raft-listen 127.0.0.1:19303 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 
-for port in 19291 19292 19293; do
-  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
-done
+wait_port_ready_pid 19291 "$B1" "broker-1" "$WORK/b1.log"
+wait_port_ready_pid 19292 "$B2" "broker-2" "$WORK/b2.log"
+wait_port_ready_pid 19293 "$B3" "broker-3" "$WORK/b3.log"
 
 # Start 100% Stateless Broker #4
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19294 --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
   --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b4.log" 2>&1 &
 B4=$!
-for _ in $(seq 1 100); do ss -ltn "sport = :19294" | grep -q ":19294" && break; sleep 0.1; done
+wait_port_ready_pid 19294 "$B4" "broker-4" "$WORK/b4.log"
 echo "=== 4-broker cluster online (3 Raft Controllers + Stateless Broker #4) ==="
 
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19291 --create --topic cg-gc-e2e --partitions 4 --replication-factor 1
@@ -107,8 +98,7 @@ echo "=== Phase 3: Fresh empty-WAL Stateless Broker #5 reading 600 records after
   --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b5.log" 2>&1 &
 B5=$!
-for _ in $(seq 1 100); do ss -ltn "sport = :19295" | grep -q ":19295" && break; sleep 0.1; done
-ss -ltn "sport = :19295" | grep -q ":19295" || { echo "ERROR: B5 failed to listen!" >&2; exit 1; }
+wait_port_ready_pid 19295 "$B5" "broker-5" "$WORK/b5.log"
 
 "$KAFKA_BIN/kafka-console-consumer.sh" \
   --bootstrap-server 127.0.0.1:19295 --group borges-cg-cold --topic cg-gc-e2e --from-beginning \

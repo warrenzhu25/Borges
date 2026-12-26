@@ -4,6 +4,7 @@
 # Apache Kafka 4.x Java Producer & Consumer.
 
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
@@ -19,20 +20,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$BIN" ]]; then
-  cargo build --release --bin borges-broker
-fi
+ensure_broker_bin
 
-mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
-"$WEED" server \
-  -dir="$WORK/weed" -ip=127.0.0.1 \
-  -master.port=19335 -volume.port=18082 \
-  -filer -filer.port=18890 \
-  -s3 -s3.port=18335 -s3.autoCreateBucket -s3.allowEmptyFolder \
-  >"$WORK/weed.log" 2>&1 &
-WPID=$!
-for _ in $(seq 1 80); do ss -ltn "sport = :18335" | grep -q ":18335" && break; sleep 0.1; done
-curl -fsS -X PUT http://127.0.0.1:18335/borges >/dev/null 2>&1 || true
+mkdir -p "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
+start_seaweedfs "$WORK" 19335 18082 18890 18335 WPID
 
 PEERS="1=127.0.0.1:19201,2=127.0.0.1:19202,3=127.0.0.1:19203"
 CONTROLLERS="127.0.0.1:19201,127.0.0.1:19202,127.0.0.1:19203"
@@ -51,9 +42,9 @@ B2=$!
   --raft-listen 127.0.0.1:19203 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 
-for port in 19191 19192 19193; do
-  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
-done
+wait_port_ready_pid 19191 "$B1" "broker-1" "$WORK/b1.log"
+wait_port_ready_pid 19192 "$B2" "broker-2" "$WORK/b2.log"
+wait_port_ready_pid 19193 "$B3" "broker-3" "$WORK/b3.log"
 echo "=== 3 Raft Controller brokers online ==="
 
 "$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19191 --create --topic elastic-e2e --partitions 8 --replication-factor 1
@@ -71,7 +62,7 @@ echo "=== SCALE-OUT (3 -> 4): Starting 100% Stateless Data Broker #4 (zero Raft,
   --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b4.log" 2>&1 &
 B4=$!
-for _ in $(seq 1 100); do ss -ltn "sport = :19194" | grep -q ":19194" && break; sleep 0.1; done
+wait_port_ready_pid 19194 "$B4" "broker-4" "$WORK/b4.log"
 
 echo "=== Post-scale-out 8-partition distribution across 4 brokers (expected Broker #4 active!) ==="
 SCALE_OUT_DESC="$("$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19194 --describe --topic elastic-e2e)"

@@ -11,6 +11,7 @@
 
 set -euo pipefail
 shopt -s inherit_errexit
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
@@ -27,22 +28,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$BIN" ]]; then
-  cargo build --release --bin borges-broker
-fi
+ensure_broker_bin
 
-mkdir -p "$WORK/weed" "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
+mkdir -p "$WORK/b1" "$WORK/b2" "$WORK/b3" "$WORK/b4"
 
 # 1. Start SeaweedFS S3 on 18338
-"$WEED" server \
-  -dir="$WORK/weed" -ip=127.0.0.1 \
-  -master.port=19338 -volume.port=18088 \
-  -filer -filer.port=18898 \
-  -s3 -s3.port=18338 -s3.autoCreateBucket -s3.allowEmptyFolder \
-  >"$WORK/weed.log" 2>&1 &
-WPID=$!
-for _ in $(seq 1 80); do ss -ltn "sport = :18338" | grep -q ":18338" && break; sleep 0.1; done
-curl -fsS -X PUT http://127.0.0.1:18338/borges >/dev/null 2>&1 || true
+start_seaweedfs "$WORK" 19338 18088 18898 18338 WPID
 
 # 2. Start lightweight Python TCP Chaos Proxy (18339 -> 18338) for S3 outage injection
 python3 - "$WORK/s3_blackhole" >"$WORK/proxy.log" 2>&1 <<'PY' &
@@ -112,23 +103,27 @@ CONTROLLERS="127.0.0.1:19701,127.0.0.1:19702,127.0.0.1:19703"
 TOKEN="live-chaos-secret"
 
 start_controller() {
-  local id="$1" kport="$2" rport="$3" mport="$4" extra="${5:-}"
+  local pid_var="$1" id="$2" kport="$3" rport="$4" mport="$5" extra="${6:-}"
+  # shellcheck disable=SC2086
   "$BIN" serve --broker-id "$id" --listen "127.0.0.1:$kport" \
     --wal-path "$WORK/b$id/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
     --s3-endpoint http://127.0.0.1:18339 --s3-bucket borges --ack s3 --s3-sync-coalesce-ms 10 \
     --raft-listen "127.0.0.1:$rport" --raft-peers "$PEERS" --raft-dir "$WORK/b$id/raft" \
     --raft-token "$TOKEN" --metrics-listen "127.0.0.1:$mport" $extra \
     >>"$WORK/b$id.log" 2>&1 &
-  echo $!
+  printf -v "$pid_var" '%s' "$!"
 }
 
-B1=$(start_controller 1 19691 19701 19801 "--raft-bootstrap")
-B2=$(start_controller 2 19692 19702 19802 "")
-B3=$(start_controller 3 19693 19703 19803 "")
+start_controller B1 1 19691 19701 19801 "--raft-bootstrap"
+start_controller B2 2 19692 19702 19802 ""
+start_controller B3 3 19693 19703 19803 ""
 
-for port in 19691 19692 19693 19801 19802 19803; do
-  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
-done
+wait_port_ready_pid 19691 "$B1" "broker-1" "$WORK/b1.log"
+wait_port_ready_pid 19801 "$B1" "broker-1-metrics" "$WORK/b1.log"
+wait_port_ready_pid 19692 "$B2" "broker-2" "$WORK/b2.log"
+wait_port_ready_pid 19802 "$B2" "broker-2-metrics" "$WORK/b2.log"
+wait_port_ready_pid 19693 "$B3" "broker-3" "$WORK/b3.log"
+wait_port_ready_pid 19803 "$B3" "broker-3-metrics" "$WORK/b3.log"
 
 # Start Stateless Data Broker #4
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19694 \
@@ -137,9 +132,8 @@ done
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" --metrics-listen 127.0.0.1:19804 \
   >"$WORK/b4.log" 2>&1 &
 B4=$!
-for port in 19694 19804; do
-  for _ in $(seq 1 100); do ss -ltn "sport = :$port" | grep -q ":$port" && break; sleep 0.1; done
-done
+wait_port_ready_pid 19694 "$B4" "broker-4" "$WORK/b4.log"
+wait_port_ready_pid 19804 "$B4" "broker-4-metrics" "$WORK/b4.log"
 
 echo "=== [1/5] Verifying /healthz, /readyz, and Prometheus /metrics on all 4 brokers ==="
 for mport in 19801 19802 19803 19804; do
@@ -222,10 +216,9 @@ fi
 # Restart killed Raft controller from its persistent redb directory
 if [[ -n "$LEADER_ID" ]]; then
   echo "Restarting Raft Controller #$LEADER_ID from persistent redb..."
-  new_pid=$(start_controller "$LEADER_ID" "1969$LEADER_ID" "1970$LEADER_ID" "1980$LEADER_ID" "")
-  eval "B$LEADER_ID=$new_pid"
-  for _ in $(seq 1 100); do ss -ltn "sport = :1969$LEADER_ID" | grep -q ":1969$LEADER_ID" && break; sleep 0.1; done
-  ss -ltn "sport = :1969$LEADER_ID" | grep -q ":1969$LEADER_ID" || { echo "ERROR: restarted controller #$LEADER_ID failed to open port!" >&2; exit 1; }
+  start_controller "B$LEADER_ID" "$LEADER_ID" "1969$LEADER_ID" "1970$LEADER_ID" "1980$LEADER_ID" ""
+  restarted_var="B$LEADER_ID"
+  wait_port_ready_pid "1969$LEADER_ID" "${!restarted_var}" "restarted-broker-$LEADER_ID" "$WORK/b$LEADER_ID.log"
 fi
 
 echo "Waiting for VerifiableProducer to complete all 1,200 messages..."
