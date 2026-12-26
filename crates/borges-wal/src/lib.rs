@@ -902,6 +902,7 @@ fn io_uring_worker_loop(
         received_at: Instant,
         io_start: Instant,
         seq: u64,
+        expected_write_len: u32,
         in_flight: bool,
         completed: bool,
         pending_cqes: usize,
@@ -913,18 +914,34 @@ fn io_uring_worker_loop(
         slots: &mut [IoSlot],
         in_flight_count: &mut usize,
         next_ack_seq: &mut u64,
+        poisoned_err: &mut Option<String>,
     ) {
         for cqe in ring.completion() {
-            let slot_idx = cqe.user_data() as usize;
+            let raw_ud = cqe.user_data();
+            let slot_idx = (raw_ud >> 1) as usize;
+            let is_fsync = (raw_ud & 1) == 1;
             if slot_idx >= slots.len() {
                 continue;
             }
             let slot = &mut slots[slot_idx];
-            if cqe.result() < 0 && slot.err.is_none() {
-                slot.err = Some(format!(
-                    "io_uring cqe error (slot={slot_idx}): errno {}",
-                    -cqe.result()
-                ));
+            if slot.err.is_none() {
+                let res = cqe.result();
+                if res < 0 {
+                    slot.err = Some(format!(
+                        "io_uring {} error (slot={slot_idx}): errno {}",
+                        if is_fsync { "fsync" } else { "write" },
+                        -res
+                    ));
+                } else if !is_fsync && (res as u32) != slot.expected_write_len {
+                    slot.err = Some(format!(
+                        "io_uring short write (slot={slot_idx}): wrote {} of {} bytes",
+                        res, slot.expected_write_len
+                    ));
+                } else if is_fsync && res != 0 {
+                    slot.err = Some(format!(
+                        "io_uring unexpected fsync result (slot={slot_idx}): {res}"
+                    ));
+                }
             }
             slot.pending_cqes = slot.pending_cqes.saturating_sub(1);
             if slot.pending_cqes == 0 && slot.in_flight {
@@ -945,7 +962,14 @@ fn io_uring_worker_loop(
             let io_ns = slot.io_start.elapsed().as_nanos() as u64;
             let batch_size = slot.reqs.len();
             let received_at = slot.received_at;
-            let err = slot.err.take();
+            let err = match (slot.err.take(), poisoned_err.as_ref()) {
+                (Some(e), _) => {
+                    *poisoned_err = Some(e.clone());
+                    Some(e)
+                }
+                (None, Some(pe)) => Some(pe.clone()),
+                (None, None) => None,
+            };
             for (req, entry_offset) in slot.reqs.drain(..) {
                 let handoff_ns = received_at
                     .saturating_duration_since(req.submitted_at)
@@ -970,6 +994,7 @@ fn io_uring_worker_loop(
     let mut generation: u32 = initial_generation;
     let mut next_submit_seq: u64 = 0;
     let mut next_ack_seq: u64 = 0;
+    let mut poisoned_err: Option<String> = None;
     let want_sync =
         sync_policy == SyncPolicy::EveryBatch || (sync_policy == SyncPolicy::DirectSync && !direct);
     // For linked Write+Fsync (`EveryBatch`), keep QD=1 so fsync ordering is trivial;
@@ -983,6 +1008,7 @@ fn io_uring_worker_loop(
             received_at: Instant::now(),
             io_start: Instant::now(),
             seq: 0,
+            expected_write_len: 0,
             in_flight: false,
             completed: false,
             pending_cqes: 0,
@@ -1013,8 +1039,8 @@ fn io_uring_worker_loop(
                     }
                 }
             };
+            let batch_received_at = Instant::now();
 
-            let slot_idx = slots.iter().position(|s| !s.in_flight).unwrap();
             let mut raw_reqs: Vec<WriteReq> = Vec::with_capacity(64);
             let mut drained_bytes = first.data.len();
             raw_reqs.push(first);
@@ -1031,6 +1057,13 @@ fn io_uring_worker_loop(
                     }
                 }
             }
+            if let Some(ref msg) = poisoned_err {
+                for req in raw_reqs {
+                    let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
+                }
+                continue;
+            }
+            let slot_idx = slots.iter().position(|s| !s.in_flight).unwrap();
             let est_write_len = raw_reqs
                 .iter()
                 .map(|r| (WAL_FRAME_HEADER_LEN + r.data.len()) as u64)
@@ -1041,16 +1074,34 @@ fn io_uring_worker_loop(
             // Rotate to next recycled/pre-zeroed 64 MiB segment BEFORE exceeding WAL_SEGMENT_BYTES.
             // Drain all in-flight I/Os on the current `fd` first so the kernel never sees a closed fd.
             if offset > 0 && offset + est_write_len > WAL_SEGMENT_BYTES {
+                let mut drain_ok = true;
                 while in_flight_count > 0 {
-                    if ring.submit_and_wait(1).is_err() {
-                        break;
+                    match ring.submit_and_wait(1) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            let msg = format!("io_uring drain before rotation failed: {e}");
+                            poisoned_err = Some(msg);
+                            drain_ok = false;
+                            break;
+                        }
                     }
                     reap_ready_cqes(
                         &mut ring,
                         &mut slots,
                         &mut in_flight_count,
                         &mut next_ack_seq,
+                        &mut poisoned_err,
                     );
+                }
+                if !drain_ok || poisoned_err.is_some() {
+                    let msg = poisoned_err
+                        .clone()
+                        .unwrap_or_else(|| "WAL lane poisoned during rotation".into());
+                    for req in raw_reqs {
+                        let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
+                    }
+                    continue;
                 }
                 if let Ok(next_file) = pool.next_segment() {
                     let old_file = std::mem::replace(&mut file, next_file);
@@ -1064,7 +1115,7 @@ fn io_uring_worker_loop(
 
             let write_len = {
                 let slot = &mut slots[slot_idx];
-                slot.received_at = Instant::now();
+                slot.received_at = batch_received_at;
                 slot.reqs.clear();
                 slot.buf.clear();
                 slot.err = None;
@@ -1082,34 +1133,38 @@ fn io_uring_worker_loop(
             };
 
             let write_start_offset = offset;
-            offset += write_len;
-
             let slot = &mut slots[slot_idx];
             for (_, off) in &mut slot.reqs {
                 *off += segment_base_offset + write_start_offset;
             }
             slot.io_start = Instant::now();
+            slot.expected_write_len = write_len as u32;
             let expected_cqes = if want_sync { 2 } else { 1 };
             let mut push_err: Option<String> = None;
             {
                 let mut sq = ring.submission();
-                let mut write_e = opcode::Write::new(fd, slot.buf.as_ptr(), slot.buf.len() as u32)
-                    .offset(write_start_offset)
-                    .build()
-                    .user_data(slot_idx as u64);
-                if want_sync {
-                    write_e = write_e.flags(squeue::Flags::IO_LINK);
-                }
-                // SAFETY: `slot.buf` stays pinned inside `slots[slot_idx]` until all CQEs complete.
-                if unsafe { sq.push(&write_e) }.is_err() {
+                if sq.capacity() - sq.len() < expected_cqes {
                     push_err = Some("io_uring submission queue full".into());
-                } else if want_sync {
-                    let fsync_e = opcode::Fsync::new(fd)
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build()
-                        .user_data(slot_idx as u64);
-                    if unsafe { sq.push(&fsync_e) }.is_err() {
-                        push_err = Some("io_uring submission queue full on fsync".into());
+                } else {
+                    let mut write_e =
+                        opcode::Write::new(fd, slot.buf.as_ptr(), slot.expected_write_len)
+                            .offset(write_start_offset)
+                            .build()
+                            .user_data((slot_idx as u64) << 1);
+                    if want_sync {
+                        write_e = write_e.flags(squeue::Flags::IO_LINK);
+                    }
+                    // SAFETY: `slot.buf` stays pinned inside `slots[slot_idx]` until all CQEs complete.
+                    if unsafe { sq.push(&write_e) }.is_err() {
+                        push_err = Some("io_uring submission queue full".into());
+                    } else if want_sync {
+                        let fsync_e = opcode::Fsync::new(fd)
+                            .flags(types::FsyncFlags::DATASYNC)
+                            .build()
+                            .user_data(((slot_idx as u64) << 1) | 1);
+                        if unsafe { sq.push(&fsync_e) }.is_err() {
+                            push_err = Some("io_uring submission queue full on fsync".into());
+                        }
                     }
                 }
             }
@@ -1119,6 +1174,7 @@ fn io_uring_worker_loop(
                     let _ = req.ack.send(Err(anyhow::anyhow!("{msg}")));
                 }
             } else {
+                offset += write_len;
                 slot.seq = next_submit_seq;
                 next_submit_seq += 1;
                 slot.in_flight = true;
@@ -1126,7 +1182,9 @@ fn io_uring_worker_loop(
                 slot.pending_cqes = expected_cqes;
                 in_flight_count += 1;
                 if let Err(e) = ring.submit() {
-                    slot.err = Some(format!("io_uring submit failed: {e}"));
+                    let msg = format!("io_uring submit failed: {e}");
+                    poisoned_err = Some(msg.clone());
+                    slot.err = Some(msg);
                 }
             }
         }
@@ -1140,7 +1198,11 @@ fn io_uring_worker_loop(
 
         // 2. Wait for at least 1 CQE completion and reap all ready completions in strict FIFO order.
         if let Err(e) = ring.submit_and_wait(1) {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             let msg = format!("io_uring submit_and_wait failed: {e}");
+            poisoned_err = Some(msg.clone());
             for slot in &mut slots {
                 if slot.in_flight {
                     slot.in_flight = false;
@@ -1161,6 +1223,7 @@ fn io_uring_worker_loop(
             &mut slots,
             &mut in_flight_count,
             &mut next_ack_seq,
+            &mut poisoned_err,
         );
     }
 }
