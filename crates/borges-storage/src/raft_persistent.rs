@@ -482,6 +482,13 @@ impl RedbRaftStateMachine {
             let tbl = rtxn.open_table(SM_TABLE)?;
             if let Some(v) = tbl.get(KEY_SM_HEADER)? {
                 let hdr: SmHeader = serde_json::from_slice(v.value())?;
+                if hdr.schema_version > crate::raft_meta::META_SCHEMA_VERSION {
+                    anyhow::bail!(
+                        "unsupported raft state machine schema_version {} (max supported: {})",
+                        hdr.schema_version,
+                        crate::raft_meta::META_SCHEMA_VERSION
+                    );
+                }
                 let mut data = hdr.into_state();
                 for entry in rtxn.open_table(SM_TOPICS_TABLE)?.iter()? {
                     let (k, v) = entry?;
@@ -578,14 +585,11 @@ impl RedbRaftStateMachine {
 
     pub fn list_consumer_offsets(&self, group_id: &str) -> Vec<(String, i32, i64)> {
         let g = self.state.read().unwrap();
-        let prefix = format!("{group_id}:");
         g.consumer_offsets
             .iter()
             .filter_map(|(k, &off)| {
-                let rest = k.strip_prefix(&prefix)?;
-                let (topic, pid_s) = rest.rsplit_once(':')?;
-                let pid = pid_s.parse::<i32>().ok()?;
-                Some((topic.to_string(), pid, off))
+                let (gid, topic, pid) = MetaStateData::parse_offset_key(k)?;
+                (gid == group_id).then_some((topic.to_string(), pid, off))
             })
             .collect()
     }
@@ -1112,17 +1116,19 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
                                         }
                                     }
                                 }
-                                6 => {
+                                6 if g.partitions.contains_key(&key) => {
                                     deleted_partitions.remove(&key);
                                     dirty_partitions.insert(key);
                                 }
                                 7 if matches!(resp, MetaResponse::CommitResult(Ok(()))) => {
                                     for pk in keys {
-                                        deleted_partitions.remove(&pk);
-                                        dirty_partitions.insert(pk);
+                                        if g.partitions.contains_key(&pk) {
+                                            deleted_partitions.remove(&pk);
+                                            dirty_partitions.insert(pk);
+                                        }
                                     }
                                 }
-                                8 => {
+                                8 if g.consumer_offsets.contains_key(&key) => {
                                     deleted_offsets.remove(&key);
                                     dirty_offsets.insert(key);
                                 }
