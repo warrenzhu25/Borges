@@ -39,7 +39,6 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum CliWalMode {
     Auto,
-    IoUring,
     Pwritev,
     Null,
 }
@@ -48,7 +47,6 @@ impl From<CliWalMode> for WalMode {
     fn from(m: CliWalMode) -> Self {
         match m {
             CliWalMode::Auto => WalMode::Auto,
-            CliWalMode::IoUring => WalMode::IoUring,
             CliWalMode::Pwritev => WalMode::Pwritev,
             CliWalMode::Null => WalMode::Null,
         }
@@ -1732,8 +1730,9 @@ async fn run_bench_autoscale_handover(
         store,
         Arc::clone(&meta),
         4 * 1024 * 1024,
-        Duration::from_secs(60),
-    );
+        Duration::from_millis(15),
+    )
+    .with_ack_mode(borges_storage::AckMode::S3);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let broker = BorgesBroker::new(

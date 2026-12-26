@@ -30,7 +30,6 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum CliWalMode {
     Auto,
-    IoUring,
     Pwritev,
     Null,
 }
@@ -39,7 +38,6 @@ impl From<CliWalMode> for WalMode {
     fn from(m: CliWalMode) -> Self {
         match m {
             CliWalMode::Auto => WalMode::Auto,
-            CliWalMode::IoUring => WalMode::IoUring,
             CliWalMode::Pwritev => WalMode::Pwritev,
             CliWalMode::Null => WalMode::Null,
         }
