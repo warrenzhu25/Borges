@@ -7,8 +7,8 @@ set -euo pipefail
 
 FRANZ_DIR="${FRANZ_DIR:-/tmp/franz-go-conformance}"
 FRANZ_COMMIT="${FRANZ_COMMIT:-d440928ec96bbadbacbaa3b80cb7913627e0d25b}"
-MIN_KGO_PASS="${MIN_KGO_PASS:-100}"
-MAX_KGO_SKIP="${MAX_KGO_SKIP:-20}"
+MIN_KGO_PASS="${MIN_KGO_PASS:-145}"
+MAX_KGO_SKIP="${MAX_KGO_SKIP:-5}"
 BIN="./target/release/borges-broker"
 WORK="$(mktemp -d /tmp/borges-franz-e2e-XXXXXX)"
 BPID=""

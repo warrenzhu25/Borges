@@ -34,6 +34,8 @@ jobs:
           mv /tmp/bench-native/kafka_2.13-4.0.0 /tmp/bench-native/kafka
       - name: Build release borges-broker and borges-bench
         run: cargo build --release --bin borges-broker --bin borges-bench
+      - name: Run stateful raw-wire Differential Oracle (Apache Kafka 4.0.0 KRaft vs Borges)
+        run: ./benchmarks/run_kafka_differential_oracle.sh
       - name: Run 4-broker live chaos E2E (exact value-set oracle + negative self-test + 3-broker franz-go)
         run: ./benchmarks/run_live_chaos_e2e.sh
       - name: Run 3->4->3 stateless autoscaling E2E (exact value-set + Broker #4 handover evidence)

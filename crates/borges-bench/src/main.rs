@@ -1,3 +1,5 @@
+mod diff_oracle;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -170,6 +172,17 @@ enum Command {
         #[arg(long, default_value_t = 1_048_576)]
         fetch_max_bytes: i32,
     },
+    /// Stateful raw-wire Differential Oracle comparing a reference Apache Kafka 4.x KRaft
+    /// broker against Borges across CreateTopics, Produce, Fetch, ListOffsets, Consumer Groups,
+    /// and IncrementalAlterConfigs.
+    DiffKafka {
+        #[arg(long, default_value = "127.0.0.1:19591")]
+        oracle_addr: String,
+        #[arg(long, default_value = "127.0.0.1:19592")]
+        target_addr: String,
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+    },
 }
 
 fn detect_worker_threads() -> usize {
@@ -335,6 +348,13 @@ async fn async_main() -> Result<()> {
                 .await?;
             }
         },
+        Command::DiffKafka {
+            oracle_addr,
+            target_addr,
+            seed,
+        } => {
+            diff_oracle::run_kafka_differential_oracle(&oracle_addr, &target_addr, seed).await?;
+        }
     }
     Ok(())
 }
