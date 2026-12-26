@@ -2503,3 +2503,129 @@ async fn wave_b_honest_configs_and_timestamp_list_offsets_over_tcp() -> Result<(
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[tokio::test]
+async fn p0_1_acks_zero_no_wire_response_and_pipelined_fifo_order() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("borges-p0-1-acks0-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+    let storage = StorageManager::new(WalBackend::open(root.join("b.wal"), WalMode::Null)?);
+    let broker = BorgesBroker::new(
+        BrokerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_host: "127.0.0.1".into(),
+            advertised_port: 0,
+        },
+        storage,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = broker.serve(listener).await;
+    });
+
+    let mut s = TcpStream::connect(addr).await?;
+
+    // 1. Send `Produce(acks=0)` followed IMMEDIATELY by `ApiVersions` (correlation_id=999)
+    //    without reading in between. If `acks=0` erroneously emitted a response, the first
+    //    frame we read back would have correlation_id=1 instead of 999!
+    let acks0_req = ProduceRequest::default()
+        .with_acks(0)
+        .with_timeout_ms(1000)
+        .with_topic_data(vec![
+            TopicProduceData::default()
+                .with_name(TopicName(StrBytes::from_static_str("acks0-t")))
+                .with_partition_data(vec![
+                    PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(build_single_record_batch(0, b"k", b"fire-and-forget"))),
+                ]),
+        ]);
+    let mut wire = BytesMut::new();
+    let mut h1 = RequestHeader::default();
+    h1.request_api_key = ApiKey::Produce as i16;
+    h1.request_api_version = 8;
+    h1.correlation_id = 1;
+    let mut b1 = BytesMut::new();
+    h1.encode(&mut b1, ProduceRequest::header_version(8))?;
+    acks0_req.encode(&mut b1, 8)?;
+    wire.put_i32(b1.len() as i32);
+    wire.put_slice(&b1);
+
+    let av_req = ApiVersionsRequest::default();
+    let mut h2 = RequestHeader::default();
+    h2.request_api_key = ApiKey::ApiVersions as i16;
+    h2.request_api_version = 3;
+    h2.correlation_id = 999;
+    let mut b2 = BytesMut::new();
+    h2.encode(&mut b2, ApiVersionsRequest::header_version(3))?;
+    av_req.encode(&mut b2, 3)?;
+    wire.put_i32(b2.len() as i32);
+    wire.put_slice(&b2);
+
+    s.write_all(&wire).await?;
+    let mut len_buf = [0u8; 4];
+    s.read_exact(&mut len_buf).await?;
+    let frame_len = i32::from_be_bytes(len_buf) as usize;
+    let mut resp_buf = vec![0u8; frame_len];
+    s.read_exact(&mut resp_buf).await?;
+    let got_corr_id = i32::from_be_bytes(resp_buf[0..4].try_into().unwrap());
+    assert_eq!(
+        got_corr_id, 999,
+        "Produce(acks=0) MUST NOT emit a response frame; next response must be correlation_id=999"
+    );
+
+    // 2. Pipeline 5 sequential `Produce(acks=1)` requests in a single TCP burst and assert
+    //    strictly increasing FIFO base_offsets 1, 2, 3, 4, 5.
+    let mut burst = BytesMut::new();
+    for seq in 0..5i32 {
+        let preq = ProduceRequest::default()
+            .with_acks(1)
+            .with_timeout_ms(1000)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("acks0-t")))
+                    .with_partition_data(vec![
+                        PartitionProduceData::default()
+                            .with_index(0)
+                            .with_records(Some(build_single_record_batch(
+                                0,
+                                b"k",
+                                format!("msg-{seq}").as_bytes(),
+                            ))),
+                    ]),
+            ]);
+        let mut hdr = RequestHeader::default();
+        hdr.request_api_key = ApiKey::Produce as i16;
+        hdr.request_api_version = 8;
+        hdr.correlation_id = 100 + seq;
+        let mut frame = BytesMut::new();
+        hdr.encode(&mut frame, ProduceRequest::header_version(8))?;
+        preq.encode(&mut frame, 8)?;
+        burst.put_i32(frame.len() as i32);
+        burst.put_slice(&frame);
+    }
+    s.write_all(&burst).await?;
+
+    for seq in 0..5i32 {
+        let mut lb = [0u8; 4];
+        s.read_exact(&mut lb).await?;
+        let mut rb = vec![0u8; i32::from_be_bytes(lb) as usize];
+        s.read_exact(&mut rb).await?;
+        let mut b = Bytes::from(rb);
+        let rhdr = ResponseHeader::decode(&mut b, ProduceResponse::header_version(8))?;
+        assert_eq!(rhdr.correlation_id, 100 + seq);
+        let presp = ProduceResponse::decode(&mut b, 8)?;
+        let pr = &presp.responses[0].partition_responses[0];
+        assert_eq!(pr.error_code, 0);
+        assert_eq!(
+            pr.base_offset,
+            (seq + 1) as i64,
+            "pipelined Produce requests MUST execute in strict FIFO order"
+        );
+    }
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}

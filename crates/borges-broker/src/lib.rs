@@ -238,6 +238,10 @@ where
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
     let mut coalesced = BytesMut::with_capacity(64 * 1024);
     let mut in_flight = FuturesOrdered::new();
+    // Strict FIFO execution barrier for stateful requests on a single TCP connection:
+    // preserves Kafka's per-connection request ordering under `max.in.flight > 1`
+    // while keeping TCP frame reading pipelined.
+    let mut prev_stateful_done: Option<tokio::sync::oneshot::Receiver<()>> = None;
     let mut eof = false;
     let mut authenticated = sasl_auth.is_none();
     let mut is_admin = sasl_auth.is_none();
@@ -257,6 +261,14 @@ where
                 match api_key {
                     ApiKey::ApiVersions => {}
                     ApiKey::SaslHandshake => {
+                        // Drain any earlier pipelined pre-auth responses (e.g. ApiVersions)
+                        // before writing the SASL response to preserve strict FIFO order.
+                        while let Some(res) = in_flight.next().await {
+                            let bytes: Bytes = res?;
+                            if !bytes.is_empty() {
+                                writer.write_all(&bytes).await?;
+                            }
+                        }
                         let req =
                             SaslHandshakeRequest::decode(&mut frame, header.request_api_version)?;
                         let code = if req.mechanism.as_str() == "PLAIN" {
@@ -276,6 +288,12 @@ where
                         continue;
                     }
                     ApiKey::SaslAuthenticate => {
+                        while let Some(res) = in_flight.next().await {
+                            let bytes: Bytes = res?;
+                            if !bytes.is_empty() {
+                                writer.write_all(&bytes).await?;
+                            }
+                        }
                         let req = SaslAuthenticateRequest::decode(
                             &mut frame,
                             header.request_api_version,
@@ -317,18 +335,53 @@ where
                     }
                 }
             }
-            in_flight.push_back(dispatch_request_owned(
+            let is_stateful = matches!(
                 api_key,
-                header.request_api_version,
-                header.correlation_id,
-                frame,
-                Arc::clone(&config),
-                storage.clone(),
-                coordinator.clone(),
-                cluster.clone(),
-                Arc::clone(&metrics),
-                is_admin,
-            ));
+                ApiKey::Produce
+                    | ApiKey::OffsetCommit
+                    | ApiKey::JoinGroup
+                    | ApiKey::SyncGroup
+                    | ApiKey::LeaveGroup
+                    | ApiKey::CreateTopics
+                    | ApiKey::DeleteTopics
+                    | ApiKey::CreatePartitions
+                    | ApiKey::IncrementalAlterConfigs
+                    | ApiKey::DeleteGroups
+                    | ApiKey::InitProducerId
+            );
+            let (wait_prev, signal_done) = if is_stateful {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (prev_stateful_done.replace(rx), Some(tx))
+            } else {
+                (None, None)
+            };
+            let cfg = Arc::clone(&config);
+            let st = storage.clone();
+            let coord = coordinator.clone();
+            let cl = cluster.clone();
+            let met = Arc::clone(&metrics);
+            in_flight.push_back(async move {
+                if let Some(prev) = wait_prev {
+                    let _ = prev.await;
+                }
+                let res = dispatch_request_owned(
+                    api_key,
+                    header.request_api_version,
+                    header.correlation_id,
+                    frame,
+                    cfg,
+                    st,
+                    coord,
+                    cl,
+                    met,
+                    is_admin,
+                )
+                .await;
+                if let Some(tx) = signal_done {
+                    let _ = tx.send(());
+                }
+                res
+            });
         }
 
         if eof && in_flight.is_empty() {
@@ -341,7 +394,7 @@ where
             Some(res) = in_flight.next(), if !in_flight.is_empty() => {
                 let first = res?;
                 // Coalesce any additional already-completed FIFO responses into a single
-                // TCP write syscall; zero copy when only one response is ready.
+                // TCP write syscall; skip empty responses (e.g. `Produce(acks=0)`).
                 if let Some(Some(second_res)) = in_flight.next().now_or_never() {
                     coalesced.clear();
                     coalesced.extend_from_slice(&first);
@@ -349,8 +402,10 @@ where
                     while let Some(Some(next_res)) = in_flight.next().now_or_never() {
                         coalesced.extend_from_slice(&next_res?);
                     }
-                    writer.write_all(&coalesced).await?;
-                } else {
+                    if !coalesced.is_empty() {
+                        writer.write_all(&coalesced).await?;
+                    }
+                } else if !first.is_empty() {
                     writer.write_all(&first).await?;
                 }
             }
@@ -1084,6 +1139,10 @@ async fn dispatch_request(
                         .with_partition_responses(part_resps)
                 });
                 topic_resps = futures::future::join_all(topic_futs).await;
+            }
+            if req.acks == 0 {
+                // Kafka wire protocol: `acks=0` MUST NOT emit a response frame on the wire.
+                return Ok(Bytes::new());
             }
             let resp = ProduceResponse::default().with_responses(topic_resps);
             Ok(encode_response(correlation_id, api_version, &resp)?)
