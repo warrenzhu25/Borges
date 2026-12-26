@@ -1138,10 +1138,14 @@ async fn partition_actor_loop(
                 max_bytes,
                 reply,
             } => {
-                // Pure in-memory microsecond planning: NEVER await S3 or Parquet I/O
-                // inside `PartitionActor` so cold reads never HOL-block `Produce`.
+                // Pure in-memory planning: NEVER await S3 or Parquet I/O inside `PartitionActor`
+                // so cold reads never HOL-block `Produce`. Short-circuit when `fetch_offset >= next_offset`
+                // so empty-tail HWM polls do not needlessly touch `MetaStore` or `WarmSegmentCache`.
                 let tail_start = tail_cache.front().map_or(i64::MAX, |b| b.base_offset);
-                let plan = if fetch_offset >= tail_start || meta_store.is_none() {
+                let plan = if fetch_offset >= tail_start
+                    || fetch_offset >= next_offset
+                    || meta_store.is_none()
+                {
                     let mut out = BytesMut::new();
                     if !tail_cache.is_empty() && fetch_offset >= tail_start {
                         let start_idx =
@@ -1234,20 +1238,29 @@ async fn fetch_cold_and_merge(
     let mut out = BytesMut::new();
     let mut cursor = fetch_offset;
     let mut need_cold_fallback = false;
+    let warm_upper_bound = tail_start.min(high_watermark);
 
-    if cursor < tail_start
+    if cursor < warm_upper_bound
         && let (Some(store), Some(meta)) = (object_store, meta_store)
     {
         let pmeta = meta.get_partition_meta(topic, partition)?;
         let start_idx = pmeta.segments.partition_point(|s| s.next_offset <= cursor);
 
         let mut planned_bytes = 0usize;
+        let mut expected_next = cursor;
         let mut selected: Vec<(&SegmentEntry, WarmCacheKey, Option<Bytes>)> = Vec::new();
         {
             let wc = warm_cache.lock().unwrap();
             for seg in &pmeta.segments[start_idx..] {
-                if seg.base_offset >= tail_start {
+                if seg.base_offset >= warm_upper_bound {
                     break;
+                }
+                if !selected.is_empty() && seg.base_offset > expected_next {
+                    // Stop before any metadata offset gap instead of silently skipping offsets.
+                    break;
+                }
+                if !selected.is_empty() && seg.next_offset <= expected_next {
+                    continue;
                 }
                 if planned_bytes > 0 && planned_bytes + seg.byte_len as usize > max_bytes {
                     break;
@@ -1255,6 +1268,7 @@ async fn fetch_cold_and_merge(
                 let cache_key = (seg.object_key.clone(), seg.byte_offset, seg.byte_len);
                 let cached = wc.get(&cache_key);
                 planned_bytes += seg.byte_len as usize;
+                expected_next = seg.next_offset;
                 selected.push((seg, cache_key, cached));
             }
         }
@@ -1268,7 +1282,9 @@ async fn fetch_cold_and_merge(
         } else {
             if selected.len() == 1
                 && let Some(cached) = selected[0].2.clone()
-                && (tail_batches.is_empty() || selected[0].0.next_offset < tail_start)
+                && (tail_batches.is_empty()
+                    || selected[0].0.next_offset < tail_start
+                    || cached.len() >= max_bytes)
             {
                 return Ok(FetchResult {
                     high_watermark,
@@ -1307,7 +1323,10 @@ async fn fetch_cold_and_merge(
                     Ok(bytes) => {
                         let (seg, cache_key, _) = selected.into_iter().next().unwrap();
                         warm_cache.lock().unwrap().insert(cache_key, bytes.clone());
-                        if tail_batches.is_empty() || seg.next_offset < tail_start {
+                        if tail_batches.is_empty()
+                            || seg.next_offset < tail_start
+                            || bytes.len() >= max_bytes
+                        {
                             return Ok(FetchResult {
                                 high_watermark,
                                 records: bytes,
@@ -1350,12 +1369,25 @@ async fn fetch_cold_and_merge(
         }
     }
 
-    if need_cold_fallback && let Some(cold) = cold_reader {
-        let remaining = max_bytes.saturating_sub(out.len()).max(1024);
-        let cold_bytes = cold.cold_fetch(topic, partition, cursor, remaining).await?;
-        if !cold_bytes.is_empty() {
-            out.extend_from_slice(&cold_bytes);
-            cursor = tail_start;
+    if need_cold_fallback {
+        // If we already collected a contiguous warm prefix before hitting NotFound, return it
+        // directly so the client's next Fetch continues cleanly from `cursor` without over-budget
+        // reads or cursor jumps.
+        if !out.is_empty() {
+            return Ok(FetchResult {
+                high_watermark,
+                records: out.freeze(),
+            });
+        }
+        if let Some(cold) = cold_reader {
+            let cold_bytes = cold.cold_fetch(topic, partition, cursor, max_bytes).await?;
+            // Return cold Parquet records directly without splicing `tail_batches`: we do not
+            // assume Parquet reached `tail_start` (it may be truncated by `max_bytes` or followed
+            // by uncompacted warm S3 segments).
+            return Ok(FetchResult {
+                high_watermark,
+                records: cold_bytes,
+            });
         }
     }
 
@@ -1920,6 +1952,70 @@ mod singleflight_tests {
         let err = part.produce(make_batch(7, 0, 5)).await.unwrap_err();
         assert!(err.to_string().contains("OUT_OF_ORDER_SEQUENCE_NUMBER"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cold_fetch_truncation_never_jumps_cursor_to_tail_batches() {
+        struct StubColdReader(Bytes);
+        impl ColdReader for StubColdReader {
+            fn cold_fetch<'a>(
+                &'a self,
+                _topic: &'a str,
+                _partition: i32,
+                _fetch_offset: i64,
+                _max_bytes: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>> {
+                let data = self.0.clone();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let cold_batch = borges_proto::build_single_record_batch(0, b"k0", b"cold-0");
+        let tail_batch = borges_proto::build_single_record_batch(10, b"k10", b"tail-10");
+        let cold: Arc<dyn ColdReader> = Arc::new(StubColdReader(cold_batch.clone()));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = std::env::temp_dir().join(format!(
+            "borges-cold-cursor-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+        meta.create_topic("t", 1).unwrap();
+        let wc = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
+            1024 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+            1024 * 1024,
+        )));
+        let sf = Arc::new(S3Singleflight::new(4));
+
+        // Tail starts at offset 10, max_bytes has plenty of room for both batches, yet cold_reader
+        // only returns offset 0. Response MUST contain ONLY offset 0 (never jump over 1..10!).
+        let res = fetch_cold_and_merge(
+            "t",
+            0,
+            0,
+            64 * 1024,
+            11,
+            10,
+            &[StoredBatch {
+                base_offset: 10,
+                next_offset: 11,
+                payload: tail_batch,
+            }],
+            &wc,
+            &sf,
+            Some(&store),
+            Some(&meta),
+            Some(&cold),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.records, cold_batch);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
