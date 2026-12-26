@@ -37,7 +37,7 @@
 - 主循环派发 A、B、C 时，把 A 的完成信号交给 B，把 B 的完成信号交给 C；
 - A、B、C 并发执行 `store.put`，各自携带 `put_attempt_timeout`（默认 15 秒）单次超时，最多尝试 `MAX_PUT_ATTEMPTS = 6` 次（即 5 次重试）；遇到包含 `503` 或 `SlowDown` 的错误时，退避上限乘以 3 倍；
 - 无论 PUT 最终成功还是 6 次耗尽失败，任务在释放自己的完成信号之前，**都必须先 `prev.await` 等待前序屏障完成**。这样即使中间任务 B 提前失败，任务 C 也绝不会越过仍在慢速上传的任务 A 提前进入 `commit_streamset`；
-- 上传成功并穿过前序屏障后，任务通过 `spawn_blocking` 调用 `meta.commit_streamset(&commits)`，提交成功后才通过 `flushed_watermark.fetch_max(next_offset, Ordering::Release)` 尝试推进热尾缓存的安全淘汰水位，并唤醒 Mode A 的同步等待者 `ack`。
+- 上传成功并穿过前序屏障后，任务通过 `spawn_blocking` 调用 `meta.commit_streamset(&commits)`，提交成功后才通过 `flushed_watermark.fetch_max(next_offset, Ordering::Release)` 尝试推进热尾缓存的安全淘汰水位，并唤醒 --ack s3 的同步等待者 `ack`。
 
 当外部调用 `flush_now()`（例如优雅停机排空）或通道关闭时，主循环先调用 `sem.acquire_many(max_in_flight)` 等所有在飞任务结束，再内联刷出最后积压的 `pending` 批次，并且会在 `flush_now()` 中检查历史后台任务是否记录过失败错误，避免返回虚假的 `Ok`。
 
@@ -46,7 +46,7 @@
 当对象存储变慢或出现短时黑洞时，如果任由上游无节制塞入内存队列，Broker 很快会 OOM。Borges 采用了两层背压配合：
 
 - **RAII 字节预算许可（`ByteBudgetPermit`）**：每个 `StreamsetFlusher` 维护一把总容量 `max_buffered_bytes`（默认 `128 MiB`，钳制在 `u32::MAX` 与 `Semaphore::MAX_PERMITS` 以内）的信号量。单批载荷超过预算上限会被直接拒绝；合规批次必须在同一个 `enqueue_timeout`（默认 10 秒）截止时间内依次拿齐字节许可并写入容量 `32,768` 的命令通道。拿到的许可装进 `ByteBudgetPermit` 一路随批次进入上传任务，无论成功、失败还是取消，Drop 时都会自动归还许可并扣减 `buffered_bytes`，保证零许可泄漏。
-- **许可感知的自适应攒批**：在 `flusher_loop` 的 `tokio::select!` 中，当触发条件满足（普通写入达 `max_bytes`、Mode A 同步写入达 `sync_flush_bytes` 或 `sync_coalesce_window` 默认 `min(flush_interval, 15ms)` 到期、或周期 `ticker` 触发）但所有 `max_in_flight` 许可均被占满时，主循环不会停摆，而是同时监听“等待许可释放”与“继续接收新批次”（直到 `pending_bytes` 达到 `hard_cap = max_bytes * 8`），把背压期间的新写入自然合并进更大的下一趟对象。
+- **许可感知的自适应攒批**：在 `flusher_loop` 的 `tokio::select!` 中，当触发条件满足（普通写入达 `max_bytes`、--ack s3 同步写入达 `sync_flush_bytes` 或 `sync_coalesce_window` 默认 `min(flush_interval, 15ms)` 到期、或周期 `ticker` 触发）但所有 `max_in_flight` 许可均被占满时，主循环不会停摆，而是同时监听“等待许可释放”与“继续接收新批次”（直到 `pending_bytes` 达到 `hard_cap = max_bytes * 8`），把背压期间的新写入自然合并进更大的下一趟对象。
 
 ### 5. 常规两阶段 GC 与 Fail-Closed 孤儿清扫
 
@@ -54,7 +54,7 @@
 
 **常规两阶段 GC（`run_streamset_gc_once`）** 回收曾被元数据引用、如今因保留策略或 Lakehouse 压实而引用计数归零的对象。阶段一在 Raft 状态机里将对象移入 `pending_gc_objects` 并写下宽限期 `delete_after_ms`；阶段二列出到期对象后，在真正调用 `store.delete` 前，对所有构建（包括 Debug 与 Release）无条件再次查询 `meta.is_object_referenced(&key)`。一旦发现仍有活分区引用，立即跳过并计入 `skipped_live_ref`；删除时将 `NotFound` 视为幂等成功，最后调用 `meta.complete_gc_objects` 清理墓碑。
 
-**Fail-Closed 孤儿清扫器（`run_orphan_s3_sweeper_once`）** 负责寻找“上传 S3 成功、但在提交 Raft 前崩溃或被围栏拦截”的孤儿 `.bst` 对象。它靠两道护栏降低误删风险：第一是年龄护栏，拒绝 `min_age < 1ms` 的非法配置，并跳过缺失时间戳（`last_modified == 0`）或年龄不足 `min_age` 的对象，保护在飞的 Mode A 与 Mode B 上传窗口；第二是元数据 Fail-Closed 护栏，按对象生命周期单向推进顺序依次查询 `is_object_referenced` 与 `is_object_pending_gc`，任何元数据查询错误都会直接中止清扫，绝不在失联时盲删。
+**Fail-Closed 孤儿清扫器（`run_orphan_s3_sweeper_once`）** 负责寻找“上传 S3 成功、但在提交 Raft 前崩溃或被围栏拦截”的孤儿 `.bst` 对象。它靠两道护栏降低误删风险：第一是年龄护栏，拒绝 `min_age < 1ms` 的非法配置，并跳过缺失时间戳（`last_modified == 0`）或年龄不足 `min_age` 的对象，保护在飞的 --ack s3 与 --ack wal 上传窗口；第二是元数据 Fail-Closed 护栏，按对象生命周期单向推进顺序依次查询 `is_object_referenced` 与 `is_object_pending_gc`，任何元数据查询错误都会直接中止清扫，绝不在失联时盲删。
 
 ---
 
@@ -82,7 +82,7 @@
 修完上述 4 个 Bug 后，这条链路上仍有四项需要清醒认知的架构权衡：
 
 1. **孤儿清扫与迟到提交的严格互斥仍依赖外部前提**：目前 `streamset.rs` 尚未强制 `commit_deadline`，且 `spawn_blocking` 里的 `commit_streamset` 没有超时控制。如果某个任务在 PUT 完成后因前序阻塞或 Raft 停顿超过 `min_age`，仍存在被清扫器误判删除后才提交悬空指针的理论窗口；最彻底的演进方案是在 Raft 状态机中引入 `MarkOrphan(key)` 先标记再物理删除，或强制 `commit_deadline` 围栏配合 Leader 线性一致读。
-2. **全局链式屏障的跨分区尾延迟耦合与失败恢复**：当前所有分区共用一条全局屏障链，若任务 A 的 S3 PUT 遇到长尾超时，会拖慢后续无关分区的提交；同时 `commit_streamset` 对瞬时 `NotLeader` 暂无内置重试，Mode B 后台失败后的数据兜底依赖本地 WAL 重放而非 flusher 内置重入队。未来高并发演进可将全局链拆分为按分片/按分区的独立屏障。
+2. **全局链式屏障的跨分区尾延迟耦合与失败恢复**：当前所有分区共用一条全局屏障链，若任务 A 的 S3 PUT 遇到长尾超时，会拖慢后续无关分区的提交；同时 `commit_streamset` 对瞬时 `NotLeader` 暂无内置重试，--ack wal 后台失败后的数据兜底依赖本地 WAL 重放而非 flusher 内置重入队。未来高并发演进可将全局链拆分为按分片/按分区的独立屏障。
 3. **PUT 退避窗口偏短与伪抖动**：当前 5 次重试的总退避窗口仅约 0.31 秒（命中 `503` 约 0.93 秒），且退避种子由对象大小和尝试次数决定性算出（超时分支无抖动），对权限类永久错误也未区分快速失败。面对持续数秒的云端 S3 限流，后续应接入真随机 Full Jitter、结构化错误分类与可配置退避上限。
 4. **容器环境对象键唯一性增强**：在 Kubernetes 中多数 Pod 的进程 PID 均为 1，当前 `PROCESS_NONCE` 仅混入时间与 PID，后续可混入 `broker_id` 或 128 位 CSPRNG 随机数彻底消除极低概率的时钟对齐碰撞。
 
