@@ -449,7 +449,7 @@ where
                     started,
                     body_len,
                 } => {
-                    let res = finish_produce_request(pending).await;
+                    let res = finish_produce_request(pending, &metrics).await;
                     metrics.produce_latency.observe(started.elapsed());
                     metrics
                         .produce_requests_total
@@ -546,6 +546,7 @@ async fn dispatch_request_owned(
         &storage,
         &coordinator,
         cluster.as_deref(),
+        &metrics,
         is_admin,
         sasl_auth.as_ref(),
         principal.as_deref(),
@@ -566,7 +567,8 @@ async fn dispatch_request_owned(
             }
         }
         ApiKey::Fetch => {
-            metrics.fetch_latency.observe(elapsed);
+            // `fetch_latency` is observed inside `ApiKey::Fetch` after long-poll wait completes
+            // so 30s idle waits do not distort P99 read latency; protocol errors are counted there too.
             metrics.fetch_requests_total.fetch_add(1, Ordering::Relaxed);
             match &res {
                 Ok(out) => {
@@ -582,6 +584,68 @@ async fn dispatch_request_owned(
         _ => {}
     }
     res
+}
+
+/// Resolves ACL, leadership, and partition handle in one shared check.
+async fn resolve_partition(
+    storage: &StorageManager,
+    cluster: Option<&dyn ClusterMeta>,
+    sasl_auth: Option<&SaslPlainAuth>,
+    principal: Option<&str>,
+    topic: &str,
+    pid: i32,
+    write: bool,
+) -> std::result::Result<borges_storage::PartitionHandle, i16> {
+    let allowed = sasl_auth.is_none_or(|a| {
+        if write {
+            a.can_write(principal, topic)
+        } else {
+            a.can_read(principal, topic)
+        }
+    });
+    if !allowed {
+        return Err(29); // TOPIC_AUTHORIZATION_FAILED
+    }
+    if !is_partition_leader(cluster, topic, pid) {
+        return Err(6); // NOT_LEADER_OR_FOLLOWER
+    }
+    storage.get_or_create_partition(topic, pid).await.ok_or(3) // UNKNOWN_TOPIC_OR_PARTITION
+}
+
+/// Verifies this broker coordinates `group_id`; if not, evicts stale in-memory state and returns `false`.
+async fn ensure_group_coordinator(
+    cluster: Option<&dyn ClusterMeta>,
+    coordinator: &GroupCoordinator,
+    group_id: &str,
+) -> bool {
+    if is_group_coordinator(cluster, group_id) {
+        true
+    } else {
+        coordinator.evict_group(group_id).await;
+        false
+    }
+}
+
+/// Returns `(broker_id, advertised_host, advertised_port)` for all live brokers (or self fallback).
+fn broker_endpoints(
+    cluster: Option<&dyn ClusterMeta>,
+    config: &BrokerConfig,
+) -> Vec<(i32, String, i32)> {
+    if let Some(c) = cluster {
+        let alive = c.list_alive_brokers();
+        if !alive.is_empty() {
+            return alive
+                .into_iter()
+                .map(|b| (b.broker_id, b.advertised_host, b.advertised_port))
+                .collect();
+        }
+        return vec![(
+            c.broker_id(),
+            config.advertised_host.clone(),
+            config.advertised_port,
+        )];
+    }
+    vec![(0, config.advertised_host.clone(), config.advertised_port)]
 }
 
 /// Validates a Kafka topic name (`[a-zA-Z0-9._-]{1,249}`, excluding `.` and `..`).
@@ -643,7 +707,6 @@ fn produce_error_code(e: &anyhow::Error) -> i16 {
 enum PendingPartProduce {
     Immediate(PartitionProduceResponse),
     Queued {
-        topic: String,
         partition: i32,
         rx: tokio::sync::oneshot::Receiver<Result<borges_storage::ProduceResult>>,
     },
@@ -669,47 +732,38 @@ async fn enqueue_produce_request(
     let mut topics = Vec::with_capacity(req.topic_data.len());
     for topic in req.topic_data {
         let topic_name = topic.name.to_string();
-        let can_write = sasl_auth.is_none_or(|a| a.can_write(principal, &topic_name));
         let mut parts = Vec::with_capacity(topic.partition_data.len());
         for part in topic.partition_data {
             let pid = part.index;
             let raw = part.records.unwrap_or_default();
-            if !can_write {
-                parts.push(PendingPartProduce::Immediate(
+            match resolve_partition(
+                storage,
+                cluster,
+                sasl_auth,
+                principal,
+                &topic_name,
+                pid,
+                true,
+            )
+            .await
+            {
+                Ok(handle) => match handle.enqueue_produce(raw).await {
+                    Ok(rx) => parts.push(PendingPartProduce::Queued { partition: pid, rx }),
+                    Err(e) => {
+                        let code = produce_error_code(&e);
+                        error!(topic = %topic_name, partition = pid, code, error = %e, "produce enqueue failed");
+                        parts.push(PendingPartProduce::Immediate(
+                            PartitionProduceResponse::default()
+                                .with_index(pid)
+                                .with_error_code(code),
+                        ));
+                    }
+                },
+                Err(code) => parts.push(PendingPartProduce::Immediate(
                     PartitionProduceResponse::default()
                         .with_index(pid)
-                        .with_error_code(29), // TOPIC_AUTHORIZATION_FAILED
-                ));
-            } else if !is_partition_leader(cluster, &topic_name, pid) {
-                parts.push(PendingPartProduce::Immediate(
-                    PartitionProduceResponse::default()
-                        .with_index(pid)
-                        .with_error_code(6), // NOT_LEADER_OR_FOLLOWER
-                ));
-            } else {
-                match storage.get_or_create_partition(&topic_name, pid).await {
-                    Some(handle) => match handle.enqueue_produce(raw).await {
-                        Ok(rx) => parts.push(PendingPartProduce::Queued {
-                            topic: topic_name.clone(),
-                            partition: pid,
-                            rx,
-                        }),
-                        Err(e) => {
-                            let code = produce_error_code(&e);
-                            error!(topic = %topic_name, partition = pid, code, error = %e, "produce enqueue failed");
-                            parts.push(PendingPartProduce::Immediate(
-                                PartitionProduceResponse::default()
-                                    .with_index(pid)
-                                    .with_error_code(code),
-                            ));
-                        }
-                    },
-                    None => parts.push(PendingPartProduce::Immediate(
-                        PartitionProduceResponse::default()
-                            .with_index(pid)
-                            .with_error_code(3), // UNKNOWN_TOPIC_OR_PARTITION
-                    )),
-                }
+                        .with_error_code(code),
+                )),
             }
         }
         topics.push((topic_name, parts));
@@ -722,25 +776,22 @@ async fn enqueue_produce_request(
     })
 }
 
-async fn finish_produce_request(pending: PendingProduce) -> Result<Bytes> {
+async fn finish_produce_request(pending: PendingProduce, metrics: &BrokerMetrics) -> Result<Bytes> {
     let mut topic_resps = Vec::with_capacity(pending.topics.len());
+    let mut any_error = false;
     for (topic_name, parts) in pending.topics {
         let mut part_resps = Vec::with_capacity(parts.len());
         for part in parts {
             let resp = match part {
                 PendingPartProduce::Immediate(r) => r,
-                PendingPartProduce::Queued {
-                    topic,
-                    partition,
-                    rx,
-                } => match rx.await {
+                PendingPartProduce::Queued { partition, rx } => match rx.await {
                     Ok(Ok(res)) => PartitionProduceResponse::default()
                         .with_index(partition)
                         .with_error_code(0)
                         .with_base_offset(res.base_offset),
                     Ok(Err(e)) => {
                         let code = produce_error_code(&e);
-                        error!(topic = %topic, partition, code, error = %e, "produce failed");
+                        error!(topic = %topic_name, partition, code, error = %e, "produce failed");
                         PartitionProduceResponse::default()
                             .with_index(partition)
                             .with_error_code(code)
@@ -750,6 +801,9 @@ async fn finish_produce_request(pending: PendingProduce) -> Result<Bytes> {
                         .with_error_code(-1),
                 },
             };
+            if resp.error_code != 0 {
+                any_error = true;
+            }
             part_resps.push(resp);
         }
         topic_resps.push(
@@ -757,6 +811,9 @@ async fn finish_produce_request(pending: PendingProduce) -> Result<Bytes> {
                 .with_name(TopicName(StrBytes::from_string(topic_name)))
                 .with_partition_responses(part_resps),
         );
+    }
+    if any_error {
+        metrics.produce_errors_total.fetch_add(1, Ordering::Relaxed);
     }
     if pending.acks == 0 {
         // Kafka wire protocol: `acks=0` MUST NOT emit a response frame on the wire.
@@ -880,6 +937,7 @@ async fn dispatch_request(
     storage: &StorageManager,
     coordinator: &GroupCoordinator,
     cluster: Option<&dyn ClusterMeta>,
+    metrics: &BrokerMetrics,
     is_admin: bool,
     sasl_auth: Option<&SaslPlainAuth>,
     principal: Option<&str>,
@@ -1006,52 +1064,30 @@ async fn dispatch_request(
         }
         ApiKey::Metadata => {
             let req = MetadataRequest::decode(body, api_version)?;
-            let brokers = if let Some(c) = cluster {
-                let alive = c.list_alive_brokers();
-                if alive.is_empty() {
-                    vec![
-                        MetadataResponseBroker::default()
-                            .with_node_id(BrokerId(c.broker_id()))
-                            .with_host(StrBytes::from_string(config.advertised_host.clone()))
-                            .with_port(config.advertised_port),
-                    ]
-                } else {
-                    alive
-                        .into_iter()
-                        .map(|b| {
-                            MetadataResponseBroker::default()
-                                .with_node_id(BrokerId(b.broker_id))
-                                .with_host(StrBytes::from_string(b.advertised_host))
-                                .with_port(b.advertised_port)
-                        })
-                        .collect()
-                }
-            } else {
-                vec![
+            let brokers: Vec<MetadataResponseBroker> = broker_endpoints(cluster, config)
+                .into_iter()
+                .map(|(id, host, port)| {
                     MetadataResponseBroker::default()
-                        .with_node_id(BrokerId(0))
-                        .with_host(StrBytes::from_string(config.advertised_host.clone()))
-                        .with_port(config.advertised_port),
-                ]
-            };
+                        .with_node_id(BrokerId(id))
+                        .with_host(StrBytes::from_string(host))
+                        .with_port(port)
+                })
+                .collect();
             let controller_id = brokers.first().map_or(BrokerId(0), |b| b.node_id);
             let mut resp = MetadataResponse::default()
                 .with_controller_id(controller_id)
                 .with_brokers(brokers);
 
+            let existing_topics: std::collections::HashMap<String, usize> =
+                storage.list_topics().await.into_iter().collect();
             let requested_topics: Vec<String> = match req.topics {
                 Some(topics) if !topics.is_empty() => topics
                     .into_iter()
                     .filter_map(|t| t.name.map(|n| n.to_string()))
                     .collect(),
                 _ => {
-                    let mut all: Vec<String> = storage
-                        .list_topics()
-                        .await
-                        .into_iter()
-                        .map(|(n, _)| n)
-                        .collect();
-                    if !all.iter().any(|n| n == "__consumer_offsets") {
+                    let mut all: Vec<String> = existing_topics.keys().cloned().collect();
+                    if !existing_topics.contains_key("__consumer_offsets") {
                         all.push("__consumer_offsets".to_string());
                     }
                     all
@@ -1059,8 +1095,6 @@ async fn dispatch_request(
             };
 
             let mut topic_resps = Vec::with_capacity(requested_topics.len());
-            let existing_topics: std::collections::HashMap<String, usize> =
-                storage.list_topics().await.into_iter().collect();
             for name in requested_topics {
                 let is_internal = name == "__consumer_offsets" || name == "__transaction_state";
                 let part_count = match existing_topics.get(&name).copied() {
@@ -1233,8 +1267,7 @@ async fn dispatch_request(
             let mut described = Vec::with_capacity(req.groups.len());
             for gid in req.groups {
                 let gid_str = gid.as_str();
-                if !is_group_coordinator(cluster, gid_str) {
-                    coordinator.evict_group(gid_str).await;
+                if !ensure_group_coordinator(cluster, coordinator, gid_str).await {
                     described.push(
                         DescribedGroup::default()
                             .with_group_id(gid)
@@ -1289,8 +1322,7 @@ async fn dispatch_request(
                     continue;
                 }
                 let gid_str = gid.as_str();
-                if !is_group_coordinator(cluster, gid_str) {
-                    coordinator.evict_group(gid_str).await;
+                if !ensure_group_coordinator(cluster, coordinator, gid_str).await {
                     results.push(
                         DeletableGroupResult::default()
                             .with_group_id(gid)
@@ -1319,7 +1351,7 @@ async fn dispatch_request(
                 principal,
             )
             .await?;
-            finish_produce_request(pending).await
+            finish_produce_request(pending, metrics).await
         }
         ApiKey::Fetch => {
             const MAX_SERVER_FETCH_BYTES: usize = 64 * 1024 * 1024;
@@ -1339,7 +1371,6 @@ async fn dispatch_request(
             let mut waiters = Vec::new();
             for topic in req.topics {
                 let topic_name = topic.topic.to_string();
-                let can_read = sasl_auth.is_none_or(|a| a.can_read(principal, &topic_name));
                 let mut parts = Vec::with_capacity(topic.partitions.len());
                 for part in topic.partitions {
                     let pid = part.partition;
@@ -1348,17 +1379,16 @@ async fn dispatch_request(
                     } else {
                         max_bytes
                     };
-                    let access: std::result::Result<borges_storage::PartitionHandle, i16> =
-                        if !can_read {
-                            Err(29) // TOPIC_AUTHORIZATION_FAILED
-                        } else if !is_partition_leader(cluster, &topic_name, pid) {
-                            Err(6) // NOT_LEADER_OR_FOLLOWER
-                        } else {
-                            storage
-                                .get_or_create_partition(&topic_name, pid)
-                                .await
-                                .ok_or(3) // UNKNOWN_TOPIC_OR_PARTITION
-                        };
+                    let access = resolve_partition(
+                        storage,
+                        cluster,
+                        sasl_auth,
+                        principal,
+                        &topic_name,
+                        pid,
+                        false,
+                    )
+                    .await;
                     match &access {
                         Ok(h) => {
                             let hwm = h.high_watermark();
@@ -1402,54 +1432,40 @@ async fn dispatch_request(
                 }
             }
 
+            let fetch_started = std::time::Instant::now();
             let fetch_part = |topic_name: String,
                               pid: i32,
                               fetch_offset: i64,
                               p_max: usize,
                               access: std::result::Result<borges_storage::PartitionHandle, i16>| async move {
                 match access {
-                    Err(code) => (
-                        0usize,
-                        FetchPartitionData::default()
-                            .with_partition_index(pid)
-                            .with_error_code(code),
-                    ),
+                    Err(code) => FetchPartitionData::default()
+                        .with_partition_index(pid)
+                        .with_error_code(code),
                     Ok(handle) => {
                         let hwm = handle.high_watermark();
                         let log_start = handle.log_start_offset();
                         if fetch_offset < log_start || fetch_offset > hwm {
-                            return (
-                                0,
-                                FetchPartitionData::default()
-                                    .with_partition_index(pid)
-                                    .with_error_code(1) // OFFSET_OUT_OF_RANGE
-                                    .with_high_watermark(hwm)
-                                    .with_last_stable_offset(hwm)
-                                    .with_log_start_offset(log_start),
-                            );
+                            return FetchPartitionData::default()
+                                .with_partition_index(pid)
+                                .with_error_code(1) // OFFSET_OUT_OF_RANGE
+                                .with_high_watermark(hwm)
+                                .with_last_stable_offset(hwm)
+                                .with_log_start_offset(log_start);
                         }
                         match handle.fetch(fetch_offset, p_max).await {
-                            Ok(res) => {
-                                let len = res.records.len();
-                                (
-                                    len,
-                                    FetchPartitionData::default()
-                                        .with_partition_index(pid)
-                                        .with_error_code(0)
-                                        .with_high_watermark(res.high_watermark)
-                                        .with_last_stable_offset(res.high_watermark)
-                                        .with_log_start_offset(log_start)
-                                        .with_records(Some(res.records)),
-                                )
-                            }
+                            Ok(res) => FetchPartitionData::default()
+                                .with_partition_index(pid)
+                                .with_error_code(0)
+                                .with_high_watermark(res.high_watermark)
+                                .with_last_stable_offset(res.high_watermark)
+                                .with_log_start_offset(log_start)
+                                .with_records(Some(res.records)),
                             Err(e) => {
                                 warn!(topic = %topic_name, partition = pid, error = %e, "fetch failed");
-                                (
-                                    0,
-                                    FetchPartitionData::default()
-                                        .with_partition_index(pid)
-                                        .with_error_code(-1),
-                                )
+                                FetchPartitionData::default()
+                                    .with_partition_index(pid)
+                                    .with_error_code(-1)
                             }
                         }
                     }
@@ -1459,7 +1475,7 @@ async fn dispatch_request(
             let topic_resps = if resolved.len() == 1 && resolved[0].1.len() == 1 {
                 let (topic_name, mut parts) = resolved.into_iter().next().unwrap();
                 let (pid, fetch_offset, p_max, access) = parts.pop().unwrap();
-                let (_len, part_resp) =
+                let part_resp =
                     fetch_part(topic_name.clone(), pid, fetch_offset, p_max, access).await;
                 vec![
                     FetchableTopicResponse::default()
@@ -1467,18 +1483,57 @@ async fn dispatch_request(
                         .with_partitions(vec![part_resp]),
                 ]
             } else {
-                let topic_futs = resolved.into_iter().map(|(topic_name, parts)| async move {
-                    let part_futs = parts.into_iter().map(|(pid, off, p_max, access)| {
-                        fetch_part(topic_name.clone(), pid, off, p_max, access)
-                    });
-                    let results = futures::future::join_all(part_futs).await;
-                    let part_resps = results.into_iter().map(|(_len, p)| p).collect();
-                    FetchableTopicResponse::default()
-                        .with_topic(TopicName(StrBytes::from_string(topic_name)))
-                        .with_partitions(part_resps)
-                });
-                futures::future::join_all(topic_futs).await
+                // Enforce request-level total `max_bytes` across partitions while keeping KIP-74
+                // forward progress (first partition always gets its full `p_max` budget).
+                let mut remaining_budget = max_bytes;
+                let mut resps = Vec::with_capacity(resolved.len());
+                for (topic_name, parts) in resolved {
+                    let mut part_resps = Vec::with_capacity(parts.len());
+                    for (pid, off, p_max, access) in parts {
+                        let budget = if remaining_budget == 0 {
+                            0
+                        } else {
+                            p_max.min(remaining_budget)
+                        };
+                        let p = if budget == 0 {
+                            match access {
+                                Err(code) => FetchPartitionData::default()
+                                    .with_partition_index(pid)
+                                    .with_error_code(code),
+                                Ok(h) => {
+                                    let hwm = h.high_watermark();
+                                    FetchPartitionData::default()
+                                        .with_partition_index(pid)
+                                        .with_error_code(0)
+                                        .with_high_watermark(hwm)
+                                        .with_last_stable_offset(hwm)
+                                        .with_log_start_offset(h.log_start_offset())
+                                        .with_records(Some(Bytes::new()))
+                                }
+                            }
+                        } else {
+                            let p = fetch_part(topic_name.clone(), pid, off, budget, access).await;
+                            let got = p.records.as_ref().map_or(0, Bytes::len);
+                            remaining_budget = remaining_budget.saturating_sub(got);
+                            p
+                        };
+                        part_resps.push(p);
+                    }
+                    resps.push(
+                        FetchableTopicResponse::default()
+                            .with_topic(TopicName(StrBytes::from_string(topic_name)))
+                            .with_partitions(part_resps),
+                    );
+                }
+                resps
             };
+            if topic_resps
+                .iter()
+                .any(|t| t.partitions.iter().any(|p| p.error_code != 0))
+            {
+                metrics.fetch_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+            metrics.fetch_latency.observe(fetch_started.elapsed());
             let resp = FetchResponse::default().with_responses(topic_resps);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
@@ -1490,23 +1545,25 @@ async fn dispatch_request(
                 let mut part_resps = Vec::with_capacity(topic.partitions.len());
                 for part in topic.partitions {
                     let pid = part.partition_index;
-                    let (error_code, offset) = if !sasl_auth
-                        .is_none_or(|a| a.can_read(principal, &topic_name))
+                    let (error_code, offset) = match resolve_partition(
+                        storage,
+                        cluster,
+                        sasl_auth,
+                        principal,
+                        &topic_name,
+                        pid,
+                        false,
+                    )
+                    .await
                     {
-                        (29, -1) // TOPIC_AUTHORIZATION_FAILED
-                    } else if !is_partition_leader(cluster, &topic_name, pid) {
-                        (6, -1) // NOT_LEADER_OR_FOLLOWER
-                    } else {
-                        match storage.get_or_create_partition(&topic_name, pid).await {
-                            Some(handle) => match handle.list_offsets(part.timestamp).await {
-                                Ok(off) => (0, off),
-                                Err(e) => {
-                                    warn!(topic = %topic_name, partition = pid, error = %e, "list_offsets failed");
-                                    (-1, -1)
-                                }
-                            },
-                            None => (3, -1), // UNKNOWN_TOPIC_OR_PARTITION
-                        }
+                        Ok(handle) => match handle.list_offsets(part.timestamp).await {
+                            Ok(off) => (0, off),
+                            Err(e) => {
+                                warn!(topic = %topic_name, partition = pid, error = %e, "list_offsets failed");
+                                (-1, -1)
+                            }
+                        },
+                        Err(code) => (code, -1),
                     };
                     part_resps.push(
                         ListOffsetsPartitionResponse::default()
@@ -1577,8 +1634,7 @@ async fn dispatch_request(
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(body, api_version)?;
-            if !is_group_coordinator(cluster, req.group_id.as_str()) {
-                coordinator.evict_group(req.group_id.as_str()).await;
+            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = JoinGroupResponse::default()
                     .with_error_code(16) // NOT_COORDINATOR
                     .with_generation_id(-1);
@@ -1619,8 +1675,7 @@ async fn dispatch_request(
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(body, api_version)?;
-            if !is_group_coordinator(cluster, req.group_id.as_str()) {
-                coordinator.evict_group(req.group_id.as_str()).await;
+            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = SyncGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
@@ -1647,8 +1702,7 @@ async fn dispatch_request(
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(body, api_version)?;
-            if !is_group_coordinator(cluster, req.group_id.as_str()) {
-                coordinator.evict_group(req.group_id.as_str()).await;
+            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = HeartbeatResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
@@ -1664,8 +1718,7 @@ async fn dispatch_request(
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(body, api_version)?;
-            if !is_group_coordinator(cluster, req.group_id.as_str()) {
-                coordinator.evict_group(req.group_id.as_str()).await;
+            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
                 let resp = LeaveGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
@@ -1703,11 +1756,7 @@ async fn dispatch_request(
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(body, api_version)?;
             let group_id = req.group_id.to_string();
-            let is_coord = is_group_coordinator(cluster, &group_id);
-            if !is_coord {
-                coordinator.evict_group(&group_id).await;
-            }
-            let fence_err = if is_coord {
+            let fence_err = if ensure_group_coordinator(cluster, coordinator, &group_id).await {
                 coordinator
                     .validate_offset_commit(
                         &group_id,
@@ -1761,8 +1810,7 @@ async fn dispatch_request(
                 let mut group_resps = Vec::with_capacity(req.groups.len());
                 for g in req.groups {
                     let gid = g.group_id.to_string();
-                    if !is_group_coordinator(cluster, &gid) {
-                        coordinator.evict_group(&gid).await;
+                    if !ensure_group_coordinator(cluster, coordinator, &gid).await {
                         group_resps.push(
                             OffsetFetchResponseGroup::default()
                                 .with_group_id(g.group_id)
@@ -1804,8 +1852,7 @@ async fn dispatch_request(
                 OffsetFetchResponse::default().with_groups(group_resps)
             } else {
                 let gid = req.group_id.to_string();
-                if !is_group_coordinator(cluster, &gid) {
-                    coordinator.evict_group(&gid).await;
+                if !ensure_group_coordinator(cluster, coordinator, &gid).await {
                     let resp = OffsetFetchResponse::default().with_error_code(16); // NOT_COORDINATOR
                     return Ok(encode_response(correlation_id, api_version, &resp)?);
                 }
@@ -1844,54 +1891,38 @@ async fn dispatch_request(
             let mut topics_out = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let tname = t.topic.to_string();
-                let can_read = sasl_auth.is_none_or(|a| a.can_read(principal, &tname));
                 let mut parts_out = Vec::with_capacity(t.partitions.len());
                 for p in t.partitions {
-                    if !can_read {
-                        parts_out.push(
-                            EpochEndOffset::default()
-                                .with_error_code(29) // TOPIC_AUTHORIZATION_FAILED
-                                .with_partition(p.partition)
-                                .with_leader_epoch(-1)
-                                .with_end_offset(-1),
-                        );
-                        continue;
-                    }
-                    if !is_partition_leader(cluster, &tname, p.partition) {
-                        parts_out.push(
-                            EpochEndOffset::default()
-                                .with_error_code(6) // NOT_LEADER_OR_FOLLOWER
-                                .with_partition(p.partition)
-                                .with_leader_epoch(-1)
-                                .with_end_offset(-1),
-                        );
-                        continue;
-                    }
-                    match storage.get_or_create_partition(&tname, p.partition).await {
-                        Some(handle) => {
+                    let out = match resolve_partition(
+                        storage,
+                        cluster,
+                        sasl_auth,
+                        principal,
+                        &tname,
+                        p.partition,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
                             let end_offset = handle.high_watermark();
                             let epoch = cluster
                                 .map(|c| c.partition_meta(&tname, p.partition).lease_epoch as i32)
                                 .unwrap_or(0)
                                 .max(p.leader_epoch.max(0));
-                            parts_out.push(
-                                EpochEndOffset::default()
-                                    .with_error_code(0)
-                                    .with_partition(p.partition)
-                                    .with_leader_epoch(epoch)
-                                    .with_end_offset(end_offset),
-                            );
+                            EpochEndOffset::default()
+                                .with_error_code(0)
+                                .with_partition(p.partition)
+                                .with_leader_epoch(epoch)
+                                .with_end_offset(end_offset)
                         }
-                        None => {
-                            parts_out.push(
-                                EpochEndOffset::default()
-                                    .with_error_code(3) // UNKNOWN_TOPIC_OR_PARTITION
-                                    .with_partition(p.partition)
-                                    .with_leader_epoch(-1)
-                                    .with_end_offset(-1),
-                            );
-                        }
-                    }
+                        Err(code) => EpochEndOffset::default()
+                            .with_error_code(code)
+                            .with_partition(p.partition)
+                            .with_leader_epoch(-1)
+                            .with_end_offset(-1),
+                    };
+                    parts_out.push(out);
                 }
                 topics_out.push(
                     OffsetForLeaderTopicResult::default()
@@ -1904,30 +1935,17 @@ async fn dispatch_request(
         }
         ApiKey::DescribeCluster => {
             let _req = DescribeClusterRequest::decode(body, api_version)?;
-            let (brokers, controller_id) = if let Some(c) = cluster {
-                let alive = c.list_alive_brokers();
-                let cid = alive.first().map_or(c.broker_id(), |b| b.broker_id);
-                let out = alive
-                    .into_iter()
-                    .map(|b| {
-                        DescribeClusterBroker::default()
-                            .with_broker_id(BrokerId(b.broker_id))
-                            .with_host(StrBytes::from_string(b.advertised_host))
-                            .with_port(b.advertised_port)
-                    })
-                    .collect();
-                (out, cid)
-            } else {
-                (
-                    vec![
-                        DescribeClusterBroker::default()
-                            .with_broker_id(BrokerId(0))
-                            .with_host(StrBytes::from_string(config.advertised_host.clone()))
-                            .with_port(config.advertised_port),
-                    ],
-                    0,
-                )
-            };
+            let endpoints = broker_endpoints(cluster, config);
+            let controller_id = endpoints.first().map_or(0, |b| b.0);
+            let brokers: Vec<DescribeClusterBroker> = endpoints
+                .into_iter()
+                .map(|(id, host, port)| {
+                    DescribeClusterBroker::default()
+                        .with_broker_id(BrokerId(id))
+                        .with_host(StrBytes::from_string(host))
+                        .with_port(port)
+                })
+                .collect();
             let resp = DescribeClusterResponse::default()
                 .with_error_code(0)
                 .with_cluster_id(StrBytes::from_static_str("borges-cluster"))
@@ -1937,6 +1955,12 @@ async fn dispatch_request(
         }
         ApiKey::CreatePartitions => {
             let req = CreatePartitionsRequest::decode(body, api_version)?;
+            let existing_topics: Option<std::collections::HashMap<String, usize>> =
+                if req.validate_only && is_admin {
+                    Some(storage.list_topics().await.into_iter().collect())
+                } else {
+                    None
+                };
             let mut results = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 if !is_admin {
@@ -1948,15 +1972,10 @@ async fn dispatch_request(
                     continue;
                 }
                 let tname = t.name.to_string();
-                let code = if req.validate_only {
-                    match storage
-                        .list_topics()
-                        .await
-                        .into_iter()
-                        .find(|(n, _)| n == &tname)
-                    {
-                        None => 3,                                     // UNKNOWN_TOPIC_OR_PARTITION
-                        Some((_, cur)) if t.count <= cur as i32 => 37, // INVALID_PARTITIONS
+                let code = if let Some(ref existing) = existing_topics {
+                    match existing.get(&tname).copied() {
+                        None => 3,                                // UNKNOWN_TOPIC_OR_PARTITION
+                        Some(cur) if t.count <= cur as i32 => 37, // INVALID_PARTITIONS
                         Some(_) => 0,
                     }
                 } else {
