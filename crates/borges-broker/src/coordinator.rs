@@ -1,11 +1,11 @@
 //! Classic Kafka Consumer Group Coordinator (JoinGroup / SyncGroup / Heartbeat / LeaveGroup).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use borges_storage::BrokerInfo;
+use borges_storage::{BrokerInfo, MetaStore, PersistedGroupMember, PersistedGroupState};
 use bytes::Bytes;
 use tokio::sync::watch;
 
@@ -98,6 +98,72 @@ impl Default for GroupState {
 }
 
 impl GroupState {
+    fn to_persisted(&self) -> PersistedGroupState {
+        let members: BTreeMap<String, PersistedGroupMember> = self
+            .members
+            .iter()
+            .map(|(id, m)| {
+                (
+                    id.clone(),
+                    PersistedGroupMember {
+                        member_id: m.member_id.clone(),
+                        protocol_metadata: m.protocol_metadata.to_vec(),
+                        assignment: m.assignment.to_vec(),
+                        session_timeout_ms: m.session_timeout.as_millis() as u64,
+                    },
+                )
+            })
+            .collect();
+        let static_members: BTreeMap<String, String> = self
+            .static_members
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        PersistedGroupState {
+            generation_id: self.generation_id,
+            assigned_gen: self.assigned_gen,
+            protocol_name: self.protocol_name.clone(),
+            leader_id: self.leader_id.clone(),
+            members,
+            static_members,
+        }
+    }
+
+    fn from_persisted(p: PersistedGroupState, now: Instant) -> Self {
+        let (assign_tx, _) = watch::channel(p.assigned_gen);
+        let (rebalance_tx, _) = watch::channel(0);
+        let members: HashMap<String, MemberState> = p
+            .members
+            .into_iter()
+            .map(|(id, m)| {
+                (
+                    id,
+                    MemberState {
+                        member_id: m.member_id,
+                        protocol_metadata: Bytes::from(m.protocol_metadata),
+                        assignment: Bytes::from(m.assignment),
+                        session_timeout: clamp_session_timeout(m.session_timeout_ms as i32),
+                        last_heartbeat: now,
+                    },
+                )
+            })
+            .collect();
+        let static_members: HashMap<String, String> = p.static_members.into_iter().collect();
+        Self {
+            generation_id: p.generation_id,
+            assigned_gen: p.assigned_gen,
+            assign_tx,
+            preparing_round: None,
+            next_round: 0,
+            joined_in_round: HashSet::new(),
+            rebalance_tx,
+            protocol_name: p.protocol_name,
+            leader_id: p.leader_id,
+            members,
+            static_members,
+        }
+    }
+
     fn state_str(&self) -> &'static str {
         if self.members.is_empty() {
             "Empty"
@@ -252,15 +318,57 @@ fn verify_member<'a>(
 }
 
 /// Thread-safe Consumer Group Coordinator shared across connections on a broker.
+/// When backed by a `MetaStore` (3-node OpenRaft), authoritative group state is
+/// persisted on mutations and lazily hydrated on broker autoscale/failover for
+/// zero-rebalance handoffs.
 #[derive(Clone, Default)]
 pub struct GroupCoordinator {
     groups: Arc<RwLock<HashMap<String, GroupState>>>,
     next_member_seq: Arc<AtomicU64>,
+    meta_store: Option<Arc<dyn MetaStore>>,
 }
 
 impl GroupCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_meta_store(meta_store: Option<Arc<dyn MetaStore>>) -> Self {
+        Self {
+            groups: Arc::new(RwLock::new(HashMap::new())),
+            next_member_seq: Arc::new(AtomicU64::new(0)),
+            meta_store,
+        }
+    }
+
+    /// Lazily hydrates `group_id` from replicated Raft/MetaStore if absent from local RAM.
+    fn hydrate_if_missing(&self, group_id: &str) {
+        let Some(ref meta) = self.meta_store else {
+            return;
+        };
+        if self
+            .groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(group_id)
+        {
+            return;
+        }
+        if let Ok(Some(persisted)) = meta.get_consumer_group(group_id) {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            groups
+                .entry(group_id.to_string())
+                .or_insert_with(|| GroupState::from_persisted(persisted, Instant::now()));
+        }
+    }
+
+    /// Persists an authoritative group snapshot into Raft/MetaStore outside the groups lock.
+    fn persist_group(&self, group_id: &str, snap: PersistedGroupState) {
+        if let Some(ref meta) = self.meta_store
+            && let Err(e) = meta.upsert_consumer_group(group_id, snap)
+        {
+            tracing::warn!(group_id, error = %e, "failed to persist consumer group state");
+        }
     }
 
     /// Spawns a background reaper task that evicts expired consumer group members every second.
@@ -279,10 +387,21 @@ impl GroupCoordinator {
     /// Evicts expired members across all groups based on each member's `session_timeout`.
     pub fn evict_expired_members(&self) -> usize {
         let now = Instant::now();
-        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        let mut evicted = 0;
-        for group in groups.values_mut() {
-            evicted += group.evict_expired(now);
+        let (evicted, dirty) = {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            let mut evicted = 0;
+            let mut dirty = Vec::new();
+            for (gid, group) in groups.iter_mut() {
+                let n = group.evict_expired(now);
+                if n > 0 {
+                    evicted += n;
+                    dirty.push((gid.clone(), group.to_persisted()));
+                }
+            }
+            (evicted, dirty)
+        };
+        for (gid, snap) in dirty {
+            self.persist_group(&gid, snap);
         }
         evicted
     }
@@ -353,8 +472,14 @@ impl GroupCoordinator {
         let rebalance_wait = clamp_rebalance_wait(rebalance_timeout_ms, session_timeout_ms);
         let now = Instant::now();
         let static_inst = group_instance_id.filter(|s| !s.is_empty());
+        self.hydrate_if_missing(group_id);
 
-        let wait_state: Option<(String, u64, watch::Receiver<u64>)> = {
+        enum JoinPhase {
+            Done(JoinResult, PersistedGroupState),
+            Wait(String, u64, watch::Receiver<u64>),
+        }
+
+        let phase = {
             let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
             let group = groups.entry(group_id.to_string()).or_default();
             group.evict_expired(now);
@@ -369,6 +494,7 @@ impl GroupCoordinator {
             // KIP-345 Static Membership: if a known `group_instance_id` rejoins a Stable group
             // with unchanged subscription metadata, replace the old member_id in-place without
             // bumping `generation_id` or triggering a stop-the-world rebalance!
+            let mut static_done = None;
             if let Some(inst) = static_inst
                 && let Some(old_mid) = group.static_members.get(inst).cloned()
                 && let Some(old_state) = group.members.remove(&old_mid)
@@ -381,7 +507,7 @@ impl GroupCoordinator {
                         member_id.clone(),
                         MemberState {
                             member_id: member_id.clone(),
-                            protocol_metadata,
+                            protocol_metadata: protocol_metadata.clone(),
                             assignment: old_state.assignment,
                             session_timeout,
                             last_heartbeat: now,
@@ -393,76 +519,98 @@ impl GroupCoordinator {
                     if was_leader {
                         group.leader_id = Some(member_id.clone());
                     }
-                    return group.build_join_result(member_id);
-                }
-                if was_leader {
+                    static_done = Some((
+                        group.build_join_result(member_id.clone()),
+                        group.to_persisted(),
+                    ));
+                } else if was_leader {
                     group.leader_id = Some(member_id.clone());
                 }
             }
 
-            if !protocol_name.is_empty() {
-                group.protocol_name = protocol_name;
-            }
-            group.members.insert(
-                member_id.clone(),
-                MemberState {
-                    member_id: member_id.clone(),
-                    protocol_metadata,
-                    assignment: Bytes::new(),
-                    session_timeout,
-                    last_heartbeat: now,
-                },
-            );
-            if let Some(inst) = static_inst {
-                group
-                    .static_members
-                    .insert(inst.to_string(), member_id.clone());
-            }
-
-            let round = match group.preparing_round {
-                Some(r) => r,
-                None => {
-                    group.next_round += 1;
-                    let r = group.next_round;
-                    group.preparing_round = Some(r);
-                    group.joined_in_round.clear();
-                    r
+            if let Some((res, snap)) = static_done {
+                JoinPhase::Done(res, snap)
+            } else {
+                if !protocol_name.is_empty() {
+                    group.protocol_name = protocol_name;
                 }
-            };
-            group.joined_in_round.insert(member_id.clone());
+                group.members.insert(
+                    member_id.clone(),
+                    MemberState {
+                        member_id: member_id.clone(),
+                        protocol_metadata,
+                        assignment: Bytes::new(),
+                        session_timeout,
+                        last_heartbeat: now,
+                    },
+                );
+                if let Some(inst) = static_inst {
+                    group
+                        .static_members
+                        .insert(inst.to_string(), member_id.clone());
+                }
 
-            let all_joined = group
-                .members
-                .keys()
-                .all(|id| group.joined_in_round.contains(id));
-            if all_joined || rebalance_wait.is_zero() {
-                group.finalize_rebalance(false, now);
-                return group.build_join_result(member_id);
+                let round = match group.preparing_round {
+                    Some(r) => r,
+                    None => {
+                        group.next_round += 1;
+                        let r = group.next_round;
+                        group.preparing_round = Some(r);
+                        group.joined_in_round.clear();
+                        r
+                    }
+                };
+                group.joined_in_round.insert(member_id.clone());
+
+                let all_joined = group
+                    .members
+                    .keys()
+                    .all(|id| group.joined_in_round.contains(id));
+                if all_joined || rebalance_wait.is_zero() {
+                    group.finalize_rebalance(false, now);
+                    JoinPhase::Done(group.build_join_result(member_id), group.to_persisted())
+                } else {
+                    JoinPhase::Wait(member_id, round, group.rebalance_tx.subscribe())
+                }
             }
-            Some((member_id, round, group.rebalance_tx.subscribe()))
         };
 
-        let (member_id, my_round, mut rx) = wait_state.unwrap();
+        let (member_id, my_round, mut rx) = match phase {
+            JoinPhase::Done(res, snap) => {
+                self.persist_group(group_id, snap);
+                return res;
+            }
+            JoinPhase::Wait(mid, round, rx) => (mid, round, rx),
+        };
         let completed_in_time = matches!(
             tokio::time::timeout(rebalance_wait, rx.wait_for(|&done| done >= my_round)).await,
             Ok(Ok(_))
         );
 
-        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        let Some(group) = groups.get_mut(group_id) else {
-            return JoinResult {
-                generation_id: 0,
-                protocol_name: String::new(),
-                leader_id: String::new(),
-                member_id,
-                members: Vec::new(),
+        let (res, snap) = {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            let Some(group) = groups.get_mut(group_id) else {
+                return JoinResult {
+                    generation_id: 0,
+                    protocol_name: String::new(),
+                    leader_id: String::new(),
+                    member_id,
+                    members: Vec::new(),
+                };
             };
+            let persisted = if !completed_in_time && group.preparing_round == Some(my_round) {
+                // Rebalance timeout elapsed: evict unresponsive members that failed to rejoin.
+                group.finalize_rebalance(true, Instant::now());
+                Some(group.to_persisted())
+            } else {
+                None
+            };
+            (group.build_join_result(member_id), persisted)
         };
-        if !completed_in_time && group.preparing_round == Some(my_round) {
-            // Rebalance timeout elapsed: evict unresponsive members that failed to rejoin.
-            group.finalize_rebalance(true, Instant::now());
+        if let Some(s) = snap {
+            self.persist_group(group_id, s);
         }
-        group.build_join_result(member_id)
+        res
     }
 
     pub async fn sync_group(
@@ -472,7 +620,12 @@ impl GroupCoordinator {
         member_id: &str,
         assignments: Vec<(String, Bytes)>,
     ) -> Result<Bytes, i16> {
-        let wait_rx = {
+        self.hydrate_if_missing(group_id);
+        enum SyncPhase {
+            Done(Bytes, Option<PersistedGroupState>),
+            Wait(watch::Receiver<i32>),
+        }
+        let phase = {
             let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
             if let Some(g) = groups.get_mut(group_id) {
                 g.evict_expired(Instant::now());
@@ -498,24 +651,33 @@ impl GroupCoordinator {
                 }
                 group.assigned_gen = generation_id;
                 let _ = group.assign_tx.send(generation_id);
-                return Ok(group
+                let out = group
                     .members
                     .get(member_id)
                     .map(|m| m.assignment.clone())
-                    .unwrap_or_default());
-            }
-            if group.assigned_gen == generation_id {
-                return Ok(group
+                    .unwrap_or_default();
+                SyncPhase::Done(out, Some(group.to_persisted()))
+            } else if group.assigned_gen == generation_id {
+                let out = group
                     .members
                     .get(member_id)
                     .map(|m| m.assignment.clone())
-                    .unwrap_or_default());
+                    .unwrap_or_default();
+                SyncPhase::Done(out, None)
+            } else {
+                SyncPhase::Wait(group.assign_tx.subscribe())
             }
-            group.assign_tx.subscribe()
         };
 
-        // Follower arrived before leader published assignments: wait outside the lock.
-        let mut rx = wait_rx;
+        let mut rx = match phase {
+            SyncPhase::Done(out, snap) => {
+                if let Some(s) = snap {
+                    self.persist_group(group_id, s);
+                }
+                return Ok(out);
+            }
+            SyncPhase::Wait(rx) => rx,
+        };
         let ready = matches!(
             tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&g| g >= generation_id))
                 .await,
@@ -540,6 +702,7 @@ impl GroupCoordinator {
         generation_id: i32,
         member_id: &str,
     ) -> Result<(), i16> {
+        self.hydrate_if_missing(group_id);
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = groups.get_mut(group_id) {
             g.evict_expired(Instant::now());
@@ -556,6 +719,7 @@ impl GroupCoordinator {
     }
 
     pub async fn heartbeat(&self, group_id: &str, generation_id: i32, member_id: &str) -> i16 {
+        self.hydrate_if_missing(group_id);
         let now = Instant::now();
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = groups.get_mut(group_id) {
@@ -579,39 +743,49 @@ impl GroupCoordinator {
     /// (`0` if removed, `25 UNKNOWN_MEMBER_ID` if absent). Bumps `generation_id` when at
     /// least one member was removed and remaining members must rebalance.
     pub async fn leave_group(&self, group_id: &str, member_ids: &[String]) -> Vec<(String, i16)> {
+        self.hydrate_if_missing(group_id);
         let now = Instant::now();
-        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        let Some(group) = groups.get_mut(group_id) else {
-            return member_ids.iter().map(|id| (id.clone(), 25)).collect();
-        };
-        let mut any_removed = false;
-        let mut results = Vec::with_capacity(member_ids.len());
-        for id in member_ids {
-            if group.members.remove(id).is_some() {
-                any_removed = true;
-                group.joined_in_round.remove(id);
-                results.push((id.clone(), 0));
-            } else {
-                results.push((id.clone(), 25)); // UNKNOWN_MEMBER_ID
-            }
-        }
-        if any_removed {
-            group
-                .static_members
-                .retain(|_, mid| group.members.contains_key(mid));
-            group.ensure_valid_leader();
-            if group.preparing_round.is_some() {
-                if group.members.is_empty()
-                    || group
-                        .members
-                        .keys()
-                        .all(|id| group.joined_in_round.contains(id))
-                {
-                    group.finalize_rebalance(false, now);
+        let (results, snap) = {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            let Some(group) = groups.get_mut(group_id) else {
+                return member_ids.iter().map(|id| (id.clone(), 25)).collect();
+            };
+            let mut any_removed = false;
+            let mut results = Vec::with_capacity(member_ids.len());
+            for id in member_ids {
+                if group.members.remove(id).is_some() {
+                    any_removed = true;
+                    group.joined_in_round.remove(id);
+                    results.push((id.clone(), 0));
+                } else {
+                    results.push((id.clone(), 25)); // UNKNOWN_MEMBER_ID
                 }
-            } else if !group.members.is_empty() {
-                group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
             }
+            let persisted = if any_removed {
+                group
+                    .static_members
+                    .retain(|_, mid| group.members.contains_key(mid));
+                group.ensure_valid_leader();
+                if group.preparing_round.is_some() {
+                    if group.members.is_empty()
+                        || group
+                            .members
+                            .keys()
+                            .all(|id| group.joined_in_round.contains(id))
+                    {
+                        group.finalize_rebalance(false, now);
+                    }
+                } else if !group.members.is_empty() {
+                    group.generation_id = group.generation_id.checked_add(1).unwrap_or(1);
+                }
+                Some(group.to_persisted())
+            } else {
+                None
+            };
+            (results, persisted)
+        };
+        if let Some(s) = snap {
+            self.persist_group(group_id, s);
         }
         results
     }
@@ -633,8 +807,19 @@ impl GroupCoordinator {
             .remove(group_id);
     }
 
-    /// Lists all active consumer groups currently coordinated by this broker.
+    /// Lists all active consumer groups (hydrating any Raft-persisted groups first).
     pub async fn list_groups(&self) -> Vec<(String, String)> {
+        if let Some(ref meta) = self.meta_store
+            && let Ok(persisted) = meta.list_consumer_groups()
+        {
+            let now = Instant::now();
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            for (gid, st) in persisted {
+                groups
+                    .entry(gid)
+                    .or_insert_with(|| GroupState::from_persisted(st, now));
+            }
+        }
         let now = Instant::now();
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         groups
@@ -651,6 +836,7 @@ impl GroupCoordinator {
         &self,
         group_id: &str,
     ) -> Option<(String, String, Vec<MemberState>)> {
+        self.hydrate_if_missing(group_id);
         let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let g = groups.get_mut(group_id)?;
         g.evict_expired(Instant::now());
@@ -664,18 +850,28 @@ impl GroupCoordinator {
     /// Deletes an empty consumer group (`DeleteGroups`).
     /// Returns Kafka error code: `0` (NONE), `68` (NON_EMPTY_GROUP), or `69` (GROUP_ID_NOT_FOUND).
     pub async fn delete_group(&self, group_id: &str) -> i16 {
-        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(g) = groups.get_mut(group_id) {
-            g.evict_expired(Instant::now());
-        }
-        match groups.get(group_id) {
-            None => 69,                             // GROUP_ID_NOT_FOUND
-            Some(g) if !g.members.is_empty() => 68, // NON_EMPTY_GROUP
-            Some(_) => {
-                groups.remove(group_id);
-                0
+        self.hydrate_if_missing(group_id);
+        let code = {
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(g) = groups.get_mut(group_id) {
+                g.evict_expired(Instant::now());
             }
+            match groups.get(group_id) {
+                None => 69,                             // GROUP_ID_NOT_FOUND
+                Some(g) if !g.members.is_empty() => 68, // NON_EMPTY_GROUP
+                Some(_) => {
+                    groups.remove(group_id);
+                    0
+                }
+            }
+        };
+        if code == 0
+            && let Some(ref meta) = self.meta_store
+            && let Err(e) = meta.delete_consumer_group(group_id)
+        {
+            tracing::warn!(group_id, error = %e, "failed to delete consumer group from MetaStore");
         }
+        code
     }
 }
 
@@ -1042,5 +1238,84 @@ mod tests {
         // Old pod's member_id is immediately fenced (25 UNKNOWN_MEMBER_ID).
         assert_eq!(coord.heartbeat("static-g", 1, &p1.member_id).await, 25);
         assert_eq!(coord.heartbeat("static-g", 1, &p1_new.member_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn persisted_cg_survives_broker_autoscale_and_failover_with_zero_rebalance() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-cg-raft-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(borges_storage::RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+
+        // Broker A coordinates `orders-cg`: JoinGroup + SyncGroup persisted to MetaStore.
+        let broker_a = GroupCoordinator::with_meta_store(Some(Arc::clone(&meta)));
+        let j1 = broker_a
+            .join_group_full(
+                "orders-cg",
+                "",
+                Some("static-pod-0"),
+                "cooperative-sticky".into(),
+                Bytes::from_static(b"orders-sub"),
+                5000,
+                500,
+            )
+            .await;
+        assert_eq!(j1.generation_id, 1);
+        let assigned = broker_a
+            .sync_group(
+                "orders-cg",
+                1,
+                &j1.member_id,
+                vec![(j1.member_id.clone(), Bytes::from_static(b"assign-p0-p3"))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(assigned, Bytes::from_static(b"assign-p0-p3"));
+
+        // Broker B starts completely empty (simulating stateless autoscale or Broker A crash).
+        let broker_b = GroupCoordinator::with_meta_store(Some(Arc::clone(&meta)));
+        // Heartbeat & OffsetCommit succeed on Broker B with 0 Rebalance (exact same generation)!
+        assert_eq!(broker_b.heartbeat("orders-cg", 1, &j1.member_id).await, 0);
+        assert_eq!(
+            broker_b
+                .validate_offset_commit("orders-cg", 1, &j1.member_id)
+                .await,
+            Ok(())
+        );
+        let (state, proto, members) = broker_b.describe_group("orders-cg").await.unwrap();
+        assert_eq!(state, "Stable");
+        assert_eq!(proto, "cooperative-sticky");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].assignment, Bytes::from_static(b"assign-p0-p3"));
+
+        // Static member rolling restart on Broker B also stays on generation 1!
+        let j1_rejoin = broker_b
+            .join_group_full(
+                "orders-cg",
+                "",
+                Some("static-pod-0"),
+                "cooperative-sticky".into(),
+                Bytes::from_static(b"orders-sub"),
+                5000,
+                500,
+            )
+            .await;
+        assert_eq!(j1_rejoin.generation_id, 1);
+
+        // Leave + DeleteGroup removes the persisted group from MetaStore cleanly.
+        let left = broker_b
+            .leave_group("orders-cg", std::slice::from_ref(&j1_rejoin.member_id))
+            .await;
+        assert_eq!(left, vec![(j1_rejoin.member_id, 0)]);
+        assert_eq!(broker_b.delete_group("orders-cg").await, 0);
+        assert!(meta.get_consumer_group("orders-cg").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

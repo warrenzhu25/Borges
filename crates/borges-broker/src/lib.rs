@@ -87,10 +87,11 @@ pub struct BorgesBroker {
 
 impl BorgesBroker {
     pub fn new(config: BrokerConfig, storage: StorageManager) -> Self {
+        let meta_store = storage.meta_store().cloned();
         Self {
             config: Arc::new(config),
             storage,
-            coordinator: GroupCoordinator::new(),
+            coordinator: GroupCoordinator::with_meta_store(meta_store),
             cluster: None,
             metrics: Arc::new(BrokerMetrics::default()),
             tls_acceptor: None,
