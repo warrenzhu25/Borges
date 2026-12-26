@@ -147,9 +147,12 @@ impl StatelessClusterMetaStore {
         .await
     }
 
-    /// Fetches the latest replicated `MetaStateData` snapshot from a controller.
+    /// Fetches the latest replicated `MetaStateData` snapshot from a controller,
+    /// skipping full-state transfer when the controller's `last_applied` matches
+    /// our cached revision.
     pub async fn refresh_state_async(&self) -> Result<()> {
-        let state = self
+        let known_last_applied = self.cache.read().unwrap().last_applied;
+        let maybe_state = self
             .call_controllers(
                 1,
                 Duration::from_secs(3),
@@ -157,9 +160,11 @@ impl StatelessClusterMetaStore {
                 "GetState",
                 |token| RaftRpcReq::GetState {
                     token: token.to_string(),
+                    known_last_applied,
                 },
                 |resp, addr| match resp {
-                    RaftRpcResp::State(Ok(s)) => Ok(s),
+                    RaftRpcResp::StateUnchanged => Ok(None),
+                    RaftRpcResp::State(Ok(s)) => Ok(Some(s)),
                     RaftRpcResp::State(Err(e)) => {
                         Err(anyhow::anyhow!("controller {addr} GetState error: {e}"))
                     }
@@ -167,10 +172,12 @@ impl StatelessClusterMetaStore {
                 },
             )
             .await?;
-        let mut cur = self.cache.write().unwrap();
-        // Guard against stale follower or out-of-order refresh rolling back cache.
-        if state.last_applied >= cur.last_applied {
-            *cur = state;
+        if let Some(state) = maybe_state {
+            let mut cur = self.cache.write().unwrap();
+            // Guard against stale follower or out-of-order refresh rolling back cache.
+            if state.last_applied >= cur.last_applied {
+                *cur = state;
+            }
         }
         Ok(())
     }

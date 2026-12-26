@@ -17,7 +17,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, Raft};
+use openraft::{BasicNode, LogId, Raft};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -159,6 +159,8 @@ pub(crate) enum RaftRpcReq {
     },
     GetState {
         token: String,
+        #[serde(default)]
+        known_last_applied: Option<LogId<NodeId>>,
     },
     AddLearner {
         token: String,
@@ -188,6 +190,7 @@ pub(crate) enum RaftRpcResp {
     ClientWrite(std::result::Result<MetaResponse, String>),
     Heartbeat(std::result::Result<(), String>),
     State(std::result::Result<MetaStateData, String>),
+    StateUnchanged,
     AdminOk(std::result::Result<(), String>),
     Membership(std::result::Result<BTreeSet<NodeId>, String>),
     Unauthorized,
@@ -459,11 +462,17 @@ async fn handle_raft_rpc_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
-            RaftRpcReq::GetState { token } => {
+            RaftRpcReq::GetState {
+                token,
+                known_last_applied,
+            } => {
                 if !token_matches(&token, &expected_token) {
                     RaftRpcResp::Unauthorized
                 } else if let Some(ref sm) = sm {
-                    RaftRpcResp::State(Ok(sm.snapshot_data()))
+                    match sm.snapshot_data_if_changed(known_last_applied) {
+                        Some(data) => RaftRpcResp::State(Ok(data)),
+                        None => RaftRpcResp::StateUnchanged,
+                    }
                 } else {
                     RaftRpcResp::State(Err(
                         "state snapshots disabled on this Raft RPC listener".to_string()

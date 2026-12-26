@@ -471,6 +471,19 @@ impl RedbRaftStateMachine {
         self.state.read().unwrap().clone()
     }
 
+    /// Returns a cloned snapshot only when `last_applied` differs from `known_last_applied`,
+    /// avoiding full-state cloning & JSON serialization on unchanged periodic polls.
+    pub(crate) fn snapshot_data_if_changed(
+        &self,
+        known_last_applied: Option<LogId<NodeId>>,
+    ) -> Option<MetaStateData> {
+        let g = self.state.read().unwrap();
+        if known_last_applied.is_some() && g.last_applied == known_last_applied {
+            return None;
+        }
+        Some(g.clone())
+    }
+
     /// Exports the full replicated `MetaStateData` snapshot (stamped with `META_SCHEMA_VERSION`)
     /// to object storage (S3) for disaster recovery against 2-of-3 controller PVC loss.
     pub async fn backup_to_object_store(
