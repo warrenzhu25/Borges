@@ -1,33 +1,27 @@
-//! Zero-ETL Lakehouse Compactor & Cold Parquet Replay for Borges.
+//! One-way Zero-ETL Lakehouse Parquet Exporter for Borges.
 //!
 //! - Decodes committed Kafka `RecordBatch` v2 segments from `ObjectStore` and
 //!   encodes Zstd-compressed Parquet files on a **dedicated `rayon` CPU pool**
 //!   so CPU-heavy columnar encoding never starves Tokio network tasks.
 //! - Commits an Iceberg-style table metadata snapshot recording
 //!   `committed_kafka_offsets` for Exactly-Once idempotency and per-file
-//!   `(partition, min_offset, max_offset)` bounds for manifest pruning.
-//! - Supports cold Kafka `Fetch` replay directly from Parquet after raw
-//!   Streamset log objects have been garbage-collected.
+//!   `(partition, min_offset, max_offset)` bounds for analytical pruning.
+//! - Strictly one-way: Kafka `Fetch` always reads native `.bst` Streamset
+//!   objects and never depends on Parquet reverse-decoding.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use arrow::array::{
-    Array, BinaryArray, BinaryBuilder, Int32Array, Int32Builder, Int64Array, Int64Builder,
-    RecordBatch,
-};
+use arrow::array::{BinaryBuilder, Int32Builder, Int64Builder, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use borges_proto::{DecodedRecord, build_single_record_batch_full, decode_record_batches};
-use borges_storage::{ColdReader, GcStats, MetaStore, PruneSegmentEntry, run_streamset_gc_once};
-use bytes::{Bytes, BytesMut};
+use borges_proto::decode_record_batches;
+use borges_storage::{GcStats, MetaStore, run_streamset_gc_once};
+use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
@@ -295,66 +289,40 @@ impl LakehouseCompactor {
         Ok((report, snap))
     }
 
-    /// Runs one end-to-end Lakehouse compaction + two-phase safe S3 Streamset GC cycle:
-    /// 1. Compacts all topics with uncommitted Streamsets into Parquet snapshots.
-    /// 2. Phase 1 GC: prunes compacted segment pointers in `MetaStore` (tombstoning only
-    ///    Streamset objects with zero remaining cross-partition references for `now + grace`).
-    /// 3. Phase 2 GC: deletes tombstoned S3 objects whose grace window has elapsed.
+    /// Runs one end-to-end one-way Lakehouse Parquet export + Streamset GC cycle:
+    /// 1. Exports all topics with uncommitted `.bst` Streamsets into Parquet snapshots
+    ///    WITHOUT pruning `.bst` segment pointers (Kafka Fetch always reads native `.bst`).
+    /// 2. Reaps tombstoned S3 objects (e.g. from `delete_topic` or retention pruning)
+    ///    whose grace window has elapsed.
     pub async fn compact_and_gc_cycle(
         &self,
-        grace_window: Duration,
+        _grace_window: Duration,
         dry_run: bool,
     ) -> Result<CompactionGcCycleReport> {
         let topics = self.meta.list_topics()?;
         let mut total_rows = 0usize;
-        let mut prune_entries = Vec::new();
 
         for (topic, num_partitions) in &topics {
             match self.compact_topic_inner(topic, *num_partitions).await {
-                Ok((report, snap)) => {
+                Ok((report, _snap)) => {
                     total_rows += report.rows_compacted;
-                    for (partition, up_to_offset) in snap.committed_kafka_offsets {
-                        if up_to_offset > 0 {
-                            prune_entries.push(PruneSegmentEntry {
-                                topic: topic.clone(),
-                                partition,
-                                up_to_offset,
-                            });
-                        }
-                    }
                 }
                 Err(e) => {
-                    warn!(topic = %topic, error = %e, "background Lakehouse compaction failed");
+                    warn!(topic = %topic, error = %e, "background Lakehouse export failed");
                 }
             }
         }
 
-        // Compute `now_ms` and `delete_after_ms` AFTER compaction finishes so slow compaction
-        // never eats into the two-phase GC grace window. Respect `dry_run` by skipping Phase 1
-        // destructive metadata pruning when `dry_run == true`.
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0u64, |d| d.as_millis() as u64);
-        let grace_ms = u64::try_from(grace_window.as_millis()).unwrap_or(u64::MAX);
-        let delete_after_ms = now_ms.saturating_add(grace_ms);
-
-        let segments_pruned = if !dry_run && !prune_entries.is_empty() {
-            let meta = Arc::clone(&self.meta);
-            tokio::task::spawn_blocking(move || {
-                meta.prune_segments(&prune_entries, delete_after_ms)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("prune_segments task panicked: {e}"))??
-        } else {
-            0
-        };
 
         let gc = run_streamset_gc_once(&self.store, &self.meta, now_ms, dry_run).await?;
 
         Ok(CompactionGcCycleReport {
             topics_scanned: topics.len(),
             rows_compacted: total_rows,
-            segments_pruned,
+            segments_pruned: 0,
             gc,
         })
     }
@@ -403,77 +371,6 @@ impl LakehouseCompactor {
                 }
             }
         });
-    }
-
-    /// Cold Kafka replay: prunes Parquet files by `(partition, min_offset, max_offset)`,
-    /// reads matching rows, and reconstructs valid Kafka `RecordBatch` v2 bytes.
-    pub async fn cold_fetch_from_parquet(
-        &self,
-        topic: &str,
-        partition: i32,
-        fetch_offset: i64,
-        max_bytes: usize,
-    ) -> Result<Bytes> {
-        let snap = self.load_snapshot(topic).await?;
-        let mut candidates: Vec<(i64, String)> = snap
-            .data_files
-            .iter()
-            .filter_map(|f| {
-                f.partitions
-                    .iter()
-                    .find(|p| p.partition == partition && p.max_offset >= fetch_offset)
-                    .map(|p| (p.min_offset, f.object_key.clone()))
-            })
-            .collect();
-        candidates.sort_by_key(|(min_off, _)| *min_off);
-        let candidate_keys: Vec<String> = candidates.into_iter().map(|(_, k)| k).collect();
-
-        if candidate_keys.is_empty() {
-            return Ok(Bytes::new());
-        }
-
-        let mut out = BytesMut::new();
-        for key in candidate_keys {
-            if !out.is_empty() && out.len() >= max_bytes {
-                break;
-            }
-            let file_bytes = self
-                .store
-                .get(&ObjectPath::from(key.as_str()))
-                .await?
-                .bytes()
-                .await?;
-            let records = self
-                .run_cpu(move || {
-                    read_parquet_partition_records(file_bytes, partition, fetch_offset)
-                })
-                .await?;
-            for rec in records {
-                let batch = build_single_record_batch_full(
-                    rec.offset,
-                    rec.timestamp,
-                    rec.key.as_deref(),
-                    rec.value.as_deref(),
-                );
-                if !out.is_empty() && out.len() + batch.len() > max_bytes {
-                    return Ok(out.freeze());
-                }
-                out.extend_from_slice(&batch);
-            }
-        }
-        Ok(out.freeze())
-    }
-}
-
-impl ColdReader for LakehouseCompactor {
-    fn cold_fetch<'a>(
-        &'a self,
-        topic: &'a str,
-        partition: i32,
-        fetch_offset: i64,
-        max_bytes: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>> {
-        Box::pin(self.cold_fetch_from_parquet(topic, partition, fetch_offset, max_bytes))
     }
 }
 
@@ -559,62 +456,12 @@ fn encode_chunks_to_parquet(raw_chunks: Vec<(i32, i64, Bytes)>) -> Result<Encode
     Ok((Bytes::from(buf), bounds, watermarks, total_rows))
 }
 
-fn read_parquet_partition_records(
-    file_bytes: Bytes,
-    partition: i32,
-    fetch_offset: i64,
-) -> Result<Vec<DecodedRecord>> {
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file_bytes)?.build()?;
-    let mut records = Vec::new();
-    for batch_res in reader {
-        let batch = batch_res?;
-        let parts = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .context("Parquet column 0 (_partition) is not Int32")?;
-        let offs = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .context("Parquet column 1 (_offset) is not Int64")?;
-        let tss = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .context("Parquet column 2 (_timestamp) is not Int64")?;
-        let keys = batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .context("Parquet column 3 (_key) is not Binary")?;
-        let vals = batch
-            .column(4)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .context("Parquet column 4 (_value) is not Binary")?;
-
-        for row in 0..batch.num_rows() {
-            if parts.value(row) == partition && offs.value(row) >= fetch_offset {
-                let key = (!keys.is_null(row)).then(|| Bytes::copy_from_slice(keys.value(row)));
-                let value = (!vals.is_null(row)).then(|| Bytes::copy_from_slice(vals.value(row)));
-                records.push(DecodedRecord {
-                    offset: offs.value(row),
-                    timestamp: tss.value(row),
-                    key,
-                    value,
-                });
-            }
-        }
-    }
-    records.sort_by_key(|r| r.offset);
-    Ok(records)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, BinaryArray, Int32Array, Int64Array};
     use borges_proto::build_single_record_batch;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::time::Duration;
 
     use borges_storage::{RedbMetaStore, StorageManager};
@@ -622,7 +469,7 @@ mod tests {
     use object_store::local::LocalFileSystem;
 
     #[tokio::test]
-    async fn zero_etl_parquet_compaction_and_cold_replay_after_streamset_gc() -> Result<()> {
+    async fn one_way_parquet_export_is_idempotent_and_preserves_bst_segments() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("borges-lakehouse-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -656,33 +503,70 @@ mod tests {
         let flush = storage.flush_streamsets().await?;
         let streamset_key = flush.object_key.expect("expected flushed Streamset");
 
-        // Compact Streamset into Zstd Parquet + Iceberg-style snapshot on rayon pool.
+        // Export Streamset into Zstd Parquet + snapshot on rayon pool.
         let compactor = LakehouseCompactor::new(Arc::clone(&store), Arc::clone(&meta), 2)?;
         let report = compactor.compact_topic("clicks").await?;
         assert_eq!(report.snapshot_id, 1);
         assert_eq!(report.rows_compacted, 20);
         assert!(report.parquet_bytes > 0);
 
-        // Idempotency check: re-running compaction must be a no-op (Exactly-Once).
+        // Idempotency check: re-running export must be a no-op (Exactly-Once).
         let report2 = compactor.compact_topic("clicks").await?;
         assert_eq!(report2.rows_compacted, 0);
         assert_eq!(report2.snapshot_id, 1);
 
-        // GC (delete) the raw Streamset object from ObjectStore!
-        store
-            .delete(&ObjectPath::from(streamset_key.as_str()))
+        // One-way export invariant: compact_and_gc_cycle must NOT prune or delete .bst segments.
+        let cycle = compactor
+            .compact_and_gc_cycle(Duration::from_secs(0), false)
             .await?;
+        assert_eq!(cycle.segments_pruned, 0);
+        assert_eq!(cycle.gc.deleted, 0);
+        assert!(
+            store
+                .head(&ObjectPath::from(streamset_key.as_str()))
+                .await
+                .is_ok(),
+            "native .bst segment must remain intact for Kafka Fetch after Parquet export"
+        );
 
-        // Cold Kafka replay directly from Parquet must recover every record intact!
-        let replayed = compactor
-            .cold_fetch_from_parquet("clicks", 1, 5, 1024 * 1024)
+        // Verify analytical Parquet output directly with Arrow/Parquet reader.
+        let snap = compactor.load_snapshot("clicks").await?;
+        assert_eq!(snap.data_files.len(), 1);
+        let pq_bytes = store
+            .get(&ObjectPath::from(snap.data_files[0].object_key.as_str()))
+            .await?
+            .bytes()
             .await?;
-        let decoded = decode_record_batches(&replayed)?;
-        assert_eq!(decoded.len(), 5);
-        assert_eq!(decoded[0].offset, 5);
-        assert_eq!(decoded[0].value.as_deref(), Some(b"p1-event-05".as_slice()));
-        assert_eq!(decoded[4].offset, 9);
-        assert_eq!(decoded[4].value.as_deref(), Some(b"p1-event-09".as_slice()));
+        let reader = ParquetRecordBatchReaderBuilder::try_new(pq_bytes)?.build()?;
+        let mut p1_vals = Vec::new();
+        for batch in reader {
+            let batch = batch?;
+            let parts = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let offs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let vals = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                if parts.value(row) == 1 && offs.value(row) >= 5 {
+                    assert!(!vals.is_null(row));
+                    p1_vals.push((offs.value(row), vals.value(row).to_vec()));
+                }
+            }
+        }
+        p1_vals.sort_by_key(|(o, _)| *o);
+        assert_eq!(p1_vals.len(), 5);
+        assert_eq!(p1_vals[0], (5, b"p1-event-05".to_vec()));
+        assert_eq!(p1_vals[4], (9, b"p1-event-09".to_vec()));
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

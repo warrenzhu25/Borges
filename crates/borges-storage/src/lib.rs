@@ -25,8 +25,6 @@ pub mod streamset;
 mod sync_dst;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -70,19 +68,6 @@ pub enum AckMode {
     /// uploads to S3 asynchronously (2–5ms latency; single-node disk loss
     /// before S3 flush can lose unflushed tail).
     Wal,
-}
-
-/// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
-/// can transparently replay historical records from Parquet after raw Streamset
-/// log objects are garbage-collected.
-pub trait ColdReader: Send + Sync {
-    fn cold_fetch<'a>(
-        &'a self,
-        topic: &'a str,
-        partition: i32,
-        fetch_offset: i64,
-        max_bytes: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>>;
 }
 
 /// Default per-partition in-memory `TailCache` budget (4 MiB) when shared
@@ -334,7 +319,6 @@ pub struct PartitionHandle {
     lease_epoch: u64,
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
-    cold_reader: Option<Arc<dyn ColdReader>>,
     warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
     singleflight: Arc<S3Singleflight>,
 }
@@ -349,7 +333,6 @@ impl PartitionHandle {
         object_store: Option<Arc<dyn ObjectStore>>,
         meta_store: Option<Arc<dyn MetaStore>>,
         flusher: Option<StreamsetFlusher>,
-        cold_reader: Option<Arc<dyn ColdReader>>,
         max_tail_cache_bytes: usize,
         tail_cache_global_bytes: Arc<AtomicUsize>,
         warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
@@ -386,7 +369,6 @@ impl PartitionHandle {
             lease_epoch,
             object_store,
             meta_store,
-            cold_reader,
             warm_cache,
             singleflight,
         }
@@ -475,7 +457,6 @@ impl PartitionHandle {
                     &self.singleflight,
                     self.object_store.as_ref(),
                     self.meta_store.as_ref(),
-                    self.cold_reader.as_ref(),
                 )
                 .await
             }
@@ -537,7 +518,8 @@ impl PartitionHandle {
                                 || (seg_max_ts == cur_ts && seg.base_offset < cur_base)
                         });
                         if replace {
-                            best_seg = Some((seg_max_ts, seg.base_offset.max(log_start), seg.next_offset));
+                            best_seg =
+                                Some((seg_max_ts, seg.base_offset.max(log_start), seg.next_offset));
                         }
                     }
                 }
@@ -558,8 +540,10 @@ impl PartitionHandle {
                     if fetched.records.is_empty() {
                         break;
                     }
-                    let decoded = borges_proto::decode_record_batches(&fetched.records)
-                        .map_err(|e| anyhow::anyhow!("decoding records for ListOffsets(-3): {e}"))?;
+                    let decoded =
+                        borges_proto::decode_record_batches(&fetched.records).map_err(|e| {
+                            anyhow::anyhow!("decoding records for ListOffsets(-3): {e}")
+                        })?;
                     if decoded.is_empty() {
                         break;
                     }
@@ -1351,12 +1335,10 @@ async fn fetch_cold_and_merge(
     singleflight: &Arc<S3Singleflight>,
     object_store: Option<&Arc<dyn ObjectStore>>,
     meta_store: Option<&Arc<dyn MetaStore>>,
-    cold_reader: Option<&Arc<dyn ColdReader>>,
 ) -> Result<FetchResult> {
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut out_bytes = 0usize;
     let mut cursor = fetch_offset;
-    let mut need_cold_fallback = false;
     let warm_upper_bound = tail_start.min(high_watermark);
 
     if cursor < warm_upper_bound
@@ -1391,13 +1373,7 @@ async fn fetch_cold_and_merge(
             }
         }
 
-        if selected.is_empty() {
-            if cursor < high_watermark {
-                need_cold_fallback = true;
-            }
-        } else if selected[0].0.base_offset > cursor {
-            need_cold_fallback = true;
-        } else {
+        if !selected.is_empty() && selected[0].0.base_offset <= cursor {
             let miss_futs: Vec<_> = selected
                 .iter()
                 .enumerate()
@@ -1431,7 +1407,12 @@ async fn fetch_cold_and_merge(
                             b
                         }
                         Err(SingleflightErr::NotFound) => {
-                            need_cold_fallback = true;
+                            if chunks.is_empty() {
+                                return Err(anyhow::anyhow!(
+                                    "S3 segment object missing: {}",
+                                    seg.object_key
+                                ));
+                            }
                             break;
                         }
                         Err(SingleflightErr::Other(e)) => {
@@ -1443,22 +1424,6 @@ async fn fetch_cold_and_merge(
                 chunks.push(bytes);
                 cursor = seg.next_offset;
             }
-        }
-    }
-
-    if need_cold_fallback {
-        if !chunks.is_empty() {
-            return Ok(FetchResult {
-                high_watermark,
-                records: collect_chunks(chunks),
-            });
-        }
-        if let Some(cold) = cold_reader {
-            let cold_bytes = cold.cold_fetch(topic, partition, cursor, max_bytes).await?;
-            return Ok(FetchResult {
-                high_watermark,
-                records: cold_bytes,
-            });
         }
     }
 
@@ -1482,14 +1447,13 @@ async fn fetch_cold_and_merge(
 type OffsetMap = Arc<RwLock<HashMap<(String, String, i32), i64>>>;
 
 /// Manages topics and their partition actors, optionally backed by shared
-/// `ObjectStore` + `MetaStore` + `ColdReader` for stateless failover & 3-tier reads.
+/// `ObjectStore` + `MetaStore` for stateless failover & `.bst` S3 tiering.
 #[derive(Clone)]
 pub struct StorageManager {
     wal: WalBackend,
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
-    cold_reader: Option<Arc<dyn ColdReader>>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache: Arc<std::sync::Mutex<WarmSegmentCache>>,
@@ -1510,7 +1474,6 @@ impl StorageManager {
             object_store: None,
             meta_store: None,
             flusher: None,
-            cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
@@ -1557,7 +1520,6 @@ impl StorageManager {
             object_store: Some(object_store),
             meta_store: Some(meta_store),
             flusher: Some(flusher),
-            cold_reader: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache: Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(
@@ -1579,10 +1541,9 @@ impl StorageManager {
         let mut g = self.pid_block.lock().unwrap();
         if self.meta_store.is_none() {
             let id = g.0;
-            g.0 = g
-                .0
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("producer_id space exhausted"))?;
+            g.0 =
+                g.0.checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("producer_id space exhausted"))?;
             return Ok(id);
         }
         if g.0 < g.1 {
@@ -1612,12 +1573,6 @@ impl StorageManager {
     /// Configures the per-partition in-memory `TailCache` byte budget.
     pub fn with_max_tail_cache_bytes(mut self, bytes: usize) -> Self {
         self.max_tail_cache_bytes = bytes;
-        self
-    }
-
-    /// Attaches a cold-tier Parquet reader for transparent 3-tier Kafka `Fetch`.
-    pub fn with_cold_reader(mut self, cold_reader: Arc<dyn ColdReader>) -> Self {
-        self.cold_reader = Some(cold_reader);
         self
     }
 
@@ -1826,7 +1781,6 @@ impl StorageManager {
             self.object_store.clone(),
             self.meta_store.clone(),
             self.flusher.clone(),
-            self.cold_reader.clone(),
             self.max_tail_cache_bytes,
             Arc::clone(&self.tail_cache_global_bytes),
             Arc::clone(&self.warm_cache),
@@ -2054,23 +2008,7 @@ mod singleflight_tests {
 
     #[tokio::test]
     async fn cold_fetch_truncation_never_jumps_cursor_to_tail_batches() {
-        struct StubColdReader(Bytes);
-        impl ColdReader for StubColdReader {
-            fn cold_fetch<'a>(
-                &'a self,
-                _topic: &'a str,
-                _partition: i32,
-                _fetch_offset: i64,
-                _max_bytes: usize,
-            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'a>> {
-                let data = self.0.clone();
-                Box::pin(async move { Ok(data) })
-            }
-        }
-
-        let cold_batch = borges_proto::build_single_record_batch(0, b"k0", b"cold-0");
         let tail_batch = borges_proto::build_single_record_batch(10, b"k10", b"tail-10");
-        let cold: Arc<dyn ColdReader> = Arc::new(StubColdReader(cold_batch.clone()));
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let dir = std::env::temp_dir().join(format!(
             "borges-cold-cursor-{}",
@@ -2086,8 +2024,8 @@ mod singleflight_tests {
         let wc = Arc::new(std::sync::Mutex::new(WarmSegmentCache::new(1024 * 1024)));
         let sf = Arc::new(S3Singleflight::new(4));
 
-        // Tail starts at offset 10, max_bytes has plenty of room for both batches, yet cold_reader
-        // only returns offset 0. Response MUST contain ONLY offset 0 (never jump over 1..10!).
+        // Tail starts at offset 10, max_bytes has plenty of room, yet S3 has no segment covering
+        // offset 0..10. Response MUST remain empty (never jump over 0..10 to return tail_batch!).
         let res = fetch_cold_and_merge(
             "t",
             0,
@@ -2104,11 +2042,10 @@ mod singleflight_tests {
             &sf,
             Some(&store),
             Some(&meta),
-            Some(&cold),
         )
         .await
         .unwrap();
-        assert_eq!(res.records, cold_batch);
+        assert!(res.records.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2249,7 +2186,10 @@ mod singleflight_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wal = WalBackend::open(dir.join("wal"), borges_wal::WalMode::Null).unwrap();
         let storage = StorageManager::new(wal);
-        let part = storage.get_or_create_partition("ts-topic", 0).await.unwrap();
+        let part = storage
+            .get_or_create_partition("ts-topic", 0)
+            .await
+            .unwrap();
 
         // Empty partition: earliest=0, latest=0, MAX_TIMESTAMP=-1, ts>=0 -> -1.
         assert_eq!(part.list_offsets_detailed(-2).await.unwrap(), (0, -1));

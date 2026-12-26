@@ -77,9 +77,14 @@ python3 -O benchmarks/verify_history.py \
   --consumed "$WORK/consumed_phase1.tsv" \
   --min-acked 600 --max-producer-errors 0
 
-echo "=== Phase 2: Waiting 6s for single-owner Raft leader Lakehouse compaction + two-phase S3 Streamset GC ==="
+echo "=== Phase 2: Delete scratch topic to verify single-owner Raft leader two-phase S3 Streamset GC + one-way Lakehouse export ==="
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19291 --create --topic gc-scratch --partitions 2 --replication-factor 1
+"$KAFKA_BIN/kafka-verifiable-producer.sh" \
+  --bootstrap-server 127.0.0.1:19291,127.0.0.1:19292 \
+  --topic gc-scratch --max-messages 40 >/dev/null 2>&1
+"$KAFKA_BIN/kafka-topics.sh" --bootstrap-server 127.0.0.1:19291 --delete --topic gc-scratch
 sleep 6
-echo "--- GC & Compaction logs from Raft Controller leader ---"
+echo "--- GC & Export logs from Raft Controller leader ---"
 grep -h "cycle completed" "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log" || true
 GC_CONTROLLERS=0
 for b_log in "$WORK/b1.log" "$WORK/b2.log" "$WORK/b3.log"; do
@@ -93,7 +98,7 @@ if [[ "$GC_CONTROLLERS" -ne 1 ]]; then
   exit 1
 fi
 
-echo "=== Phase 3: Fresh empty-WAL Stateless Broker #5 reading 600 records after Streamset GC (True Parquet Cold Fallback!) ==="
+echo "=== Phase 3: Fresh empty-WAL Stateless Broker #5 reading 600 records directly from S3 .bst after one-way Parquet export ==="
 "$BIN" serve --broker-id 5 --listen 127.0.0.1:19295 --wal-path "$WORK/b5/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
   --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b5.log" 2>&1 &
@@ -108,4 +113,4 @@ python3 -O benchmarks/verify_history.py \
   --producer "$WORK/producer.jsonl" \
   --consumed "$WORK/consumed_phase3.tsv" \
   --min-acked 600 --max-producer-errors 0
-echo "=== MULTI-BROKER CG + SINGLE-LEADER GC + COLD PARQUET FALLBACK PASSED ==="
+echo "=== MULTI-BROKER CG + SINGLE-LEADER GC + COLD S3 .BST FETCH PASSED ==="

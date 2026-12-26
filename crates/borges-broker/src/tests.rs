@@ -496,7 +496,7 @@ async fn consumer_group_lifecycle_and_offset_persistence_across_restart() -> Res
 }
 
 #[tokio::test]
-async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> {
+async fn one_way_parquet_export_keeps_bst_readable_for_fresh_broker() -> Result<()> {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -504,7 +504,6 @@ async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> 
     use borges_storage::{MetaStore, RedbMetaStore};
     use object_store::ObjectStore;
     use object_store::local::LocalFileSystem;
-    use object_store::path::Path as ObjectPath;
 
     let root = std::env::temp_dir().join(format!("borges-3tier-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -520,7 +519,7 @@ async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> 
         2,
     )?);
 
-    // Broker A writes 10 batches, flushes Streamset, compacts to Parquet, then GCs Streamset.
+    // Broker A writes 10 batches, flushes Streamset, exports one-way to Parquet, and runs GC cycle.
     let wal_a = WalBackend::open(root.join("a.wal"), WalMode::Null)?;
     let storage_a = StorageManager::with_shared_storage(
         wal_a,
@@ -538,16 +537,17 @@ async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> 
         handle.produce(b).await?;
     }
     let flush = storage_a.flush_streamsets().await?;
-    let seg_key = flush.object_key.unwrap();
-    let report = compactor.compact_topic("metrics").await?;
-    assert_eq!(report.rows_compacted, 10);
-
-    // Delete raw Streamset object (simulate log retention GC).
-    store.delete(&ObjectPath::from(seg_key.as_str())).await?;
+    assert!(flush.object_key.is_some());
+    let cycle = compactor
+        .compact_and_gc_cycle(Duration::from_secs(0), false)
+        .await?;
+    assert_eq!(cycle.rows_compacted, 10);
+    assert_eq!(cycle.segments_pruned, 0);
+    assert_eq!(cycle.gc.deleted, 0);
     drop(storage_a);
 
-    // Broker B starts empty with `ColdReader` attached; standard Kafka TCP Fetch(0)
-    // must seamlessly fall back to Lakehouse Parquet and return all 10 records!
+    // Broker B starts empty with NO Parquet ColdReader; standard Kafka TCP Fetch(0)
+    // reads all 10 records directly from native S3 `.bst` Streamset!
     let wal_b = WalBackend::open(root.join("b.wal"), WalMode::Null)?;
     let storage_b = StorageManager::with_shared_storage(
         wal_b,
@@ -555,8 +555,7 @@ async fn unified_fetch_falls_back_to_parquet_after_streamset_gc() -> Result<()> 
         Arc::clone(&meta),
         1024 * 1024,
         Duration::from_secs(60),
-    )
-    .with_cold_reader(compactor);
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1689,15 +1688,14 @@ async fn self_differential_four_read_paths_and_two_write_paths_match_byte_for_by
     let report = compactor.compact_topic("diff-t").await?;
     assert_eq!(report.rows_compacted, 20);
 
-    // Broker 2 (fresh, empty TailCache): Read Path 2 (Cold S3 get_range) & Path 3 (WarmSegmentCache).
+    // Broker 2 (fresh, empty TailCache): Read Path 2 (Cold S3 .bst get_range) & Path 3 (WarmSegmentCache).
     let s2 = StorageManager::with_shared_storage(
         WalBackend::open(root.join("b2.wal"), WalMode::Null)?,
         Arc::clone(&store),
         Arc::clone(&meta),
         1024 * 1024,
         std::time::Duration::from_secs(60),
-    )
-    .with_cold_reader(Arc::clone(&compactor) as Arc<dyn borges_storage::ColdReader>);
+    );
     let h2_p0 = s2.get_or_create_partition("diff-t", 0).await.unwrap();
     let h2_p1 = s2.get_or_create_partition("diff-t", 1).await.unwrap();
     let cold_s3_p0 = fetch_all(h2_p0.clone()).await;
@@ -1720,32 +1718,6 @@ async fn self_differential_four_read_paths_and_two_write_paths_match_byte_for_by
     assert_eq!(
         warm_p1, hot_p1,
         "WarmSegmentCache p1 must match Hot TailCache byte-for-byte"
-    );
-
-    // Delete raw S3 Streamsets so Broker 3 MUST replay via Read Path 4 (Parquet cold fallback).
-    let segs0 = meta.get_partition_meta("diff-t", 0)?.segments;
-    for seg in segs0 {
-        let _ = store
-            .delete(&object_store::path::Path::from(seg.object_key))
-            .await;
-    }
-    let s3 = StorageManager::with_shared_storage(
-        WalBackend::open(root.join("b3.wal"), WalMode::Null)?,
-        Arc::clone(&store),
-        Arc::clone(&meta),
-        1024 * 1024,
-        std::time::Duration::from_secs(60),
-    )
-    .with_cold_reader(compactor);
-    let parquet_p0 = fetch_all(s3.get_or_create_partition("diff-t", 0).await.unwrap()).await;
-    let parquet_p1 = fetch_all(s3.get_or_create_partition("diff-t", 1).await.unwrap()).await;
-    assert_eq!(
-        parquet_p0, hot_p0,
-        "Parquet fallback p0 must match Hot TailCache byte-for-byte"
-    );
-    assert_eq!(
-        parquet_p1, hot_p1,
-        "Parquet fallback p1 must match Hot TailCache byte-for-byte"
     );
 
     srv1.abort();
