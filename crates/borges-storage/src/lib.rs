@@ -40,8 +40,8 @@ use tokio::sync::{RwLock, mpsc, oneshot, watch};
 pub use chunk_cache::{ChunkCache, ChunkFetchErr, ChunkKey};
 
 pub use meta::{
-    MetaError, MetaStore, PartitionMeta, ProducerSeqState, PruneSegmentEntry, RedbMetaStore,
-    SegmentCommit, SegmentEntry, TopicConfig,
+    MetaError, MetaStore, PartitionMeta, PersistedGroupMember, PersistedGroupState,
+    ProducerSeqState, PruneSegmentEntry, RedbMetaStore, SegmentCommit, SegmentEntry, TopicConfig,
 };
 pub use raft_meta::{BrokerInfo, NodeId, TypeConfig};
 pub use raft_persistent::{

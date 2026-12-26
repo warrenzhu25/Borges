@@ -534,6 +534,46 @@ impl MetaStore for StatelessClusterMetaStore {
         self.refresh_state_blocking();
         Ok(())
     }
+
+    fn upsert_consumer_group(
+        &self,
+        group_id: &str,
+        state: crate::meta::PersistedGroupState,
+    ) -> Result<()> {
+        self.write_blocking(MetaCommand::UpsertConsumerGroup {
+            group_id: group_id.to_string(),
+            state,
+        })?;
+        self.refresh_state_blocking();
+        Ok(())
+    }
+
+    fn delete_consumer_group(&self, group_id: &str) -> Result<bool> {
+        let resp = self.write_blocking(MetaCommand::DeleteConsumerGroup {
+            group_id: group_id.to_string(),
+        })?;
+        self.refresh_state_blocking();
+        match resp {
+            MetaResponse::Bool(ok) => Ok(ok),
+            _ => anyhow::bail!("unexpected raft response for delete_consumer_group"),
+        }
+    }
+
+    fn get_consumer_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<crate::meta::PersistedGroupState>> {
+        let g = self.cache.read().unwrap();
+        Ok(g.consumer_groups.get(group_id).cloned())
+    }
+
+    fn list_consumer_groups(&self) -> Result<Vec<(String, crate::meta::PersistedGroupState)>> {
+        let g = self.cache.read().unwrap();
+        Ok(g.consumer_groups
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
 }
 
 impl ClusterMeta for StatelessClusterMetaStore {

@@ -467,6 +467,25 @@ impl RedbRaftStateMachine {
             .unwrap_or_default()
     }
 
+    pub fn get_consumer_group(&self, group_id: &str) -> Option<crate::meta::PersistedGroupState> {
+        self.state
+            .read()
+            .unwrap()
+            .consumer_groups
+            .get(group_id)
+            .cloned()
+    }
+
+    pub fn list_consumer_groups(&self) -> Vec<(String, crate::meta::PersistedGroupState)> {
+        self.state
+            .read()
+            .unwrap()
+            .consumer_groups
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub(crate) fn snapshot_data(&self) -> MetaStateData {
         self.state.read().unwrap().clone()
     }
@@ -1223,6 +1242,38 @@ impl MetaStore for NetworkRaftMetaStore {
             object_keys: object_keys.to_vec(),
         })?;
         Ok(())
+    }
+
+    fn upsert_consumer_group(
+        &self,
+        group_id: &str,
+        state: crate::meta::PersistedGroupState,
+    ) -> Result<()> {
+        self.write_blocking(MetaCommand::UpsertConsumerGroup {
+            group_id: group_id.to_string(),
+            state,
+        })?;
+        Ok(())
+    }
+
+    fn delete_consumer_group(&self, group_id: &str) -> Result<bool> {
+        match self.write_blocking(MetaCommand::DeleteConsumerGroup {
+            group_id: group_id.to_string(),
+        })? {
+            MetaResponse::Bool(ok) => Ok(ok),
+            _ => anyhow::bail!("unexpected raft response for delete_consumer_group"),
+        }
+    }
+
+    fn get_consumer_group(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<crate::meta::PersistedGroupState>> {
+        Ok(self.sm.get_consumer_group(group_id))
+    }
+
+    fn list_consumer_groups(&self) -> Result<Vec<(String, crate::meta::PersistedGroupState)>> {
+        Ok(self.sm.list_consumer_groups())
     }
 }
 

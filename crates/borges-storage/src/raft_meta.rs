@@ -9,7 +9,10 @@ use std::io::Cursor;
 use openraft::{BasicNode, Entry, LogId, StoredMembership};
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{PartitionMeta, ProducerSeqState, PruneSegmentEntry, SegmentEntry, TopicConfig};
+use crate::meta::{
+    PartitionMeta, PersistedGroupState, ProducerSeqState, PruneSegmentEntry, SegmentEntry,
+    TopicConfig,
+};
 
 pub type NodeId = u64;
 
@@ -91,6 +94,15 @@ pub enum MetaCommand {
         now_ms: u64,
         delete_after_ms: u64,
     },
+    /// Persists authoritative Consumer Group state into replicated Raft metadata.
+    UpsertConsumerGroup {
+        group_id: String,
+        state: PersistedGroupState,
+    },
+    /// Deletes a Consumer Group from replicated Raft metadata.
+    DeleteConsumerGroup {
+        group_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +161,10 @@ pub(crate) struct MetaStateData {
     pub(crate) topic_configs: BTreeMap<String, TopicConfig>,
     pub(crate) partitions: BTreeMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: BTreeMap<String, i64>,
+    /// Authoritative Consumer Group state (`group_id -> PersistedGroupState`) replicated
+    /// through 3-node Raft so broker autoscale/failover hydrates groups with 0 Rebalance.
+    #[serde(default)]
+    pub(crate) consumer_groups: BTreeMap<String, PersistedGroupState>,
     /// Bounded ring of recently committed `commit_id`s for idempotent retries.
     #[serde(default)]
     pub(crate) recent_commit_ids: VecDeque<String>,
@@ -179,6 +195,7 @@ pub(crate) struct CanonicalMetaState {
     pub(crate) topic_configs: BTreeMap<String, TopicConfig>,
     pub(crate) partitions: BTreeMap<String, PartitionMeta>,
     pub(crate) consumer_offsets: BTreeMap<String, i64>,
+    pub(crate) consumer_groups: BTreeMap<String, PersistedGroupState>,
     pub(crate) recent_commit_ids: VecDeque<String>,
     pub(crate) pending_gc_objects: BTreeMap<String, u64>,
 }
@@ -252,6 +269,7 @@ impl MetaStateData {
             topic_configs: self.topic_configs.clone(),
             partitions: self.partitions.clone(),
             consumer_offsets: self.consumer_offsets.clone(),
+            consumer_groups: self.consumer_groups.clone(),
             recent_commit_ids: self.recent_commit_ids.clone(),
             pending_gc_objects: self.pending_gc_objects.clone(),
         }
@@ -839,6 +857,14 @@ impl MetaStateData {
                 }
                 self.enqueue_unreferenced_for_gc(candidate_keys, delete_after_ms);
                 MetaResponse::StreamsetId(expired_segments)
+            }
+            MetaCommand::UpsertConsumerGroup { group_id, state } => {
+                self.consumer_groups.insert(group_id, state);
+                MetaResponse::Unit
+            }
+            MetaCommand::DeleteConsumerGroup { group_id } => {
+                let existed = self.consumer_groups.remove(&group_id).is_some();
+                MetaResponse::Bool(existed)
             }
         }
     }

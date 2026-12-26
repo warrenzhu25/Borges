@@ -92,6 +92,28 @@ impl TopicConfig {
     }
 }
 
+/// Persisted Consumer Group member metadata replicated through Raft `MetaStateData`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PersistedGroupMember {
+    pub member_id: String,
+    pub protocol_metadata: Vec<u8>,
+    pub assignment: Vec<u8>,
+    pub session_timeout_ms: u64,
+}
+
+/// Authoritative Consumer Group state replicated through Raft `MetaStateData` so
+/// stateless broker scale-out / failover hydrates active groups with 0 Rebalance.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PersistedGroupState {
+    pub generation_id: i32,
+    pub assigned_gen: i32,
+    pub protocol_name: String,
+    pub leader_id: Option<String>,
+    pub members: BTreeMap<String, PersistedGroupMember>,
+    #[serde(default)]
+    pub static_members: BTreeMap<String, String>,
+}
+
 /// Durable metadata for a single partition.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartitionMeta {
@@ -223,6 +245,26 @@ pub trait MetaStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Persists authoritative Consumer Group state into metadata storage / Raft.
+    fn upsert_consumer_group(&self, _group_id: &str, _state: PersistedGroupState) -> Result<()> {
+        Ok(())
+    }
+
+    /// Deletes a Consumer Group from metadata storage / Raft. Returns `true` if it existed.
+    fn delete_consumer_group(&self, _group_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Fetches authoritative Consumer Group state for `group_id`, if present.
+    fn get_consumer_group(&self, _group_id: &str) -> Result<Option<PersistedGroupState>> {
+        Ok(None)
+    }
+
+    /// Lists all persisted Consumer Groups and their authoritative states.
+    fn list_consumer_groups(&self) -> Result<Vec<(String, PersistedGroupState)>> {
+        Ok(Vec::new())
+    }
+
     /// Phase 1 of two-phase S3 Streamset GC: atomically prunes segment metadata whose
     /// `next_offset <= up_to_offset` and schedules any Streamset object with zero
     /// remaining cross-partition references for deletion after `delete_after_ms`.
@@ -282,6 +324,8 @@ const SEGMENTS_TABLE: TableDefinition<(&str, i32, i64), &[u8]> = TableDefinition
 const CONSUMER_OFFSETS_TABLE: TableDefinition<&str, i64> = TableDefinition::new("consumer_offsets");
 /// Key: `"{topic}"`, Value: JSON-encoded `TopicConfig`
 const TOPIC_CONFIGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("topic_configs");
+/// Key: `"{group_id}"`, Value: JSON-encoded `PersistedGroupState`
+const CONSUMER_GROUPS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("consumer_groups");
 
 /// Embedded ACID B-Tree `MetaStore` backed by `redb`.
 /// Every `commit_streamset` performs O(log N) incremental B-Tree updates instead of
@@ -307,6 +351,7 @@ impl RedbMetaStore {
             let _ = write_txn.open_table(SEGMENTS_TABLE)?;
             let _ = write_txn.open_table(CONSUMER_OFFSETS_TABLE)?;
             let _ = write_txn.open_table(TOPIC_CONFIGS_TABLE)?;
+            let _ = write_txn.open_table(CONSUMER_GROUPS_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -563,5 +608,47 @@ impl MetaStore for RedbMetaStore {
         }
         write_txn.commit()?;
         Ok(true)
+    }
+
+    fn upsert_consumer_group(&self, group_id: &str, state: PersistedGroupState) -> Result<()> {
+        let encoded = serde_json::to_vec(&state)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CONSUMER_GROUPS_TABLE)?;
+            table.insert(group_id, encoded.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn delete_consumer_group(&self, group_id: &str) -> Result<bool> {
+        let write_txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = write_txn.open_table(CONSUMER_GROUPS_TABLE)?;
+            table.remove(group_id)?.is_some()
+        };
+        write_txn.commit()?;
+        Ok(existed)
+    }
+
+    fn get_consumer_group(&self, group_id: &str) -> Result<Option<PersistedGroupState>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CONSUMER_GROUPS_TABLE)?;
+        match table.get(group_id)? {
+            Some(v) => Ok(Some(serde_json::from_slice(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_consumer_groups(&self) -> Result<Vec<(String, PersistedGroupState)>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CONSUMER_GROUPS_TABLE)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            let st: PersistedGroupState = serde_json::from_slice(v.value())?;
+            out.push((k.value().to_string(), st));
+        }
+        Ok(out)
     }
 }
