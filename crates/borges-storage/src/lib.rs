@@ -1927,4 +1927,129 @@ mod singleflight_tests {
         assert_eq!(res.records, cold_batch);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn follower_lagging_meta_epoch_does_not_self_fence_partition_handle() {
+        use std::sync::atomic::AtomicU64;
+
+        struct LaggingMetaStore {
+            inner: RedbMetaStore,
+            reported_epoch: AtomicU64,
+            acquire_calls: AtomicUsize,
+        }
+
+        impl MetaStore for LaggingMetaStore {
+            fn create_topic(&self, topic: &str, num_partitions: i32) -> Result<bool> {
+                self.inner.create_topic(topic, num_partitions)
+            }
+            fn delete_topic(&self, topic: &str, delete_after_ms: u64) -> Result<bool> {
+                self.inner.delete_topic(topic, delete_after_ms)
+            }
+            fn expand_topic_partitions(&self, topic: &str, new_count: i32) -> Result<bool> {
+                self.inner.expand_topic_partitions(topic, new_count)
+            }
+            fn list_topics(&self) -> Result<Vec<(String, i32)>> {
+                self.inner.list_topics()
+            }
+            fn acquire_partition_lease(
+                &self,
+                topic: &str,
+                partition: i32,
+            ) -> Result<PartitionMeta> {
+                self.acquire_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.acquire_partition_lease(topic, partition)
+            }
+            fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
+                let mut pm = self.inner.get_partition_meta(topic, partition)?;
+                pm.lease_epoch = self.reported_epoch.load(Ordering::Relaxed);
+                Ok(pm)
+            }
+            fn commit_streamset(
+                &self,
+                commits: &[SegmentCommit],
+            ) -> std::result::Result<(), MetaError> {
+                self.inner.commit_streamset(commits)
+            }
+            fn next_streamset_id(&self) -> Result<u64> {
+                self.inner.next_streamset_id()
+            }
+            fn commit_consumer_offset(&self, g: &str, t: &str, p: i32, o: i64) -> Result<()> {
+                self.inner.commit_consumer_offset(g, t, p, o)
+            }
+            fn fetch_consumer_offset(&self, g: &str, t: &str, p: i32) -> Result<Option<i64>> {
+                self.inner.fetch_consumer_offset(g, t, p)
+            }
+            fn list_consumer_offsets(&self, g: &str) -> Result<Vec<(String, i32, i64)>> {
+                self.inner.list_consumer_offsets(g)
+            }
+            fn prune_segments(&self, e: &[PruneSegmentEntry], d: u64) -> Result<usize> {
+                self.inner.prune_segments(e, d)
+            }
+            fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
+                self.inner.list_gc_eligible_objects(now_ms)
+            }
+            fn is_object_referenced(&self, key: &str) -> Result<bool> {
+                self.inner.is_object_referenced(key)
+            }
+            fn is_object_pending_gc(&self, key: &str) -> Result<bool> {
+                self.inner.is_object_pending_gc(key)
+            }
+            fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
+                self.inner.get_topic_config(topic)
+            }
+            fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
+                self.inner.alter_topic_config(topic, config)
+            }
+            fn enforce_retention(&self, now_ms: u64, delete_after_ms: u64) -> Result<u64> {
+                self.inner.enforce_retention(now_ms, delete_after_ms)
+            }
+            fn complete_gc_objects(&self, keys: &[String]) -> Result<()> {
+                self.inner.complete_gc_objects(keys)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "borges-follower-lag-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = RedbMetaStore::open(dir.join("meta.redb")).unwrap();
+        inner.create_topic("lag", 1).unwrap();
+        let lagging = Arc::new(LaggingMetaStore {
+            inner,
+            reported_epoch: AtomicU64::new(0),
+            acquire_calls: AtomicUsize::new(0),
+        });
+        let meta: Arc<dyn MetaStore> = lagging.clone();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal = WalBackend::open(dir.join("wal"), borges_wal::WalMode::Null).unwrap();
+        let storage = StorageManager::with_shared_storage(
+            wal,
+            store,
+            meta,
+            4 * 1024 * 1024,
+            Duration::from_millis(50),
+        );
+
+        // 1. First touch acquires lease_epoch = 1 while follower SM still reports 0.
+        let h1 = storage.get_or_create_partition("lag", 0).await.unwrap();
+        assert_eq!(h1.lease_epoch, 1);
+        assert_eq!(lagging.acquire_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Second touch while follower SM still lags at 0 MUST reuse h1 (no self-fencing!).
+        let h2 = storage.get_or_create_partition("lag", 0).await.unwrap();
+        assert_eq!(h2.lease_epoch, 1);
+        assert_eq!(lagging.acquire_calls.load(Ordering::Relaxed), 1);
+
+        // 3. Once MetaStore advances PAST our handle (epoch 2 > 1), MUST re-acquire lease!
+        lagging.reported_epoch.store(2, Ordering::Relaxed);
+        let h3 = storage.get_or_create_partition("lag", 0).await.unwrap();
+        assert_eq!(h3.lease_epoch, 2);
+        assert_eq!(lagging.acquire_calls.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
