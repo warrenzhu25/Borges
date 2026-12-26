@@ -52,17 +52,20 @@ ACKED=$(grep -c '"name":"producer_send_success"' "$WORK_DIR/producer.out" || tru
 echo "    Java producer acked=$ACKED"
 [[ "$ACKED" -eq 500 ]]
 
-echo "==> 3. Java ConsoleConsumer (exact 500-record verification)"
+echo "==> 3. Java ConsoleConsumer (exact (partition,offset,value) oracle verification)"
 "$KAFKA_BIN/kafka-console-consumer.sh" \
   --bootstrap-server "127.0.0.1:${PORT}" \
   --topic java-smoke \
   --from-beginning \
-  --max-messages 500 \
+  --formatter-property print.partition=true \
+  --formatter-property print.offset=true \
   --timeout-ms 10000 \
-  >"$WORK_DIR/consumer.out"
+  >"$WORK_DIR/consumer.tsv" || true
 
-CONSUMED=$(wc -l < "$WORK_DIR/consumer.out")
-echo "    Java consumer received=$CONSUMED"
-[[ "$CONSUMED" -eq 500 ]]
+python3 -O benchmarks/verify_history.py \
+  --producer "$WORK_DIR/producer.out" \
+  --consumed "$WORK_DIR/consumer.tsv" \
+  --min-acked 500 \
+  --max-producer-errors 0
 
-echo "PASS: Java kafka-clients smoke test (500/500 exact records)"
+echo "PASS: Java kafka-clients smoke test (500/500 exact oracle parity)"

@@ -12,6 +12,7 @@ jobs:
   nightly-live-chaos:
     name: 4-Broker Live Chaos (Exact Oracle) + 3->4->3 Stateless Autoscaling
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -34,6 +35,8 @@ jobs:
           mv /tmp/bench-native/kafka_2.13-4.0.0 /tmp/bench-native/kafka
       - name: Build release borges-broker and borges-bench
         run: cargo build --release --bin borges-broker --bin borges-bench
+      - name: Run Java kafka-clients smoke test (exact oracle)
+        run: ./benchmarks/run_java_client_smoke.sh
       - name: Run stateful raw-wire Differential Oracle (Apache Kafka 4.0.0 KRaft vs Borges)
         run: ./benchmarks/run_kafka_differential_oracle.sh
       - name: Run full 3-broker Raft + S3 twmb/franz-go conformance suite (150+ tests)
