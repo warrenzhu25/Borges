@@ -182,6 +182,9 @@ enum Command {
         target_addr: String,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Number of randomized stateful differential fuzz steps after the 6 fixed scenarios.
+        #[arg(long, default_value_t = 100)]
+        fuzz_steps: usize,
     },
 }
 
@@ -352,8 +355,15 @@ async fn async_main() -> Result<()> {
             oracle_addr,
             target_addr,
             seed,
+            fuzz_steps,
         } => {
-            diff_oracle::run_kafka_differential_oracle(&oracle_addr, &target_addr, seed).await?;
+            diff_oracle::run_kafka_differential_oracle(
+                &oracle_addr,
+                &target_addr,
+                seed,
+                fuzz_steps,
+            )
+            .await?;
         }
     }
     Ok(())

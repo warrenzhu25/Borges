@@ -7,13 +7,15 @@ use anyhow::{Context, Result, bail};
 use borges_proto::{build_single_record_batch, decode_record_batches, recompress_record_batch};
 use bytes::{BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::{
-    ApiKey, ApiVersionsRequest, CreateTopicsRequest, CreateTopicsResponse, DescribeConfigsRequest,
-    DescribeConfigsResponse, FetchRequest, FetchResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, GroupId, IncrementalAlterConfigsRequest,
+    ApiKey, ApiVersionsRequest, CreatePartitionsRequest, CreatePartitionsResponse,
+    CreateTopicsRequest, CreateTopicsResponse, DescribeConfigsRequest, DescribeConfigsResponse,
+    FetchRequest, FetchResponse, FindCoordinatorRequest, FindCoordinatorResponse, GroupId,
+    HeartbeatRequest, HeartbeatResponse, IncrementalAlterConfigsRequest,
     IncrementalAlterConfigsResponse, JoinGroupRequest, JoinGroupResponse, ListOffsetsRequest,
     ListOffsetsResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest,
     OffsetFetchResponse, ProduceRequest, ProduceResponse, RequestHeader, ResponseHeader,
     SyncGroupRequest, SyncGroupResponse, TopicName,
+    create_partitions_request::CreatePartitionsTopic,
     create_topics_request::CreatableTopic,
     describe_configs_request::DescribeConfigsResource,
     fetch_request::{FetchPartition, FetchTopic},
@@ -21,7 +23,7 @@ use kafka_protocol::messages::{
     join_group_request::JoinGroupRequestProtocol,
     list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
     offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic},
-    offset_fetch_request::OffsetFetchRequestGroup,
+    offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopics},
     produce_request::{PartitionProduceData, TopicProduceData},
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
@@ -114,6 +116,7 @@ pub async fn run_kafka_differential_oracle(
     oracle_addr: &str,
     target_addr: &str,
     seed: u64,
+    fuzz_steps: usize,
 ) -> Result<()> {
     let mut k = WireClient::connect("kafka-oracle", oracle_addr).await?;
     let mut b = WireClient::connect("borges-target", target_addr).await?;
@@ -544,8 +547,336 @@ pub async fn run_kafka_differential_oracle(
     )?;
     println!("[PASS 6/6] IncrementalAlterConfigs + DescribeConfigs parity");
 
+    if fuzz_steps > 0 {
+        run_stateful_differential_fuzzer(
+            &mut k,
+            &mut b,
+            seed,
+            fuzz_steps,
+            &topic,
+            &group,
+            k_join.generation_id,
+            &k_join.member_id,
+            b_join.generation_id,
+            &b_join.member_id,
+        )
+        .await?;
+    }
+
     println!(
-        "=== DIFFERENTIAL ORACLE PASSED (6/6 scenario families matched Apache Kafka 4.x!) ==="
+        "=== DIFFERENTIAL ORACLE PASSED (6/6 scenarios + {fuzz_steps} randomized stateful fuzz steps matched Apache Kafka 4.x!) ==="
+    );
+    Ok(())
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stateful_differential_fuzzer(
+    k: &mut WireClient,
+    b: &mut WireClient,
+    seed: u64,
+    fuzz_steps: usize,
+    base_topic: &str,
+    group: &str,
+    k_gen: i32,
+    k_member: &StrBytes,
+    b_gen: i32,
+    b_member: &StrBytes,
+) -> Result<()> {
+    let mut rng = SplitMix64(seed ^ 0xCAFE_BABE_1234_5678);
+    let mut part_count = 2i32;
+    let mut hwm: Vec<i64> = vec![6, 0]; // partition 0 already has 6 records from scenario 2.
+
+    for step in 0..fuzz_steps {
+        let op = rng.range(100);
+        if op < 30 {
+            // 1. Produce random codec & payload to random partition.
+            let pid = rng.range(part_count as usize) as i32;
+            let codec = rng.range(5) as i16;
+            let val_len = 4 + rng.range(256);
+            let val = format!("fuzz-s{seed}-st{step}-{}", "v".repeat(val_len));
+            let key = format!("k-{}", rng.range(32));
+            let raw = build_single_record_batch(0, key.as_bytes(), val.as_bytes());
+            let batch = recompress_record_batch(&raw, codec)?;
+            let preq = ProduceRequest::default()
+                .with_acks(1)
+                .with_timeout_ms(2000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(pid)
+                                .with_records(Some(batch)),
+                        ]),
+                ]);
+            let kr: ProduceResponse = k.call(ApiKey::Produce, 8, &preq).await?;
+            let br: ProduceResponse = b.call(ApiKey::Produce, 8, &preq).await?;
+            let kp = &kr.responses[0].partition_responses[0];
+            let bp = &br.responses[0].partition_responses[0];
+            assert_eq_diff(
+                &format!("fuzz[{step}] Produce(p={pid},codec={codec}).error_code"),
+                &kp.error_code,
+                &bp.error_code,
+            )?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] Produce(p={pid},codec={codec}).base_offset"),
+                &kp.base_offset,
+                &bp.base_offset,
+            )?;
+            if kp.error_code == 0 {
+                hwm[pid as usize] = kp.base_offset + 1;
+            }
+        } else if op < 55 {
+            // 2. Fetch at random boundary offset (0, hwm-1, hwm, or hwm+3 out-of-range).
+            let pid = rng.range(part_count as usize) as i32;
+            let cur_hwm = hwm[pid as usize];
+            let fetch_off = match rng.range(4) {
+                0 => 0,
+                1 => cur_hwm.saturating_sub(1),
+                2 => cur_hwm,
+                _ => cur_hwm + 3,
+            };
+            let freq = FetchRequest::default()
+                .with_max_wait_ms(100)
+                .with_min_bytes(1)
+                .with_max_bytes(1_048_576)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(TopicName(StrBytes::from_string(base_topic.to_string())))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(pid)
+                                .with_fetch_offset(fetch_off)
+                                .with_partition_max_bytes(1_048_576),
+                        ]),
+                ]);
+            let kf: FetchResponse = k.call(ApiKey::Fetch, 11, &freq).await?;
+            let bf: FetchResponse = b.call(ApiKey::Fetch, 11, &freq).await?;
+            let kp = &kf.responses[0].partitions[0];
+            let bp = &bf.responses[0].partitions[0];
+            assert_eq_diff(
+                &format!("fuzz[{step}] Fetch(p={pid},off={fetch_off}).error_code"),
+                &kp.error_code,
+                &bp.error_code,
+            )?;
+            if kp.error_code == 0 {
+                assert_eq_diff(
+                    &format!("fuzz[{step}] Fetch(p={pid},off={fetch_off}).hwm"),
+                    &kp.high_watermark,
+                    &bp.high_watermark,
+                )?;
+                let krecs: Vec<_> = kp
+                    .records
+                    .as_ref()
+                    .map(|r| decode_record_batches(r))
+                    .transpose()?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (r.offset, r.key, r.value))
+                    .collect();
+                let brecs: Vec<_> = bp
+                    .records
+                    .as_ref()
+                    .map(|r| decode_record_batches(r))
+                    .transpose()?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (r.offset, r.key, r.value))
+                    .collect();
+                assert_eq_diff(
+                    &format!("fuzz[{step}] Fetch(p={pid},off={fetch_off}).records"),
+                    &krecs,
+                    &brecs,
+                )?;
+            }
+        } else if op < 68 {
+            // 3. ListOffsets (earliest=-2 or latest=-1).
+            let pid = rng.range(part_count as usize) as i32;
+            let ts = if rng.range(2) == 0 { -2i64 } else { -1i64 };
+            let lo = ListOffsetsRequest::default().with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(pid)
+                            .with_timestamp(ts),
+                    ]),
+            ]);
+            let kl: ListOffsetsResponse = k.call(ApiKey::ListOffsets, 5, &lo).await?;
+            let bl: ListOffsetsResponse = b.call(ApiKey::ListOffsets, 5, &lo).await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] ListOffsets(p={pid},ts={ts}).error_code"),
+                &kl.topics[0].partitions[0].error_code,
+                &bl.topics[0].partitions[0].error_code,
+            )?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] ListOffsets(p={pid},ts={ts}).offset"),
+                &kl.topics[0].partitions[0].offset,
+                &bl.topics[0].partitions[0].offset,
+            )?;
+        } else if op < 78 {
+            // 4. Heartbeat (valid, stale gen, or unknown member).
+            let mode = rng.range(3);
+            let (kg, km, bg, bm) = match mode {
+                0 => (k_gen, k_member.clone(), b_gen, b_member.clone()),
+                1 => (k_gen + 7, k_member.clone(), b_gen + 7, b_member.clone()),
+                _ => (
+                    k_gen,
+                    StrBytes::from_static_str("ghost-m"),
+                    b_gen,
+                    StrBytes::from_static_str("ghost-m"),
+                ),
+            };
+            let kh: HeartbeatResponse = k
+                .call(
+                    ApiKey::Heartbeat,
+                    4,
+                    &HeartbeatRequest::default()
+                        .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+                        .with_generation_id(kg)
+                        .with_member_id(km),
+                )
+                .await?;
+            let bh: HeartbeatResponse = b
+                .call(
+                    ApiKey::Heartbeat,
+                    4,
+                    &HeartbeatRequest::default()
+                        .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+                        .with_generation_id(bg)
+                        .with_member_id(bm),
+                )
+                .await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] Heartbeat(mode={mode}).error_code"),
+                &kh.error_code,
+                &bh.error_code,
+            )?;
+        } else if op < 88 {
+            // 5. OffsetCommit (valid or stale gen) + OffsetFetch (null vs explicit).
+            let pid = rng.range(part_count as usize) as i32;
+            let off = rng.range(100) as i64;
+            let stale = rng.range(3) == 0;
+            let make_oc = |gen_id: i32, mid: StrBytes| {
+                OffsetCommitRequest::default()
+                    .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+                    .with_generation_id_or_member_epoch(gen_id)
+                    .with_member_id(mid)
+                    .with_topics(vec![
+                        OffsetCommitRequestTopic::default()
+                            .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                            .with_partitions(vec![
+                                OffsetCommitRequestPartition::default()
+                                    .with_partition_index(pid)
+                                    .with_committed_offset(off),
+                            ]),
+                    ])
+            };
+            let koc: OffsetCommitResponse = k
+                .call(
+                    ApiKey::OffsetCommit,
+                    8,
+                    &make_oc(if stale { k_gen + 5 } else { k_gen }, k_member.clone()),
+                )
+                .await?;
+            let boc: OffsetCommitResponse = b
+                .call(
+                    ApiKey::OffsetCommit,
+                    8,
+                    &make_oc(if stale { b_gen + 5 } else { b_gen }, b_member.clone()),
+                )
+                .await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] OffsetCommit(stale={stale}).error_code"),
+                &koc.topics[0].partitions[0].error_code,
+                &boc.topics[0].partitions[0].error_code,
+            )?;
+
+            let of_req = OffsetFetchRequest::default().with_groups(vec![
+                OffsetFetchRequestGroup::default()
+                    .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+                    .with_topics(Some(vec![
+                        OffsetFetchRequestTopics::default()
+                            .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                            .with_partition_indexes(vec![pid]),
+                    ])),
+            ]);
+            let kof: OffsetFetchResponse = k.call(ApiKey::OffsetFetch, 8, &of_req).await?;
+            let bof: OffsetFetchResponse = b.call(ApiKey::OffsetFetch, 8, &of_req).await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] OffsetFetch(p={pid}).committed_offset"),
+                &kof.groups[0].topics[0].partitions[0].committed_offset,
+                &bof.groups[0].topics[0].partitions[0].committed_offset,
+            )?;
+        } else if op < 95 {
+            // 6. IncrementalAlterConfigs (SET or DELETE retention.ms).
+            let is_del = rng.range(2) == 0;
+            let val = format!("{}", 60_000 + rng.range(3_600_000));
+            let iac = IncrementalAlterConfigsRequest::default().with_resources(vec![
+                AlterConfigsResource::default()
+                    .with_resource_type(2)
+                    .with_resource_name(StrBytes::from_string(base_topic.to_string()))
+                    .with_configs(vec![
+                        AlterableConfig::default()
+                            .with_name(StrBytes::from_static_str("retention.ms"))
+                            .with_config_operation(if is_del { 1 } else { 0 })
+                            .with_value(if is_del {
+                                None
+                            } else {
+                                Some(StrBytes::from_string(val))
+                            }),
+                    ]),
+            ]);
+            let ki: IncrementalAlterConfigsResponse =
+                k.call(ApiKey::IncrementalAlterConfigs, 1, &iac).await?;
+            let bi: IncrementalAlterConfigsResponse =
+                b.call(ApiKey::IncrementalAlterConfigs, 1, &iac).await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] IncrementalAlterConfigs(del={is_del}).error_code"),
+                &ki.responses[0].error_code,
+                &bi.responses[0].error_code,
+            )?;
+        } else if part_count < 6 {
+            // 7. CreatePartitions (+1 partition expansion).
+            let new_count = part_count + 1;
+            let cp = CreatePartitionsRequest::default()
+                .with_timeout_ms(2000)
+                .with_topics(vec![
+                    CreatePartitionsTopic::default()
+                        .with_name(TopicName(StrBytes::from_string(base_topic.to_string())))
+                        .with_count(new_count)
+                        .with_assignments(None),
+                ]);
+            let kcp: CreatePartitionsResponse = k.call(ApiKey::CreatePartitions, 3, &cp).await?;
+            let bcp: CreatePartitionsResponse = b.call(ApiKey::CreatePartitions, 3, &cp).await?;
+            assert_eq_diff(
+                &format!("fuzz[{step}] CreatePartitions({new_count}).error_code"),
+                &kcp.results[0].error_code,
+                &bcp.results[0].error_code,
+            )?;
+            if kcp.results[0].error_code == 0 {
+                part_count = new_count;
+                hwm.push(0);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    println!(
+        "[PASS FUZZ] {fuzz_steps} randomized stateful steps (seed={seed}, final_partitions={part_count}, hwm={hwm:?})"
     );
     Ok(())
 }
