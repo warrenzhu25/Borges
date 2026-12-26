@@ -572,6 +572,7 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                             object_key: obj_key.clone(),
                             byte_offset: 0,
                             byte_len: 32,
+                            max_timestamp_ms: 0,
                         },
                         producer_updates: vec![(
                             100 + i64::from(p),
@@ -691,6 +692,7 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                                 object_key: format!("streamsets/zombie-{rec_id}.bst"),
                                 byte_offset: 0,
                                 byte_len: 16,
+                                max_timestamp_ms: 0,
                             },
                             producer_updates: vec![],
                         }],
@@ -819,6 +821,7 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
                                     object_key: key.clone(),
                                     byte_offset: 0,
                                     byte_len: 16,
+                                    max_timestamp_ms: 0,
                                 },
                                 producer_updates: vec![],
                             }],
@@ -1022,6 +1025,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
                 object_key: "streamsets/seg-0.bst".to_string(),
                 byte_offset: 0,
                 byte_len: 64,
+                max_timestamp_ms: 0,
             });
         meta.partitions.get_mut(&p0_key).unwrap().next_offset = 2;
 
@@ -1099,6 +1103,7 @@ fn layer3a_ordered_history_oracle_negative_counterexample_self_tests() {
             object_key: "streamsets/seg-1.bst".to_string(),
             byte_offset: 0,
             byte_len: 32,
+            max_timestamp_ms: 0,
         });
     meta.partitions.get_mut(&p0_key).unwrap().next_offset = 4;
     let mut obj1 = BTreeMap::new();

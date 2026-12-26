@@ -131,6 +131,7 @@ fn apply_commit_with_defect(
             object_key: prop.object_key.clone(),
             byte_offset: 0,
             byte_len: 16,
+            max_timestamp_ms: 0,
         },
         producer_updates: vec![(
             1,
@@ -588,6 +589,7 @@ fn run_shared_streamset_gc_bmc(
                     object_key: shared_key.clone(),
                     byte_offset: 0,
                     byte_len: 10,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             },
@@ -601,6 +603,7 @@ fn run_shared_streamset_gc_bmc(
                     object_key: shared_key.clone(),
                     byte_offset: 10,
                     byte_len: 10,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             },
@@ -719,6 +722,7 @@ fn run_shared_streamset_gc_bmc(
                         object_key: shared_key.clone(),
                         byte_offset: 0,
                         byte_len: 10,
+                        max_timestamp_ms: 0,
                     },
                     producer_updates: vec![],
                 }],
@@ -904,6 +908,7 @@ async fn meta_state_replica_determinism_and_redb_restart_equivalence() {
                     object_key: "streamsets/det-1.bst".into(),
                     byte_offset: 0,
                     byte_len: 50,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![(
                     42,
@@ -1089,6 +1094,7 @@ async fn controller_s3_backup_and_full_wipe_restore_preserves_state_digest() {
                         object_key: "streamsets/aa/seg-dr.bst".into(),
                         byte_offset: 0,
                         byte_len: 512,
+                        max_timestamp_ms: 0,
                     },
                     producer_updates: vec![(
                         55,
@@ -1178,6 +1184,7 @@ fn raft_meta_deep_review_invariants_and_fencing() {
                     object_key: "streamsets/00/seg-1.bst".into(),
                     byte_offset: 0,
                     byte_len: 100,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             },
@@ -1191,6 +1198,7 @@ fn raft_meta_deep_review_invariants_and_fencing() {
                     object_key: "streamsets/00/seg-2.bst".into(),
                     byte_offset: 0,
                     byte_len: 100,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             },
@@ -1220,6 +1228,7 @@ fn raft_meta_deep_review_invariants_and_fencing() {
                     object_key: "streamsets/01/seg-1.bst".into(),
                     byte_offset: 0,
                     byte_len: 50,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![(
                     7,
@@ -1246,6 +1255,7 @@ fn raft_meta_deep_review_invariants_and_fencing() {
                     object_key: "streamsets/02/seg-2.bst".into(),
                     byte_offset: 0,
                     byte_len: 50,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![(
                     7,
@@ -1316,6 +1326,7 @@ fn raft_meta_deep_review_invariants_and_fencing() {
                     object_key: "streamsets/01/seg-1.bst".into(),
                     byte_offset: 0,
                     byte_len: 50,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             }],
@@ -1358,5 +1369,81 @@ fn raft_meta_deep_review_invariants_and_fencing() {
         s.consumer_offsets
             .get(&MetaStateData::offset_key("g1", "other", 0)),
         Some(&3)
+    );
+}
+
+#[test]
+fn p0_3_commit_streamset_populates_max_timestamp_and_retention_expires() {
+    let mut s = MetaStateData::default();
+    s.apply(MetaCommand::RegisterBroker(BrokerInfo {
+        broker_id: 1,
+        advertised_host: "127.0.0.1".into(),
+        advertised_port: 9092,
+        raft_addr: String::new(),
+        incarnation_id: 1,
+        alive: true,
+    }));
+    s.apply(MetaCommand::CreateTopic {
+        topic: "ret-ts".into(),
+        num_partitions: 1,
+    });
+    s.apply(MetaCommand::AlterTopicConfig {
+        topic: "ret-ts".into(),
+        config: crate::meta::TopicConfig {
+            retention_ms: 10_000,
+            retention_bytes: -1,
+            max_message_bytes: 1_048_576,
+            cleanup_policy: "delete".into(),
+        },
+    });
+    assert!(matches!(
+        s.apply(MetaCommand::CommitStreamset {
+            commit_id: Some("ts-1".into()),
+            commits: vec![RaftSegmentCommit {
+                topic: "ret-ts".into(),
+                partition: 0,
+                expected_epoch: 1,
+                entry: SegmentEntry {
+                    base_offset: 0,
+                    next_offset: 5,
+                    object_key: "streamsets/01/seg-old.bst".into(),
+                    byte_offset: 0,
+                    byte_len: 100,
+                    max_timestamp_ms: 100_000,
+                },
+                producer_updates: vec![],
+            }],
+        }),
+        MetaResponse::CommitResult(Ok(()))
+    ));
+    let pk = MetaStateData::part_key("ret-ts", 0);
+    assert_eq!(
+        s.partitions[&pk].segment_max_timestamps.get(&0),
+        Some(&100_000)
+    );
+
+    // At now=105_000 (cutoff=95_000 < 100_000): segment must NOT expire yet.
+    assert!(matches!(
+        s.apply(MetaCommand::EnforceRetention {
+            now_ms: 105_000,
+            delete_after_ms: 200_000,
+        }),
+        MetaResponse::StreamsetId(0)
+    ));
+    assert_eq!(s.partitions[&pk].segments.len(), 1);
+
+    // At now=115_000 (cutoff=105_000 >= 100_000): segment MUST expire and schedule GC!
+    assert!(matches!(
+        s.apply(MetaCommand::EnforceRetention {
+            now_ms: 115_000,
+            delete_after_ms: 200_000,
+        }),
+        MetaResponse::StreamsetId(1)
+    ));
+    assert!(s.partitions[&pk].segments.is_empty());
+    assert_eq!(s.partitions[&pk].log_start_offset, 5);
+    assert!(
+        s.pending_gc_objects
+            .contains_key("streamsets/01/seg-old.bst")
     );
 }

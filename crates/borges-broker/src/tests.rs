@@ -321,6 +321,7 @@ async fn stateless_broker_takeover_without_data_migration() -> Result<()> {
             object_key: "streamsets/stale.bst".into(),
             byte_offset: 0,
             byte_len: 10,
+            max_timestamp_ms: 0,
         },
         producer_updates: vec![],
     }]);

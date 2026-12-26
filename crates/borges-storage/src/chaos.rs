@@ -372,6 +372,7 @@ mod tests {
                 object_key: "streamsets/zombie.bst".into(),
                 byte_offset: 0,
                 byte_len: 512,
+                max_timestamp_ms: 0,
             },
             producer_updates: vec![],
         }]);

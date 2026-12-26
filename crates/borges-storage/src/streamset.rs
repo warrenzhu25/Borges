@@ -437,6 +437,30 @@ fn next_local_streamset_key() -> String {
     format!("streamsets/{shard:02x}/seg-{proc_id:016x}-{seq:016x}-{ts:032x}.bst")
 }
 
+/// Extracts the maximum Kafka v2 RecordBatch `maxTimestamp` (bytes 35..43) across all
+/// concatenated RecordBatches in `payload`. Returns `0` if `payload` is not a valid v2 batch.
+fn extract_max_timestamp_ms(payload: &[u8]) -> i64 {
+    let mut pos = 0usize;
+    let mut max_ts = 0i64;
+    while pos + 61 <= payload.len() {
+        let batch_len = i32::from_be_bytes(payload[pos + 8..pos + 12].try_into().unwrap());
+        if batch_len < 49 {
+            break;
+        }
+        let frame_len = 12usize.saturating_add(batch_len as usize);
+        if pos.saturating_add(frame_len) > payload.len() {
+            break;
+        }
+        let magic = payload[pos + 16];
+        if magic == 2 {
+            let ts = i64::from_be_bytes(payload[pos + 35..pos + 43].try_into().unwrap());
+            max_ts = max_ts.max(ts);
+        }
+        pos += frame_len;
+    }
+    max_ts
+}
+
 /// Groups pending batches by `(topic, partition, lease_epoch)` and contiguous offset runs
 /// so each segment preserves exact lease fencing and offset contiguity inside the immutable
 /// Streamset object, writes ONE zero-copy object to `ObjectStore`, and commits all segment
@@ -494,7 +518,9 @@ async fn flush_batches(
             let next_offset = run.last().unwrap().next_offset;
             let byte_offset = cursor_bytes;
             let mut producer_updates = Vec::new();
+            let mut max_ts_ms = 0i64;
             for b in run {
+                max_ts_ms = max_ts_ms.max(extract_max_timestamp_ms(&b.payload));
                 cursor_bytes += b.payload.len() as u64;
                 chunks.push(b.payload);
                 if let Some(pu) = b.producer_update {
@@ -507,6 +533,11 @@ async fn flush_batches(
                     acks.push(tx);
                 }
             }
+            if max_ts_ms <= 0 {
+                max_ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+            }
             let byte_len = cursor_bytes - byte_offset;
             commits.push(SegmentCommit {
                 topic: topic.clone(),
@@ -518,6 +549,7 @@ async fn flush_batches(
                     object_key: object_key.clone(),
                     byte_offset,
                     byte_len,
+                    max_timestamp_ms: max_ts_ms,
                 },
                 producer_updates,
             });
@@ -983,6 +1015,7 @@ mod tests {
                 object_key: live_key.into(),
                 byte_offset: 0,
                 byte_len: 4,
+                max_timestamp_ms: 0,
             },
             producer_updates: vec![],
         }])

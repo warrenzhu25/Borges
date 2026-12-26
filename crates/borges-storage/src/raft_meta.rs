@@ -678,6 +678,10 @@ impl MetaStateData {
                     // actively referenced, it must not remain scheduled for GC.
                     self.pending_gc_objects.remove(&c.entry.object_key);
                     meta.next_offset = meta.next_offset.max(c.entry.next_offset);
+                    if c.entry.max_timestamp_ms > 0 {
+                        meta.segment_max_timestamps
+                            .insert(c.entry.base_offset, c.entry.max_timestamp_ms);
+                    }
                     meta.segments.push(c.entry);
                     meta.segments.sort_by_key(|s| s.base_offset);
                     for (pid, pstate) in c.producer_updates {
@@ -1417,6 +1421,7 @@ mod in_mem_raft {
                         object_key: "streamsets/000001.sst".into(),
                         byte_offset: 0,
                         byte_len: 4096,
+                        max_timestamp_ms: 0,
                     },
                     producer_updates: vec![],
                 }])
@@ -1435,6 +1440,7 @@ mod in_mem_raft {
                     object_key: "streamsets/000002.sst".into(),
                     byte_offset: 0,
                     byte_len: 1024,
+                    max_timestamp_ms: 0,
                 },
                 producer_updates: vec![],
             }]);
@@ -1520,6 +1526,7 @@ mod in_mem_raft {
                             object_key: key,
                             byte_offset: 0,
                             byte_len: 80,
+                            max_timestamp_ms: 0,
                         },
                         producer_updates: vec![],
                     }],
@@ -1573,6 +1580,7 @@ mod in_mem_raft {
                         object_key: "streamsets/pid-cap.bst".into(),
                         byte_offset: 0,
                         byte_len: 10,
+                        max_timestamp_ms: 0,
                     },
                     producer_updates: updates,
                 }],

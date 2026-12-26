@@ -853,6 +853,7 @@ async fn run_adversarial_suite() -> Result<()> {
                             object_key: format!("streamsets/seg-{i:016x}.bst"),
                             byte_offset: 0,
                             byte_len: 1024,
+                            max_timestamp_ms: 0,
                         },
                         producer_updates: vec![],
                     }])?;

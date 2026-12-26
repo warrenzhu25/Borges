@@ -32,6 +32,9 @@ pub struct SegmentEntry {
     pub object_key: String,
     pub byte_offset: u64,
     pub byte_len: u64,
+    /// Maximum Kafka record timestamp (ms since epoch) in this segment; used by `retention.ms`.
+    #[serde(default)]
+    pub max_timestamp_ms: i64,
 }
 
 /// Persisted per-producer sequence state for Kafka idempotent producer deduplication
