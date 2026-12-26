@@ -62,7 +62,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Default maximum Kafka request frame size (64 MiB) to guard against length-prefix OOM.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -140,7 +140,14 @@ impl BorgesBroker {
         );
         let conn_sem = Arc::new(Semaphore::new(self.max_connections));
         loop {
-            let (socket, peer) = listener.accept().await?;
+            let (socket, peer) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!(error = %e, "transient TCP accept error; backing off briefly");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                 debug!(%peer, max = self.max_connections, "rejecting connection: max_connections reached");
                 drop(socket);
@@ -158,8 +165,13 @@ impl BorgesBroker {
             tokio::spawn(async move {
                 let _permit = permit;
                 let res = if let Some(acceptor) = tls_acceptor {
-                    match acceptor.accept(socket).await {
-                        Ok(tls_stream) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        acceptor.accept(socket),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tls_stream)) => {
                             handle_connection(
                                 tls_stream,
                                 config,
@@ -172,7 +184,8 @@ impl BorgesBroker {
                             )
                             .await
                         }
-                        Err(e) => Err(anyhow::anyhow!("TLS handshake failed: {e}")),
+                        Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake failed: {e}")),
+                        Err(_) => Err(anyhow::anyhow!("TLS handshake timed out after 10s")),
                     }
                 } else {
                     handle_connection(
@@ -229,9 +242,15 @@ where
     let mut authenticated = sasl_auth.is_none();
     let mut is_admin = sasl_auth.is_none();
 
+    const PRE_AUTH_MAX_FRAME_BYTES: usize = 512 * 1024;
     loop {
+        let frame_limit = if authenticated {
+            max_request_bytes
+        } else {
+            max_request_bytes.min(PRE_AUTH_MAX_FRAME_BYTES)
+        };
         while in_flight.len() < MAX_IN_FLIGHT
-            && let Some(mut frame) = try_split_frame_bounded(&mut read_buf, max_request_bytes)?
+            && let Some(mut frame) = try_split_frame_bounded(&mut read_buf, frame_limit)?
         {
             let (api_key, header) = decode_request_header(&mut frame)?;
             if !authenticated {
@@ -407,6 +426,17 @@ async fn dispatch_request_owned(
     res
 }
 
+/// Validates a Kafka topic name (`[a-zA-Z0-9._-]{1,249}`, excluding `.` and `..`).
+fn is_valid_topic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 249
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Checks whether this broker is currently the valid leased leader for `(topic, partition)`.
 fn is_partition_leader(cluster: Option<&dyn ClusterMeta>, topic: &str, pid: i32) -> bool {
     let Some(c) = cluster else {
@@ -416,7 +446,7 @@ fn is_partition_leader(cluster: Option<&dyn ClusterMeta>, topic: &str, pid: i32)
         return false;
     }
     let meta = c.partition_meta(topic, pid);
-    meta.leader_id.is_none() || meta.leader_id == Some(c.broker_id())
+    meta.leader_id == Some(c.broker_id())
 }
 
 /// Maps internal storage/protocol Produce errors to standard Kafka protocol error codes.
@@ -731,7 +761,16 @@ async fn dispatch_request(
                 let part_count = match existing_topics.get(&name).copied() {
                     Some(c) => c,
                     None if name == "__consumer_offsets" => 1,
-                    None if req.allow_auto_topic_creation && cluster.is_none() => {
+                    None if !is_valid_topic_name(&name) => {
+                        topic_resps.push(
+                            MetadataResponseTopic::default()
+                                .with_error_code(17) // INVALID_TOPIC_EXCEPTION
+                                .with_name(Some(TopicName(StrBytes::from_string(name))))
+                                .with_is_internal(is_internal),
+                        );
+                        continue;
+                    }
+                    None if req.allow_auto_topic_creation && cluster.is_none() && is_admin => {
                         let _ = storage.get_or_create_partition(&name, 0).await;
                         1
                     }
@@ -802,12 +841,29 @@ async fn dispatch_request(
                     );
                     continue;
                 }
-                let num_parts = if t.num_partitions > 0 {
-                    t.num_partitions
-                } else {
+                if !is_valid_topic_name(&name) {
+                    results.push(
+                        CreatableTopicResult::default()
+                            .with_name(TopicName(StrBytes::from_string(name)))
+                            .with_error_code(17), // INVALID_TOPIC_EXCEPTION
+                    );
+                    continue;
+                }
+                let num_parts = if t.num_partitions == -1 {
                     1
+                } else if t.num_partitions <= 0 || t.num_partitions > 10_000 {
+                    results.push(
+                        CreatableTopicResult::default()
+                            .with_name(TopicName(StrBytes::from_string(name)))
+                            .with_error_code(37), // INVALID_PARTITIONS
+                    );
+                    continue;
+                } else {
+                    t.num_partitions
                 };
-                storage.create_topic(name.clone(), num_parts).await;
+                if !req.validate_only {
+                    storage.create_topic(name.clone(), num_parts).await;
+                }
                 results.push(
                     CreatableTopicResult::default()
                         .with_name(TopicName(StrBytes::from_string(name)))
@@ -1009,10 +1065,11 @@ async fn dispatch_request(
                                         .with_error_code(0)
                                         .with_base_offset(res.base_offset),
                                     Err(e) => {
-                                        error!(topic = %tname, partition = pid, error = %e, "produce failed");
+                                        let code = produce_error_code(&e);
+                                        error!(topic = %tname, partition = pid, code, error = %e, "produce failed");
                                         PartitionProduceResponse::default()
                                             .with_index(pid)
-                                            .with_error_code(-1)
+                                            .with_error_code(code)
                                     }
                                 },
                                 None => PartitionProduceResponse::default()
@@ -1032,9 +1089,10 @@ async fn dispatch_request(
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::Fetch => {
+            const MAX_SERVER_FETCH_BYTES: usize = 64 * 1024 * 1024;
             let req = FetchRequest::decode(body, api_version)?;
             let max_bytes = if req.max_bytes > 0 {
-                req.max_bytes as usize
+                (req.max_bytes as usize).min(MAX_SERVER_FETCH_BYTES)
             } else {
                 1024 * 1024
             };
@@ -1061,12 +1119,17 @@ async fn dispatch_request(
                     match storage.get_or_create_partition(&topic_name, pid).await {
                         Some(handle) => {
                             let cur_hwm = handle.high_watermark();
-                            if part.fetch_offset > cur_hwm {
+                            let log_start = storage
+                                .meta_store()
+                                .and_then(|m| m.get_partition_meta(&topic_name, pid).ok())
+                                .map_or(0, |pm| pm.log_start_offset);
+                            if part.fetch_offset > cur_hwm || part.fetch_offset < log_start {
                                 FetchPartitionData::default()
                                     .with_partition_index(pid)
                                     .with_error_code(1) // OFFSET_OUT_OF_RANGE
                                     .with_high_watermark(cur_hwm)
                                     .with_last_stable_offset(cur_hwm)
+                                    .with_log_start_offset(log_start)
                             } else {
                                 // Race-free long-poll via watch::Receiver: only park when caught up.
                                 if want_long_poll && part.fetch_offset == cur_hwm {
@@ -1090,11 +1153,15 @@ async fn dispatch_request(
                                             .with_error_code(0)
                                             .with_high_watermark(res.high_watermark)
                                             .with_last_stable_offset(res.high_watermark)
+                                            .with_log_start_offset(log_start)
                                             .with_records(Some(res.records))
                                     }
-                                    Err(_) => FetchPartitionData::default()
-                                        .with_partition_index(pid)
-                                        .with_error_code(-1),
+                                    Err(e) => {
+                                        warn!(topic = %topic_name, partition = pid, error = %e, "fetch failed");
+                                        FetchPartitionData::default()
+                                            .with_partition_index(pid)
+                                            .with_error_code(-1)
+                                    }
                                 }
                             }
                         }
@@ -1257,14 +1324,24 @@ async fn dispatch_request(
                 let mut part_resps = Vec::with_capacity(topic.partitions.len());
                 for part in topic.partitions {
                     let pid = part.partition_index;
-                    let offset = match storage.get_or_create_partition(&topic_name, pid).await {
-                        Some(handle) => handle.list_offsets(part.timestamp).await.unwrap_or(0),
-                        None => 0,
+                    let (error_code, offset) = if !is_partition_leader(cluster, &topic_name, pid) {
+                        (6, -1) // NOT_LEADER_OR_FOLLOWER
+                    } else {
+                        match storage.get_or_create_partition(&topic_name, pid).await {
+                            Some(handle) => match handle.list_offsets(part.timestamp).await {
+                                Ok(off) => (0, off),
+                                Err(e) => {
+                                    warn!(topic = %topic_name, partition = pid, error = %e, "list_offsets failed");
+                                    (-1, -1)
+                                }
+                            },
+                            None => (3, -1), // UNKNOWN_TOPIC_OR_PARTITION
+                        }
                     };
                     part_resps.push(
                         ListOffsetsPartitionResponse::default()
                             .with_partition_index(pid)
-                            .with_error_code(0)
+                            .with_error_code(error_code)
                             .with_offset(offset),
                     );
                 }
@@ -1505,17 +1582,22 @@ async fn dispatch_request(
                         let tname = t.name.to_string();
                         let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
                         for pid in t.partition_indexes {
-                            let committed = storage
+                            let (committed, err_code) = match storage
                                 .fetch_consumer_offset(&gid, &tname, pid)
                                 .await
-                                .ok()
-                                .flatten()
-                                .unwrap_or(-1);
+                            {
+                                Ok(Some(off)) => (off, 0),
+                                Ok(None) => (-1, 0),
+                                Err(e) => {
+                                    warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
+                                    (-1, -1)
+                                }
+                            };
                             parts_out.push(
                                 OffsetFetchResponsePartitions::default()
                                     .with_partition_index(pid)
                                     .with_committed_offset(committed)
-                                    .with_error_code(0),
+                                    .with_error_code(err_code),
                             );
                         }
                         topics_out.push(
@@ -1544,17 +1626,22 @@ async fn dispatch_request(
                     let tname = t.name.to_string();
                     let mut parts_out = Vec::with_capacity(t.partition_indexes.len());
                     for pid in t.partition_indexes {
-                        let committed = storage
+                        let (committed, err_code) = match storage
                             .fetch_consumer_offset(&gid, &tname, pid)
                             .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or(-1);
+                        {
+                            Ok(Some(off)) => (off, 0),
+                            Ok(None) => (-1, 0),
+                            Err(e) => {
+                                warn!(group = %gid, topic = %tname, partition = pid, error = %e, "offset fetch failed");
+                                (-1, -1)
+                            }
+                        };
                         parts_out.push(
                             OffsetFetchResponsePartition::default()
                                 .with_partition_index(pid)
                                 .with_committed_offset(committed)
-                                .with_error_code(0),
+                                .with_error_code(err_code),
                         );
                     }
                     topics_out.push(
@@ -1707,29 +1794,59 @@ async fn dispatch_request(
                     continue;
                 }
                 let mut code: i16 = 0;
-                if r.resource_type == 2 && !r.configs.is_empty() {
+                if r.resource_type != 2 {
+                    // Honest config API: reject unsupported non-topic resource types.
+                    code = 40; // INVALID_CONFIG
+                } else if !r.configs.is_empty() {
                     let tname = r.resource_name.to_string();
-                    let mut cfg = storage
-                        .meta_store()
-                        .and_then(|m| m.get_topic_config(&tname).ok())
-                        .unwrap_or_default();
+                    let mut cfg = match storage.meta_store() {
+                        Some(meta) => match meta.get_topic_config(&tname) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                responses.push(
+                                    AlterConfigsResourceResponse::default()
+                                        .with_error_code(-1)
+                                        .with_resource_type(r.resource_type)
+                                        .with_resource_name(r.resource_name),
+                                );
+                                continue;
+                            }
+                        },
+                        None => borges_storage::TopicConfig::default(),
+                    };
+                    let defaults = borges_storage::TopicConfig::default();
                     for entry in &r.configs {
                         let key = entry.name.as_str();
+                        let op = entry.config_operation; // 0=SET, 1=DELETE, 2=APPEND, 3=SUBTRACT
+                        if op != 0 && op != 1 {
+                            code = 40; // INVALID_CONFIG
+                            continue;
+                        }
                         let val = entry.value.as_ref().map(|v| v.as_str()).unwrap_or("");
-                        match key {
-                            "retention.ms" => match val.parse::<i64>() {
+                        match (key, op) {
+                            ("retention.ms", 1) => cfg.retention_ms = defaults.retention_ms,
+                            ("retention.bytes", 1) => {
+                                cfg.retention_bytes = defaults.retention_bytes
+                            }
+                            ("max.message.bytes", 1) => {
+                                cfg.max_message_bytes = defaults.max_message_bytes
+                            }
+                            ("cleanup.policy", 1) => {
+                                cfg.cleanup_policy = defaults.cleanup_policy.clone()
+                            }
+                            ("retention.ms", 0) => match val.parse::<i64>() {
                                 Ok(v) => cfg.retention_ms = v,
                                 Err(_) => code = 40, // INVALID_CONFIG
                             },
-                            "retention.bytes" => match val.parse::<i64>() {
+                            ("retention.bytes", 0) => match val.parse::<i64>() {
                                 Ok(v) => cfg.retention_bytes = v,
                                 Err(_) => code = 40,
                             },
-                            "max.message.bytes" => match val.parse::<i64>() {
+                            ("max.message.bytes", 0) => match val.parse::<i64>() {
                                 Ok(v) => cfg.max_message_bytes = v,
                                 Err(_) => code = 40,
                             },
-                            "cleanup.policy" => {
+                            ("cleanup.policy", 0) => {
                                 cfg.cleanup_policy = val.to_string();
                             }
                             _ => {

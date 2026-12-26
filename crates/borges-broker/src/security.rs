@@ -37,21 +37,40 @@ impl SaslPlainAuth {
         }
     }
 
-    /// Loads `user:password` pairs from a mounted secret file (one per line or comma-separated;
+    /// Loads `user:password` pairs from a mounted secret file (one per line;
     /// blank lines and `#` comments are ignored), avoiding CLI argv secret exposure in `ps`.
+    /// Parses line-by-line so passwords containing commas are preserved intact.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         let raw = std::fs::read_to_string(p)
             .with_context(|| format!("reading SASL users file {}", p.display()))?;
-        let mut entries = Vec::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+        let mut map = HashMap::new();
+        for (line_idx, line) in raw.lines().enumerate() {
+            let trimmed_start = line.trim_start();
+            if trimmed_start.trim().is_empty() || trimmed_start.starts_with('#') {
                 continue;
             }
-            entries.push(trimmed);
+            let Some((user_raw, pass)) = line.split_once(':') else {
+                anyhow::bail!(
+                    "invalid SASL users file entry at line {} (expected user:password)",
+                    line_idx + 1
+                );
+            };
+            let user = user_raw.trim();
+            if user.is_empty() || pass.is_empty() {
+                anyhow::bail!(
+                    "empty username or password in SASL users file at line {}",
+                    line_idx + 1
+                );
+            }
+            if map.insert(user.to_string(), pass.to_string()).is_some() {
+                anyhow::bail!("duplicate username '{user}' in SASL users file");
+            }
         }
-        Self::parse_users(&entries.join(","))
+        if map.is_empty() {
+            anyhow::bail!("SASL users file must contain at least one user:password line");
+        }
+        Ok(Self::new(map))
     }
 
     /// Configures an explicit comma-separated allowlist of admin usernames (`--sasl-admins`).
@@ -80,9 +99,17 @@ impl SaslPlainAuth {
     /// Parses comma-separated `user:pass,user2:pass2` entries into a `SaslPlainAuth`.
     pub fn parse_users(spec: &str) -> Result<Self> {
         let mut map = HashMap::new();
-        for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for (idx, entry) in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
             let Some((user, pass)) = entry.split_once(':') else {
-                anyhow::bail!("invalid --sasl-users entry '{entry}' (expected user:password)");
+                anyhow::bail!(
+                    "invalid --sasl-users entry #{} (expected user:password)",
+                    idx + 1
+                );
             };
             if user.is_empty() || pass.is_empty() {
                 anyhow::bail!("empty username or password in --sasl-users");
@@ -99,10 +126,13 @@ impl SaslPlainAuth {
     /// Returns `Some(username)` on valid credentials, `None` otherwise.
     pub fn verify_plain(&self, auth_bytes: &[u8]) -> Option<String> {
         let mut parts = auth_bytes.split(|&b| b == 0);
-        let _authzid = parts.next()?;
+        let authzid = std::str::from_utf8(parts.next()?).ok()?;
         let authcid = std::str::from_utf8(parts.next()?).ok()?;
         let passwd = parts.next()?;
         if parts.next().is_some() {
+            return None;
+        }
+        if !authzid.is_empty() && authzid != authcid {
             return None;
         }
         let expected = self.users.get(authcid)?.as_bytes();
