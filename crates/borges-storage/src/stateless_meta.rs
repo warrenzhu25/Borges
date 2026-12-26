@@ -15,6 +15,12 @@ use crate::raft_meta::{BrokerInfo, MetaCommand, MetaResponse, MetaStateData, Raf
 use crate::raft_persistent::ClusterMeta;
 use crate::raft_rpc::{RaftMtlsConfig, RaftRpcReq, RaftRpcResp, RpcConnPool};
 
+#[derive(Debug, Clone, Copy)]
+struct LeaseState {
+    draining: bool,
+    until: Instant,
+}
+
 /// Pure stateless Data Broker `ClusterMeta` client that talks to a fixed 3-node Raft
 /// Metadata Controller over authenticated TCP without running Raft or holding any
 /// local `redb` state. Supports instant elastic scale-out (`RegisterBroker` +
@@ -27,7 +33,7 @@ pub struct StatelessClusterMetaStore {
     leader_idx: Arc<AtomicUsize>,
     auth_token: String,
     cache: Arc<RwLock<MetaStateData>>,
-    local_lease_until: Arc<RwLock<Instant>>,
+    lease: Arc<RwLock<LeaseState>>,
     local_lease_ttl: Duration,
     pool: RpcConnPool,
 }
@@ -50,7 +56,10 @@ impl StatelessClusterMetaStore {
             leader_idx: Arc::new(AtomicUsize::new(0)),
             auth_token,
             cache: Arc::new(RwLock::new(MetaStateData::default())),
-            local_lease_until: Arc::new(RwLock::new(Instant::now())),
+            lease: Arc::new(RwLock::new(LeaseState {
+                draining: false,
+                until: Instant::now(),
+            })),
             local_lease_ttl,
             pool: RpcConnPool::default(),
         })
@@ -124,7 +133,11 @@ impl StatelessClusterMetaStore {
             };
             match self.rpc_call(addr, &req, Duration::from_secs(3)).await {
                 Ok(RaftRpcResp::State(Ok(state))) => {
-                    *self.cache.write().unwrap() = state;
+                    let mut cur = self.cache.write().unwrap();
+                    // Guard against stale follower or out-of-order refresh rolling back cache.
+                    if state.last_applied >= cur.last_applied {
+                        *cur = state;
+                    }
                     return Ok(());
                 }
                 Ok(RaftRpcResp::State(Err(e))) => {
@@ -164,6 +177,7 @@ impl StatelessClusterMetaStore {
         advertised_port: i32,
         rebalance_on_join: bool,
     ) -> Result<()> {
+        let t_send = Instant::now();
         self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
             broker_id: self.broker_id,
             incarnation_id: self.incarnation_id,
@@ -177,15 +191,22 @@ impl StatelessClusterMetaStore {
             let _ = self.write_async(MetaCommand::RebalancePartitions).await?;
         }
         self.refresh_state_async().await?;
-        *self.local_lease_until.write().unwrap() = Instant::now() + self.local_lease_ttl;
+        {
+            let mut g = self.lease.write().unwrap();
+            if !g.draining {
+                g.until = g.until.max(t_send + self.local_lease_ttl);
+            }
+        }
         Ok(())
     }
 
-    /// Marks this stateless broker as draining immediately so `/readyz` returns `503`
-    /// and new `Produce` requests are rejected with retriable `NOT_LEADER_OR_FOLLOWER`
-    /// BEFORE flushing pending Streamsets and invoking `DrainBroker`.
+    /// Marks this stateless broker as draining immediately and irreversibly so `/readyz`
+    /// returns `503`, new `Produce` requests are rejected with retriable `NOT_LEADER_OR_FOLLOWER`,
+    /// and any in-flight or periodic heartbeat can NEVER reactivate the lease.
     pub fn begin_drain(&self) {
-        *self.local_lease_until.write().unwrap() = Instant::now();
+        let mut g = self.lease.write().unwrap();
+        g.draining = true;
+        g.until = Instant::now();
     }
 
     /// Gracefully drains this stateless broker on shutdown, immediately handing off
@@ -203,11 +224,13 @@ impl StatelessClusterMetaStore {
     /// Sends a linearizable heartbeat to the Raft leader (renewing the local lease
     /// anchored at send time) and refreshes the in-memory metadata cache.
     pub async fn send_heartbeat_once(&self) -> Result<()> {
-        let t_send = Instant::now();
+        if self.lease.read().unwrap().draining {
+            return Ok(());
+        }
         let n = self.controllers.len();
         let start = self.leader_idx.load(Ordering::Relaxed) % n;
         let mut last_err = anyhow::anyhow!("no Raft leader for stateless heartbeat");
-        let mut renewed = false;
+        let mut renewed_at: Option<Instant> = None;
         for offset in 0..n {
             let idx = (start + offset) % n;
             let addr = &self.controllers[idx];
@@ -216,10 +239,11 @@ impl StatelessClusterMetaStore {
                 broker_id: self.broker_id,
                 incarnation_id: self.incarnation_id,
             };
+            let t_send = Instant::now();
             match self.rpc_call(addr, &req, Duration::from_secs(2)).await {
                 Ok(RaftRpcResp::Heartbeat(Ok(()))) => {
                     self.leader_idx.store(idx, Ordering::Relaxed);
-                    renewed = true;
+                    renewed_at = Some(t_send);
                     break;
                 }
                 Ok(RaftRpcResp::Heartbeat(Err(e))) => {
@@ -236,21 +260,32 @@ impl StatelessClusterMetaStore {
                 }
             }
         }
-        if !renewed {
+        let Some(t_send) = renewed_at else {
             return Err(last_err);
+        };
+        {
+            let mut g = self.lease.write().unwrap();
+            if g.draining {
+                return Ok(());
+            }
+            g.until = g.until.max(t_send + self.local_lease_ttl);
         }
-        *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
         let _ = self.refresh_state_async().await;
         Ok(())
     }
 
     /// Spawns background heartbeat + metadata-cache sync loop (every 500ms).
+    /// Exits cleanly once `begin_drain()` is invoked.
     pub fn spawn_background_loops(&self) {
         let store = self.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
+                if store.lease.read().unwrap().draining {
+                    break;
+                }
                 if let Err(e) = store.send_heartbeat_once().await {
                     debug!(
                         broker_id = store.broker_id,
@@ -500,7 +535,8 @@ impl ClusterMeta for StatelessClusterMetaStore {
     }
 
     fn is_local_lease_valid(&self) -> bool {
-        Instant::now() < *self.local_lease_until.read().unwrap()
+        let g = self.lease.read().unwrap();
+        !g.draining && Instant::now() < g.until
     }
 
     fn is_raft_leader(&self) -> bool {
