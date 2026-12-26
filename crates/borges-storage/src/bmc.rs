@@ -120,6 +120,7 @@ fn apply_commit_with_defect(
     meta: &mut MetaStateData,
     prop: &PendingProposal,
     defect: InjectedDefect,
+    is_uncertain_retry: bool,
 ) -> MetaResponse {
     let commit = RaftSegmentCommit {
         topic: "t".into(),
@@ -145,22 +146,34 @@ fn apply_commit_with_defect(
 
     match defect {
         InjectedDefect::SkipEpochFence => {
-            // Mutate directly bypassing the real epoch check to test our oracle.
+            // Only bypass fencing when the proposal actually carries a stale epoch;
+            // keep dedup and contiguity checks intact so we test the real epoch fence.
             let pk = MetaStateData::part_key("t", 0);
-            let pm = meta.partitions.entry(pk).or_default();
-            pm.next_offset = pm.next_offset.max(commit.entry.next_offset);
-            pm.segments.push(commit.entry);
-            MetaResponse::CommitResult(Ok(()))
+            let actual_epoch = meta.partitions.get(&pk).map_or(0, |pm| pm.lease_epoch);
+            if prop.expected_epoch != actual_epoch {
+                let mut bypassed = commit;
+                bypassed.expected_epoch = actual_epoch;
+                let pm = meta.partitions.entry(pk).or_default();
+                pm.next_offset = pm.next_offset.max(bypassed.entry.next_offset);
+                pm.segments.push(bypassed.entry);
+                return MetaResponse::CommitResult(Ok(()));
+            }
+            meta.apply(MetaCommand::CommitStreamset {
+                commit_id: Some(prop.commit_id.clone()),
+                commits: vec![commit],
+            })
         }
         InjectedDefect::SkipPostEvictionDedup => {
+            // Only trigger on a genuine post-eviction RetryUncertain of an already-committed
+            // segment whose commit_id has been evicted from `recent_commit_ids`.
             let evicted = !meta.recent_commit_ids.iter().any(|x| x == &prop.commit_id);
             let pk = MetaStateData::part_key("t", 0);
             let already_exists = meta.partitions.get(&pk).is_some_and(|pm| {
-                pm.segments
-                    .iter()
-                    .any(|s| s.base_offset == prop.base_offset)
+                pm.segments.iter().any(|s| {
+                    s.base_offset == prop.base_offset && s.object_key == prop.object_key
+                })
             });
-            if evicted && already_exists {
+            if is_uncertain_retry && evicted && already_exists {
                 let pm = meta.partitions.get_mut(&pk).unwrap();
                 pm.segments.push(commit.entry);
                 return MetaResponse::CommitResult(Ok(()));
@@ -222,20 +235,23 @@ fn check_commit_invariants(node: &CommitBmcNode) -> Result<(), String> {
         ));
     }
 
-    // 2. Durability contract: Acked => Committed => S3-Present.
-    for &acked_base in &node.acked_offsets {
-        let Some((oracle_end, oracle_key)) = node.oracle_committed.get(&acked_base) else {
-            return Err(format!("acked offset {acked_base} missing from oracle"));
-        };
+    // 2. Durability contract: every segment committed to the Raft state machine
+    // (whether Acked or Uncertain/lost-reply) must remain durable with its immutable object_key.
+    for (&committed_base, (oracle_end, oracle_key)) in &node.oracle_committed {
         let found = pm.segments.iter().any(|s| {
-            s.base_offset == acked_base
+            s.base_offset == committed_base
                 && s.next_offset == *oracle_end
                 && &s.object_key == oracle_key
         });
         if !found {
             return Err(format!(
-                "DURABILITY VIOLATION: acked offset {acked_base} missing or altered in MetaStateData"
+                "DURABILITY VIOLATION: committed offset {committed_base} missing or altered in MetaStateData"
             ));
+        }
+    }
+    for &acked_base in &node.acked_offsets {
+        if !node.oracle_committed.contains_key(&acked_base) {
+            return Err(format!("acked offset {acked_base} missing from oracle"));
         }
     }
     Ok(())
@@ -333,7 +349,7 @@ fn run_commit_fencing_eviction_bmc(
             {
                 let mut next = cur.clone();
                 next.pending_commits.remove(prop);
-                let resp = apply_commit_with_defect(&mut next.meta, prop, defect);
+                let resp = apply_commit_with_defect(&mut next.meta, prop, defect, false);
                 let mut t = trace.clone();
                 t.push(format!(
                     "CommitNormal({}, e={}, actual_e={})",
@@ -372,7 +388,7 @@ fn run_commit_fencing_eviction_bmc(
             if prop.expected_epoch == actual_epoch_before && cur.uncertain_retries.len() < 2 {
                 let mut next = cur.clone();
                 next.pending_commits.remove(prop);
-                let resp = apply_commit_with_defect(&mut next.meta, prop, defect);
+                let resp = apply_commit_with_defect(&mut next.meta, prop, defect, false);
                 let mut t = trace.clone();
                 t.push(format!(
                     "CommitLostReply({}, e={})",
@@ -403,7 +419,7 @@ fn run_commit_fencing_eviction_bmc(
                 .any(|x| x == &prop.commit_id);
             let mut next = cur.clone();
             next.uncertain_retries.remove(prop);
-            let _ = apply_commit_with_defect(&mut next.meta, prop, defect);
+            let _ = apply_commit_with_defect(&mut next.meta, prop, defect, true);
             let mut t = trace.clone();
             t.push(format!(
                 "RetryUncertain({}, evicted={was_evicted})",
@@ -842,27 +858,48 @@ fn bmc_layer1_shared_streamset_gc_toctou_and_orphan() {
 #[test]
 fn bmc_mutation_test_catches_all_five_injected_defects() {
     let commit_defects = [
-        InjectedDefect::SkipEpochFence,
-        InjectedDefect::SkipPostEvictionDedup,
-        InjectedDefect::IgnoreIncarnationCheck,
+        (
+            InjectedDefect::SkipEpochFence,
+            "STALE EPOCH ACCEPTED",
+            "DrainBroker",
+        ),
+        (
+            InjectedDefect::SkipPostEvictionDedup,
+            "duplicate segment",
+            "RetryUncertain",
+        ),
+        (
+            InjectedDefect::IgnoreIncarnationCheck,
+            "ABA VIOLATION",
+            "ReRegister",
+        ),
     ];
-    for defect in commit_defects {
-        let res = run_commit_fencing_eviction_bmc(defect, 25_000);
+    for (defect, expected_substr, expected_trace_step) in commit_defects {
+        let (err_msg, trace) =
+            run_commit_fencing_eviction_bmc(defect, 25_000).expect_err(&format!(
+                "MUTATION TEST FAILED: Layer 1 Commit BMC failed to catch {defect:?}"
+            ));
         assert!(
-            res.is_err(),
-            "MUTATION TEST FAILED: Layer 1 Commit BMC failed to catch {defect:?}"
+            err_msg.contains(expected_substr),
+            "defect {defect:?}: expected error containing {expected_substr:?}, got: {err_msg} (trace={trace:?})"
+        );
+        assert!(
+            trace.iter().any(|s| s.contains(expected_trace_step)),
+            "defect {defect:?}: counterexample trace missing {expected_trace_step:?}: {trace:?}"
         );
     }
 
     let gc_defects = [
-        InjectedDefect::PrematureSharedGc,
-        InjectedDefect::DropPendingGcOnSnapshot,
+        (InjectedDefect::PrematureSharedGc, "GC REFCOUNT VIOLATION"),
+        (InjectedDefect::DropPendingGcOnSnapshot, "SNAPSHOT VIOLATION"),
     ];
-    for defect in gc_defects {
-        let res = run_shared_streamset_gc_bmc(defect, 10_000);
-        assert!(
-            res.is_err(),
+    for (defect, expected_substr) in gc_defects {
+        let (err_msg, trace) = run_shared_streamset_gc_bmc(defect, 10_000).expect_err(&format!(
             "MUTATION TEST FAILED: Layer 1 GC BMC failed to catch {defect:?}"
+        ));
+        assert!(
+            err_msg.contains(expected_substr),
+            "defect {defect:?}: expected error containing {expected_substr:?}, got: {err_msg} (trace={trace:?})"
         );
     }
 }
