@@ -25,7 +25,7 @@ use borges_proto::{DecodedRecord, build_single_record_batch_full, decode_record_
 use borges_storage::{ColdReader, GcStats, MetaStore, PruneSegmentEntry, run_streamset_gc_once};
 use bytes::{Bytes, BytesMut};
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
@@ -70,12 +70,27 @@ pub struct TableSnapshot {
     pub data_files: Vec<ParquetFileMeta>,
 }
 
+/// Maximum raw Streamset bytes loaded in a single compaction cycle (128 MiB)
+/// to bound compactor peak RAM on large backlogs while guaranteeing forward progress.
+const MAX_COMPACTION_RAW_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct CompactionReport {
     pub snapshot_id: u64,
     pub rows_compacted: usize,
     pub parquet_bytes: usize,
     pub object_key: Option<String>,
+}
+
+impl CompactionReport {
+    fn empty(snapshot_id: u64) -> Self {
+        Self {
+            snapshot_id,
+            rows_compacted: 0,
+            parquet_bytes: 0,
+            object_key: None,
+        }
+    }
 }
 
 /// Summary of one automatic Lakehouse compaction + two-phase Streamset GC cycle.
@@ -116,87 +131,112 @@ impl LakehouseCompactor {
         ObjectPath::from(format!("lakehouse/{topic}/metadata/current.snapshot.json"))
     }
 
-    /// Loads the latest committed `TableSnapshot` for `topic`, or a fresh empty one.
-    pub async fn load_snapshot(&self, topic: &str) -> Result<TableSnapshot> {
+    async fn run_cpu<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cpu_pool.spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.await
+            .map_err(|_| anyhow::anyhow!("lakehouse CPU worker dropped reply"))?
+    }
+
+    async fn load_snapshot_with_version(
+        &self,
+        topic: &str,
+    ) -> Result<(TableSnapshot, Option<UpdateVersion>)> {
         let path = Self::snapshot_path(topic);
         match self.store.get(&path).await {
             Ok(resp) => {
+                let ver = UpdateVersion {
+                    e_tag: resp.meta.e_tag.clone(),
+                    version: resp.meta.version.clone(),
+                };
                 let bytes = resp.bytes().await?;
                 let snap: TableSnapshot = serde_json::from_slice(&bytes)?;
-                Ok(snap)
+                Ok((snap, Some(ver)))
             }
-            Err(object_store::Error::NotFound { .. }) => Ok(TableSnapshot {
-                snapshot_id: 0,
-                topic: topic.to_string(),
-                committed_kafka_offsets: HashMap::new(),
-                data_files: Vec::new(),
-            }),
+            Err(object_store::Error::NotFound { .. }) => Ok((
+                TableSnapshot {
+                    snapshot_id: 0,
+                    topic: topic.to_string(),
+                    committed_kafka_offsets: HashMap::new(),
+                    data_files: Vec::new(),
+                },
+                None,
+            )),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Compacts all uncommitted Streamset segments for `topic` into a single
-    /// Zstd-compressed Parquet file and atomically advances the Iceberg-style
-    /// `TableSnapshot` (Exactly-Once via `committed_kafka_offsets`).
+    /// Loads the latest committed `TableSnapshot` for `topic`, or a fresh empty one.
+    pub async fn load_snapshot(&self, topic: &str) -> Result<TableSnapshot> {
+        Ok(self.load_snapshot_with_version(topic).await?.0)
+    }
+
+    /// Compacts uncommitted Streamset segments for `topic` (bounded to
+    /// `MAX_COMPACTION_RAW_BYTES` per cycle) into a Zstd-compressed Parquet file and
+    /// CAS-advances the Iceberg-style `TableSnapshot` (Exactly-Once via `committed_kafka_offsets`).
     pub async fn compact_topic(&self, topic: &str) -> Result<CompactionReport> {
-        let mut snap = self.load_snapshot(topic).await?;
         let topics = self.meta.list_topics()?;
         let Some((_, num_partitions)) = topics.into_iter().find(|(t, _)| t == topic) else {
-            return Ok(CompactionReport {
-                snapshot_id: snap.snapshot_id,
-                rows_compacted: 0,
-                parquet_bytes: 0,
-                object_key: None,
-            });
+            let snap = self.load_snapshot(topic).await?;
+            return Ok(CompactionReport::empty(snap.snapshot_id));
         };
+        Ok(self.compact_topic_inner(topic, num_partitions).await?.0)
+    }
 
-        // 1. Collect uncommitted raw segment bytes from ObjectStore (async I/O on Tokio).
+    async fn compact_topic_inner(
+        &self,
+        topic: &str,
+        num_partitions: i32,
+    ) -> Result<(CompactionReport, TableSnapshot)> {
+        let (mut snap, prev_version) = self.load_snapshot_with_version(topic).await?;
+
+        // 1. Collect uncommitted raw segment bytes from ObjectStore (bounded per cycle).
         let mut raw_chunks: Vec<(i32, i64, Bytes)> = Vec::new();
-        for pid in 0..num_partitions {
+        let mut collected_bytes = 0usize;
+        'collect: for pid in 0..num_partitions {
             let watermark = snap.committed_kafka_offsets.get(&pid).copied().unwrap_or(0);
             let pmeta = self.meta.get_partition_meta(topic, pid)?;
             for seg in &pmeta.segments {
                 if seg.next_offset <= watermark {
                     continue;
                 }
+                let seg_len = seg.byte_len as usize;
+                if !raw_chunks.is_empty()
+                    && collected_bytes.saturating_add(seg_len) > MAX_COMPACTION_RAW_BYTES
+                {
+                    break 'collect;
+                }
                 let path = ObjectPath::from(seg.object_key.as_str());
                 let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
                 let bytes = self.store.get_range(&path, range).await?;
+                collected_bytes = collected_bytes.saturating_add(bytes.len());
                 raw_chunks.push((pid, watermark, bytes));
             }
         }
 
         if raw_chunks.is_empty() {
-            return Ok(CompactionReport {
-                snapshot_id: snap.snapshot_id,
-                rows_compacted: 0,
-                parquet_bytes: 0,
-                object_key: None,
-            });
+            let report = CompactionReport::empty(snap.snapshot_id);
+            return Ok((report, snap));
         }
 
         // 2. Offload decoding + Arrow conversion + Zstd Parquet encoding to dedicated rayon CPU pool.
-        let pool = Arc::clone(&self.cpu_pool);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        pool.spawn(move || {
-            let res = encode_chunks_to_parquet(raw_chunks);
-            let _ = tx.send(res);
-        });
-        let (parquet_bytes, bounds, new_watermarks, total_rows) = rx
-            .await
-            .map_err(|_| anyhow::anyhow!("lakehouse CPU worker dropped reply"))??;
+        let (parquet_bytes, bounds, new_watermarks, total_rows) = self
+            .run_cpu(move || encode_chunks_to_parquet(raw_chunks))
+            .await?;
 
         if total_rows == 0 {
-            return Ok(CompactionReport {
-                snapshot_id: snap.snapshot_id,
-                rows_compacted: 0,
-                parquet_bytes: 0,
-                object_key: None,
-            });
+            let report = CompactionReport::empty(snap.snapshot_id);
+            return Ok((report, snap));
         }
 
         // 3. Write immutable Parquet file with a unique nonce suffix so concurrent compactors
-        //    never overwrite the same data object, then commit updated snapshot.
+        //    never overwrite the same data object, then CAS-commit updated snapshot.
         let next_snap_id = snap.snapshot_id + 1;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -223,13 +263,20 @@ impl LakehouseCompactor {
             partitions: bounds,
         });
 
-        let snap_json = serde_json::to_vec_pretty(&snap)?;
+        let snap_json = serde_json::to_vec(&snap)?;
+        let put_mode = match prev_version {
+            Some(ver) if ver.e_tag.is_some() || ver.version.is_some() => PutMode::Update(ver),
+            Some(_) => PutMode::Overwrite,
+            None => PutMode::Create,
+        };
         self.store
-            .put(
+            .put_opts(
                 &Self::snapshot_path(topic),
                 PutPayload::from_bytes(Bytes::from(snap_json)),
+                PutOptions::from(put_mode),
             )
-            .await?;
+            .await
+            .context("CAS committing Lakehouse TableSnapshot")?;
 
         debug!(
             topic,
@@ -239,12 +286,13 @@ impl LakehouseCompactor {
             "committed Lakehouse Parquet snapshot"
         );
 
-        Ok(CompactionReport {
+        let report = CompactionReport {
             snapshot_id: next_snap_id,
             rows_compacted: total_rows,
             parquet_bytes: parquet_len,
             object_key: Some(object_key),
-        })
+        };
+        Ok((report, snap))
     }
 
     /// Runs one end-to-end Lakehouse compaction + two-phase safe S3 Streamset GC cycle:
@@ -261,19 +309,17 @@ impl LakehouseCompactor {
         let mut total_rows = 0usize;
         let mut prune_entries = Vec::new();
 
-        for (topic, _) in &topics {
-            match self.compact_topic(topic).await {
-                Ok(report) => {
+        for (topic, num_partitions) in &topics {
+            match self.compact_topic_inner(topic, *num_partitions).await {
+                Ok((report, snap)) => {
                     total_rows += report.rows_compacted;
-                    if let Ok(snap) = self.load_snapshot(topic).await {
-                        for (partition, up_to_offset) in snap.committed_kafka_offsets {
-                            if up_to_offset > 0 {
-                                prune_entries.push(PruneSegmentEntry {
-                                    topic: topic.clone(),
-                                    partition,
-                                    up_to_offset,
-                                });
-                            }
+                    for (partition, up_to_offset) in snap.committed_kafka_offsets {
+                        if up_to_offset > 0 {
+                            prune_entries.push(PruneSegmentEntry {
+                                topic: topic.clone(),
+                                partition,
+                                up_to_offset,
+                            });
                         }
                     }
                 }
@@ -388,21 +434,20 @@ impl LakehouseCompactor {
 
         let mut out = BytesMut::new();
         for key in candidate_keys {
+            if !out.is_empty() && out.len() >= max_bytes {
+                break;
+            }
             let file_bytes = self
                 .store
                 .get(&ObjectPath::from(key.as_str()))
                 .await?
                 .bytes()
                 .await?;
-            let pool = Arc::clone(&self.cpu_pool);
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            pool.spawn(move || {
-                let res = read_parquet_partition_records(file_bytes, partition, fetch_offset);
-                let _ = tx.send(res);
-            });
-            let records = rx
-                .await
-                .map_err(|_| anyhow::anyhow!("lakehouse reader worker dropped"))??;
+            let records = self
+                .run_cpu(move || {
+                    read_parquet_partition_records(file_bytes, partition, fetch_offset)
+                })
+                .await?;
             for rec in records {
                 let batch = build_single_record_batch_full(
                     rec.offset,
