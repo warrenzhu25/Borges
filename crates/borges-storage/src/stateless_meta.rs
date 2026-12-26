@@ -80,81 +80,99 @@ impl StatelessClusterMetaStore {
         self.pool.call(addr, req, timeout).await
     }
 
-    /// Sends a Raft metadata write to the cached leader, transparently failing over
-    /// across all configured controller addresses if leadership moved or a node is down.
-    pub async fn write_async(&self, cmd: MetaCommand) -> Result<MetaResponse> {
+    /// Sends an RPC across configured controllers starting from the cached leader,
+    /// returning the matching response and controller index (with optional multi-round retry).
+    async fn call_controllers<T>(
+        &self,
+        rounds: usize,
+        timeout: Duration,
+        update_leader: bool,
+        op_name: &str,
+        make_req: impl Fn(&str) -> RaftRpcReq,
+        parse_resp: impl Fn(RaftRpcResp, &str) -> std::result::Result<T, anyhow::Error>,
+    ) -> Result<T> {
         let n = self.controllers.len();
-        let mut last_err = anyhow::anyhow!("no Raft controller available");
-        for round in 0..3 {
+        let mut last_err = anyhow::anyhow!("no Raft controller available for {op_name}");
+        for round in 0..rounds {
             let start = self.leader_idx.load(Ordering::Relaxed) % n;
             for offset in 0..n {
                 let idx = (start + offset) % n;
                 let addr = &self.controllers[idx];
-                let req = RaftRpcReq::ClientWrite {
-                    token: self.auth_token.clone(),
-                    cmd: cmd.clone(),
-                };
-                match self.rpc_call(addr, &req, Duration::from_secs(5)).await {
-                    Ok(RaftRpcResp::ClientWrite(Ok(resp))) => {
-                        self.leader_idx.store(idx, Ordering::Relaxed);
-                        return Ok(resp);
-                    }
-                    Ok(RaftRpcResp::ClientWrite(Err(e))) => {
-                        last_err = anyhow::anyhow!("controller {addr} rejected write: {e}");
-                    }
+                let req = make_req(&self.auth_token);
+                match self.rpc_call(addr, &req, timeout).await {
                     Ok(RaftRpcResp::Unauthorized) => {
                         anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
                     }
-                    Ok(_) => {
-                        last_err = anyhow::anyhow!("unexpected response from controller {addr}");
-                    }
-                    Err(e) => {
-                        last_err = e;
-                    }
+                    Ok(resp) => match parse_resp(resp, addr) {
+                        Ok(val) => {
+                            if update_leader {
+                                self.leader_idx.store(idx, Ordering::Relaxed);
+                            }
+                            return Ok(val);
+                        }
+                        Err(e) => last_err = e,
+                    },
+                    Err(e) => last_err = e,
                 }
             }
-            if round < 2 {
+            if round + 1 < rounds {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
         Err(last_err)
     }
 
+    /// Sends a Raft metadata write to the cached leader, transparently failing over
+    /// across all configured controller addresses if leadership moved or a node is down.
+    pub async fn write_async(&self, cmd: MetaCommand) -> Result<MetaResponse> {
+        self.call_controllers(
+            3,
+            Duration::from_secs(5),
+            true,
+            "ClientWrite",
+            |token| RaftRpcReq::ClientWrite {
+                token: token.to_string(),
+                cmd: cmd.clone(),
+            },
+            |resp, addr| match resp {
+                RaftRpcResp::ClientWrite(Ok(r)) => Ok(r),
+                RaftRpcResp::ClientWrite(Err(e)) => {
+                    Err(anyhow::anyhow!("controller {addr} rejected write: {e}"))
+                }
+                _ => Err(anyhow::anyhow!(
+                    "unexpected response from controller {addr}"
+                )),
+            },
+        )
+        .await
+    }
+
     /// Fetches the latest replicated `MetaStateData` snapshot from a controller.
     pub async fn refresh_state_async(&self) -> Result<()> {
-        let n = self.controllers.len();
-        let start = self.leader_idx.load(Ordering::Relaxed) % n;
-        let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetState");
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let addr = &self.controllers[idx];
-            let req = RaftRpcReq::GetState {
-                token: self.auth_token.clone(),
-            };
-            match self.rpc_call(addr, &req, Duration::from_secs(3)).await {
-                Ok(RaftRpcResp::State(Ok(state))) => {
-                    let mut cur = self.cache.write().unwrap();
-                    // Guard against stale follower or out-of-order refresh rolling back cache.
-                    if state.last_applied >= cur.last_applied {
-                        *cur = state;
+        let state = self
+            .call_controllers(
+                1,
+                Duration::from_secs(3),
+                false,
+                "GetState",
+                |token| RaftRpcReq::GetState {
+                    token: token.to_string(),
+                },
+                |resp, addr| match resp {
+                    RaftRpcResp::State(Ok(s)) => Ok(s),
+                    RaftRpcResp::State(Err(e)) => {
+                        Err(anyhow::anyhow!("controller {addr} GetState error: {e}"))
                     }
-                    return Ok(());
-                }
-                Ok(RaftRpcResp::State(Err(e))) => {
-                    last_err = anyhow::anyhow!("controller {addr} GetState error: {e}");
-                }
-                Ok(RaftRpcResp::Unauthorized) => {
-                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
-                }
-                Ok(_) => {
-                    last_err = anyhow::anyhow!("unexpected GetState response from {addr}");
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
+                    _ => Err(anyhow::anyhow!("unexpected GetState response from {addr}")),
+                },
+            )
+            .await?;
+        let mut cur = self.cache.write().unwrap();
+        // Guard against stale follower or out-of-order refresh rolling back cache.
+        if state.last_applied >= cur.last_applied {
+            *cur = state;
         }
-        Err(last_err)
+        Ok(())
     }
 
     fn write_blocking(&self, cmd: MetaCommand) -> Result<MetaResponse> {
@@ -227,42 +245,26 @@ impl StatelessClusterMetaStore {
         if self.lease.read().unwrap().draining {
             return Ok(());
         }
-        let n = self.controllers.len();
-        let start = self.leader_idx.load(Ordering::Relaxed) % n;
-        let mut last_err = anyhow::anyhow!("no Raft leader for stateless heartbeat");
-        let mut renewed_at: Option<Instant> = None;
-        for offset in 0..n {
-            let idx = (start + offset) % n;
-            let addr = &self.controllers[idx];
-            let req = RaftRpcReq::Heartbeat {
-                token: self.auth_token.clone(),
+        let t_send = Instant::now();
+        self.call_controllers(
+            1,
+            Duration::from_secs(2),
+            true,
+            "Heartbeat",
+            |token| RaftRpcReq::Heartbeat {
+                token: token.to_string(),
                 broker_id: self.broker_id,
                 incarnation_id: self.incarnation_id,
-            };
-            let t_send = Instant::now();
-            match self.rpc_call(addr, &req, Duration::from_secs(2)).await {
-                Ok(RaftRpcResp::Heartbeat(Ok(()))) => {
-                    self.leader_idx.store(idx, Ordering::Relaxed);
-                    renewed_at = Some(t_send);
-                    break;
+            },
+            |resp, addr| match resp {
+                RaftRpcResp::Heartbeat(Ok(())) => Ok(()),
+                RaftRpcResp::Heartbeat(Err(e)) => {
+                    Err(anyhow::anyhow!("controller {addr} rejected heartbeat: {e}"))
                 }
-                Ok(RaftRpcResp::Heartbeat(Err(e))) => {
-                    last_err = anyhow::anyhow!("controller {addr} rejected heartbeat: {e}");
-                }
-                Ok(RaftRpcResp::Unauthorized) => {
-                    anyhow::bail!("controller {addr} rejected auth token (Unauthorized)");
-                }
-                Ok(_) => {
-                    last_err = anyhow::anyhow!("unexpected heartbeat response from {addr}");
-                }
-                Err(e) => {
-                    last_err = e;
-                }
-            }
-        }
-        let Some(t_send) = renewed_at else {
-            return Err(last_err);
-        };
+                _ => Err(anyhow::anyhow!("unexpected heartbeat response from {addr}")),
+            },
+        )
+        .await?;
         {
             let mut g = self.lease.write().unwrap();
             if g.draining {
@@ -441,14 +443,11 @@ impl MetaStore for StatelessClusterMetaStore {
 
     fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
         let g = self.cache.read().unwrap();
-        let prefix = format!("{group_id}:");
         Ok(g.consumer_offsets
             .iter()
             .filter_map(|(k, &off)| {
-                let rest = k.strip_prefix(&prefix)?;
-                let (topic, pid_s) = rest.rsplit_once(':')?;
-                let pid = pid_s.parse::<i32>().ok()?;
-                Some((topic.to_string(), pid, off))
+                let (gid, topic, pid) = MetaStateData::parse_offset_key(k)?;
+                (gid == group_id).then_some((topic.to_string(), pid, off))
             })
             .collect())
     }
