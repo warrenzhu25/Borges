@@ -52,10 +52,10 @@ impl Default for LatencyHistogram {
 impl LatencyHistogram {
     pub fn observe(&self, d: Duration) {
         let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-        for (i, &bound) in LATENCY_BUCKETS_US.iter().enumerate() {
-            if us <= bound {
-                self.buckets[i].fetch_add(1, Ordering::Relaxed);
-            }
+        // Non-cumulative bucket: 1 atomic RMW on hot path; prefix sum computed on scrape.
+        let idx = LATENCY_BUCKETS_US.partition_point(|&bound| us > bound);
+        if let Some(bucket) = self.buckets.get(idx) {
+            bucket.fetch_add(1, Ordering::Relaxed);
         }
         self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
@@ -63,16 +63,24 @@ impl LatencyHistogram {
 
     fn render_prometheus(&self, out: &mut String, name: &str, help: &str) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut cumulative = 0u64;
         for (i, label) in LATENCY_BUCKET_LABELS.iter().enumerate() {
-            let v = self.buckets[i].load(Ordering::Relaxed);
-            let _ = writeln!(out, "{name}_bucket{{le=\"{label}\"}} {v}");
+            cumulative = cumulative.saturating_add(self.buckets[i].load(Ordering::Relaxed));
+            let _ = writeln!(out, "{name}_bucket{{le=\"{label}\"}} {cumulative}");
         }
-        let total = self.count.load(Ordering::Relaxed);
+        let total = self.count.load(Ordering::Relaxed).max(cumulative);
         let sum_secs = (self.sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0;
         let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
         let _ = writeln!(out, "{name}_sum {sum_secs:.6}");
         let _ = writeln!(out, "{name}_count {total}");
     }
+}
+
+fn write_metric(out: &mut String, name: &str, kind: &str, help: &str, val: impl std::fmt::Display) {
+    let _ = writeln!(
+        out,
+        "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}"
+    );
 }
 
 /// Lock-free broker counters & latency histograms updated on the Kafka TCP hot path.
@@ -109,61 +117,61 @@ impl BrokerMetrics {
         storage: Option<&StorageManager>,
     ) -> String {
         let mut out = String::with_capacity(4096);
-        let _ = writeln!(
-            out,
-            "# HELP borges_active_connections Current open Kafka TCP client connections.\n\
-             # TYPE borges_active_connections gauge\n\
-             borges_active_connections {}",
-            self.active_connections.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_active_connections",
+            "gauge",
+            "Current open Kafka TCP client connections.",
+            self.active_connections.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_draining 1 if this broker is currently draining for graceful shutdown.\n\
-             # TYPE borges_draining gauge\n\
-             borges_draining {}",
-            i32::from(self.is_draining())
+        write_metric(
+            &mut out,
+            "borges_draining",
+            "gauge",
+            "1 if this broker is currently draining for graceful shutdown.",
+            i32::from(self.is_draining()),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_produce_requests_total Total Kafka Produce requests handled.\n\
-             # TYPE borges_produce_requests_total counter\n\
-             borges_produce_requests_total {}",
-            self.produce_requests_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_produce_requests_total",
+            "counter",
+            "Total Kafka Produce requests handled.",
+            self.produce_requests_total.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_produce_errors_total Total Kafka Produce requests returning protocol/transport errors.\n\
-             # TYPE borges_produce_errors_total counter\n\
-             borges_produce_errors_total {}",
-            self.produce_errors_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_produce_errors_total",
+            "counter",
+            "Total Kafka Produce requests returning protocol/transport errors.",
+            self.produce_errors_total.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_produce_bytes_total Total Kafka Produce request body bytes received.\n\
-             # TYPE borges_produce_bytes_total counter\n\
-             borges_produce_bytes_total {}",
-            self.produce_bytes_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_produce_bytes_total",
+            "counter",
+            "Total Kafka Produce request body bytes received.",
+            self.produce_bytes_total.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_fetch_requests_total Total Kafka Fetch requests handled.\n\
-             # TYPE borges_fetch_requests_total counter\n\
-             borges_fetch_requests_total {}",
-            self.fetch_requests_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_fetch_requests_total",
+            "counter",
+            "Total Kafka Fetch requests handled.",
+            self.fetch_requests_total.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_fetch_errors_total Total Kafka Fetch requests returning protocol/transport errors.\n\
-             # TYPE borges_fetch_errors_total counter\n\
-             borges_fetch_errors_total {}",
-            self.fetch_errors_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_fetch_errors_total",
+            "counter",
+            "Total Kafka Fetch requests returning protocol/transport errors.",
+            self.fetch_errors_total.load(Ordering::Relaxed),
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_fetch_bytes_total Total Kafka Fetch response frame bytes sent.\n\
-             # TYPE borges_fetch_bytes_total counter\n\
-             borges_fetch_bytes_total {}",
-            self.fetch_bytes_total.load(Ordering::Relaxed)
+        write_metric(
+            &mut out,
+            "borges_fetch_bytes_total",
+            "counter",
+            "Total Kafka Fetch response frame bytes sent.",
+            self.fetch_bytes_total.load(Ordering::Relaxed),
         );
 
         self.produce_latency.render_prometheus(
@@ -184,17 +192,19 @@ impl BrokerMetrics {
             ),
             None => (0, 0),
         };
-        let _ = writeln!(
-            out,
-            "# HELP borges_flusher_buffered_bytes Current bytes held across StreamsetFlusher queue, pending buffer, and in-flight S3 PUTs.\n\
-             # TYPE borges_flusher_buffered_bytes gauge\n\
-             borges_flusher_buffered_bytes {flusher_bytes}"
+        write_metric(
+            &mut out,
+            "borges_flusher_buffered_bytes",
+            "gauge",
+            "Current bytes held across StreamsetFlusher queue, pending buffer, and in-flight S3 PUTs.",
+            flusher_bytes,
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_flusher_backpressure_rejects_total Total StreamsetFlusher enqueue rejections due to byte-budget exhaustion.\n\
-             # TYPE borges_flusher_backpressure_rejects_total counter\n\
-             borges_flusher_backpressure_rejects_total {bp_rejects}"
+        write_metric(
+            &mut out,
+            "borges_flusher_backpressure_rejects_total",
+            "counter",
+            "Total StreamsetFlusher enqueue rejections due to byte-budget exhaustion.",
+            bp_rejects,
         );
 
         let (broker_id, lease_valid, is_leader, alive_brokers) = match cluster {
@@ -206,29 +216,33 @@ impl BrokerMetrics {
             ),
             None => (0, 1, 1, 1),
         };
-        let _ = writeln!(
-            out,
-            "# HELP borges_broker_id Configured broker ID.\n\
-             # TYPE borges_broker_id gauge\n\
-             borges_broker_id {broker_id}"
+        write_metric(
+            &mut out,
+            "borges_broker_id",
+            "gauge",
+            "Configured broker ID.",
+            broker_id,
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_broker_lease_valid 1 if this broker currently holds a valid controller lease, 0 otherwise.\n\
-             # TYPE borges_broker_lease_valid gauge\n\
-             borges_broker_lease_valid {lease_valid}"
+        write_metric(
+            &mut out,
+            "borges_broker_lease_valid",
+            "gauge",
+            "1 if this broker currently holds a valid controller lease, 0 otherwise.",
+            lease_valid,
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_raft_is_leader 1 if this node is the current Raft metadata leader, 0 otherwise.\n\
-             # TYPE borges_raft_is_leader gauge\n\
-             borges_raft_is_leader {is_leader}"
+        write_metric(
+            &mut out,
+            "borges_raft_is_leader",
+            "gauge",
+            "1 if this node is the current Raft metadata leader, 0 otherwise.",
+            is_leader,
         );
-        let _ = writeln!(
-            out,
-            "# HELP borges_alive_brokers Number of currently alive brokers registered in cluster metadata.\n\
-             # TYPE borges_alive_brokers gauge\n\
-             borges_alive_brokers {alive_brokers}"
+        write_metric(
+            &mut out,
+            "borges_alive_brokers",
+            "gauge",
+            "Number of currently alive brokers registered in cluster metadata.",
+            alive_brokers,
         );
         out
     }
