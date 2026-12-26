@@ -275,8 +275,10 @@ enum Command {
         #[command(flatten)]
         raft_tls: RaftTlsArgs,
     },
-    /// Dedicated stateless Lakehouse Parquet Compactor & Two-Phase S3 GC worker
-    /// (decouples heavy CPU/I/O Parquet encoding completely off Raft Controller Leaders).
+    /// Dedicated stateless background worker for one-way Lakehouse Parquet export,
+    /// retention enforcement, and two-phase / orphan S3 Streamset GC
+    /// (decouples heavy CPU/I/O background work completely off Raft Controller Leaders).
+    #[command(visible_alias = "worker")]
     Compactor {
         #[command(flatten)]
         raft_tls: RaftTlsArgs,
@@ -284,25 +286,31 @@ enum Command {
         #[arg(long)]
         controller_addrs: String,
         /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333`).
+        /// Omit when targeting native AWS S3 with `--s3-bucket` + `--s3-region` (uses IRSA/IMDSv2/env creds).
         #[arg(long)]
         s3_endpoint: Option<String>,
-        /// Optional local object-store directory (alternative to `--s3-endpoint`).
+        /// Optional local object-store directory (alternative to `--s3-endpoint` / `--s3-bucket`).
         #[arg(long)]
         object_store_dir: Option<PathBuf>,
-        #[arg(long, default_value = "borges")]
-        s3_bucket: String,
+        /// S3 bucket name (passing `--s3-bucket` without `--s3-endpoint` enables native AWS S3).
+        #[arg(long)]
+        s3_bucket: Option<String>,
         #[arg(long, default_value = "us-east-1")]
         s3_region: String,
-        #[arg(long, default_value = "borges")]
-        s3_access_key: String,
-        #[arg(long, default_value = "borges123")]
-        s3_secret_key: String,
-        #[arg(long, default_value = "borges-raft-dev-token")]
-        raft_token: String,
+        /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
+        #[arg(long)]
+        s3_access_key: Option<String>,
+        /// S3 secret access key (prefer `AWS_SECRET_ACCESS_KEY` env / IAM role in production).
+        #[arg(long)]
+        s3_secret_key: Option<String>,
+        /// Shared-secret token authenticating internal Raft RPC traffic
+        /// (prefer `BORGES_RAFT_TOKEN` env var in production).
+        #[arg(long)]
+        raft_token: Option<String>,
         /// Compaction & GC sweep interval in seconds (default 30s).
         #[arg(long, default_value_t = 30)]
         gc_interval_secs: u64,
-        /// Grace window in seconds after Raft segment pruning before physical S3 deletion.
+        /// Grace window in seconds after segment pruning/deletion before physical S3 deletion.
         #[arg(long, default_value_t = 300)]
         gc_grace_secs: u64,
         /// Dry-run mode for S3 Streamset GC (reports eligible objects without deleting).
@@ -318,6 +326,9 @@ enum Command {
         /// Dry-run mode for orphan S3 sweeping (default true for safety; pass `--orphan-dry-run=false` to delete).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         orphan_dry_run: bool,
+        /// Run exactly one export + retention + GC sweep pass and exit (for CronJobs / smoke tests).
+        #[arg(long, default_value_t = false)]
+        once: bool,
     },
     /// Exports a consistent Raft controller `MetaStateData` snapshot from local `redb` to S3/object storage.
     MetaBackup {
@@ -677,12 +688,12 @@ async fn async_main() -> Result<()> {
                     } else {
                         Arc::new(RedbMetaStore::open(meta_file)?)
                     };
-                    let compactor = Arc::new(LakehouseCompactor::new(
-                        Arc::clone(&store),
-                        Arc::clone(&meta),
-                        2,
-                    )?);
                     if gc_interval_secs > 0 {
+                        let compactor = Arc::new(LakehouseCompactor::new(
+                            Arc::clone(&store),
+                            Arc::clone(&meta),
+                            2,
+                        )?);
                         let cluster_for_gc = cluster_store.clone();
                         let should_run: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
                             cluster_for_gc.as_ref().is_none_or(|c| c.is_raft_leader())
@@ -697,7 +708,7 @@ async fn async_main() -> Result<()> {
                             gc_interval_secs,
                             gc_grace_secs,
                             gc_dry_run,
-                            "background Lakehouse compaction + two-phase Streamset GC enabled"
+                            "in-process Lakehouse export + two-phase Streamset GC enabled (prefer standalone `worker` subcommand in production)"
                         );
                     }
                     let is_s3_ack = effective_ack == AckMode::S3;
@@ -863,24 +874,39 @@ async fn async_main() -> Result<()> {
             compactor_threads,
             orphan_min_age_secs,
             orphan_dry_run,
+            once,
         } => {
             let compactor_mtls = raft_tls.build()?;
-            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
-                let s3 = AmazonS3Builder::from_env()
-                    .with_endpoint(&endpoint)
-                    .with_bucket_name(&s3_bucket)
-                    .with_region(&s3_region)
-                    .with_access_key_id(&s3_access_key)
-                    .with_secret_access_key(&s3_secret_key)
-                    .with_allow_http(endpoint.starts_with("http://"))
-                    .with_virtual_hosted_style_request(false)
-                    .build()?;
-                Arc::new(s3)
+            let raft_token = raft_token
+                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
+                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
+            let store: Arc<dyn object_store::ObjectStore> = if s3_endpoint.is_some()
+                || s3_bucket.is_some()
+            {
+                let bucket = s3_bucket.as_deref().unwrap_or("borges");
+                let mut builder = AmazonS3Builder::from_env()
+                    .with_bucket_name(bucket)
+                    .with_region(&s3_region);
+                if let Some(ref endpoint) = s3_endpoint {
+                    builder = builder
+                        .with_endpoint(endpoint)
+                        .with_allow_http(endpoint.starts_with("http://"))
+                        .with_virtual_hosted_style_request(false);
+                }
+                if let Some(ref key) = s3_access_key {
+                    builder = builder.with_access_key_id(key);
+                }
+                if let Some(ref secret) = s3_secret_key {
+                    builder = builder.with_secret_access_key(secret);
+                }
+                Arc::new(builder.build()?)
             } else if let Some(dir) = object_store_dir {
                 std::fs::create_dir_all(&dir)?;
                 Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
             } else {
-                anyhow::bail!("compactor requires either --s3-endpoint or --object-store-dir");
+                anyhow::bail!(
+                    "worker/compactor requires --s3-bucket, --s3-endpoint, or --object-store-dir"
+                );
             };
             let controllers: Vec<String> = controller_addrs
                 .split(',')
@@ -910,65 +936,73 @@ async fn async_main() -> Result<()> {
                 orphan_min_age_secs,
                 orphan_dry_run,
                 compactor_threads,
-                "dedicated stateless Lakehouse Compactor, Retention & Two-Phase S3 GC worker started"
+                once,
+                "dedicated stateless Lakehouse Export, Retention & S3 GC worker started"
             );
-            let mut ticker = tokio::time::interval(Duration::from_secs(gc_interval_secs.max(1)));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        if let Err(e) = stateless.refresh_state_async().await {
-                            tracing::warn!(error = %e, "compactor metadata refresh failed");
-                            continue;
-                        }
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
-                        let delete_after_ms = now_ms.saturating_add(gc_grace_secs.saturating_mul(1000));
-                        let meta_ret = Arc::clone(&meta);
-                        match tokio::task::spawn_blocking(move || {
-                            meta_ret.enforce_retention(now_ms, delete_after_ms)
-                        }).await {
-                            Ok(Ok(expired)) if expired > 0 => {
-                                tracing::info!(expired_segments = expired, "retention expired segments");
-                            }
-                            Ok(Err(e)) => tracing::warn!(error = %e, "retention enforcement failed"),
-                            _ => {}
-                        }
-                        if let Err(e) = compactor
-                            .compact_and_gc_cycle(
-                                Duration::from_secs(gc_grace_secs),
-                                gc_dry_run,
-                            )
-                            .await
-                        {
-                            tracing::warn!(error = %e, "compactor pass failed");
-                        }
-                        match borges_storage::run_orphan_s3_sweeper_once(
-                            &store,
-                            &meta,
-                            Duration::from_secs(orphan_min_age_secs),
-                            now_ms,
-                            orphan_dry_run,
-                        )
-                        .await
-                        {
-                            Ok(st) if st.orphans_found > 0 => {
-                                tracing::info!(
-                                    orphans_found = st.orphans_found,
-                                    deleted = st.deleted,
-                                    deleted_bytes = st.deleted_bytes,
-                                    dry_run = st.dry_run,
-                                    "orphan S3 sweep pass completed"
-                                );
-                            }
-                            Err(e) => tracing::warn!(error = %e, "orphan S3 sweep failed"),
-                            _ => {}
-                        }
+            let run_pass = || async {
+                if let Err(e) = stateless.refresh_state_async().await {
+                    tracing::warn!(error = %e, "worker metadata refresh failed");
+                    return;
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let delete_after_ms = now_ms.saturating_add(gc_grace_secs.saturating_mul(1000));
+                let meta_ret = Arc::clone(&meta);
+                match tokio::task::spawn_blocking(move || {
+                    meta_ret.enforce_retention(now_ms, delete_after_ms)
+                })
+                .await
+                {
+                    Ok(Ok(expired)) if expired > 0 => {
+                        tracing::info!(expired_segments = expired, "retention expired segments");
                     }
-                    _ = tokio::signal::ctrl_c() => {
-                        tracing::info!("compactor worker shutting down cleanly");
-                        break;
+                    Ok(Err(e)) => tracing::warn!(error = %e, "retention enforcement failed"),
+                    _ => {}
+                }
+                if let Err(e) = compactor
+                    .compact_and_gc_cycle(Duration::from_secs(gc_grace_secs), gc_dry_run)
+                    .await
+                {
+                    tracing::warn!(error = %e, "worker export/GC pass failed");
+                }
+                match borges_storage::run_orphan_s3_sweeper_once(
+                    &store,
+                    &meta,
+                    Duration::from_secs(orphan_min_age_secs),
+                    now_ms,
+                    orphan_dry_run,
+                )
+                .await
+                {
+                    Ok(st) if st.orphans_found > 0 => {
+                        tracing::info!(
+                            orphans_found = st.orphans_found,
+                            deleted = st.deleted,
+                            deleted_bytes = st.deleted_bytes,
+                            dry_run = st.dry_run,
+                            "orphan S3 sweep pass completed"
+                        );
+                    }
+                    Err(e) => tracing::warn!(error = %e, "orphan S3 sweep failed"),
+                    _ => {}
+                }
+            };
+            if once {
+                run_pass().await;
+            } else {
+                let mut ticker =
+                    tokio::time::interval(Duration::from_secs(gc_interval_secs.max(1)));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            run_pass().await;
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            tracing::info!("stateless worker shutting down cleanly");
+                            break;
+                        }
                     }
                 }
             }
