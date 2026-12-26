@@ -398,6 +398,12 @@ impl PartitionHandle {
         *self.hwm_rx.borrow()
     }
 
+    /// Returns this handle's acquired partition lease epoch.
+    #[inline]
+    pub fn lease_epoch(&self) -> u64 {
+        self.lease_epoch
+    }
+
     /// Returns the monotonic logical lower offset boundary (`log_start_offset`)
     /// advanced by retention expiry (or `TailCache` eviction in WAL-only mode).
     pub fn log_start_offset(&self) -> i64 {
@@ -477,27 +483,157 @@ impl PartitionHandle {
     }
 
     pub async fn list_offsets(&self, timestamp: i64) -> Result<i64> {
+        self.list_offsets_detailed(timestamp)
+            .await
+            .map(|(off, _)| off)
+    }
+
+    /// Kafka `ListOffsets` returning `(offset, timestamp)` for:
+    /// - `-2` (EARLIEST): `(log_start_offset, -1)`
+    /// - `-1` (LATEST): `(high_watermark, -1)`
+    /// - `-3` (MAX_TIMESTAMP, KIP-734): `(offset, max_timestamp)` of the highest-timestamp record
+    /// - `>= 0` (`offsetsForTimes`): first record with `record.timestamp >= timestamp`, skipping
+    ///   cold segments whose `max_timestamp_ms < timestamp` and paginating cleanly past 64 MiB.
+    pub async fn list_offsets_detailed(&self, timestamp: i64) -> Result<(i64, i64)> {
         let log_start = self.log_start_offset();
+        let hwm = self.high_watermark();
         if timestamp == -2 {
-            return Ok(log_start);
+            return Ok((log_start, -1));
         }
-        if timestamp >= 0 {
-            // Kafka `offsetsForTimes`: return the first offset with `record.timestamp >= timestamp`
-            // across cold S3/Parquet + hot TailCache, or `-1` if no record matches.
-            let fetched = self.fetch(log_start, 64 * 1024 * 1024).await?;
-            if fetched.records.is_empty() {
-                return Ok(-1);
-            }
-            let decoded = borges_proto::decode_record_batches(&fetched.records)
-                .map_err(|e| anyhow::anyhow!("decoding records for ListOffsets: {e}"))?;
-            for rec in decoded {
-                if rec.timestamp >= timestamp {
-                    return Ok(rec.offset);
+        if timestamp == -1 {
+            return Ok((hwm, -1));
+        }
+        if hwm <= log_start {
+            return Ok((-1, -1));
+        }
+
+        const SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+        if timestamp == -3 {
+            // MAX_TIMESTAMP: find the segment with the largest recorded max_timestamp_ms
+            // (if any) plus the hot TailCache / trailing unflushed range.
+            let mut best: Option<(i64, i64)> = None;
+            let mut scan_ranges: Vec<(i64, i64)> = Vec::new();
+            if let Some(pm) = self
+                .meta_store
+                .as_ref()
+                .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
+            {
+                let mut best_seg: Option<(i64, i64, i64)> = None; // (max_ts, base, next)
+                let mut last_seg_end = log_start;
+                for seg in &pm.segments {
+                    if seg.next_offset <= log_start {
+                        continue;
+                    }
+                    last_seg_end = last_seg_end.max(seg.next_offset);
+                    let seg_max_ts = pm
+                        .segment_max_timestamps
+                        .get(&seg.base_offset)
+                        .copied()
+                        .unwrap_or(seg.max_timestamp_ms);
+                    if seg_max_ts > 0 {
+                        let replace = best_seg.is_none_or(|(cur_ts, cur_base, _)| {
+                            seg_max_ts > cur_ts
+                                || (seg_max_ts == cur_ts && seg.base_offset < cur_base)
+                        });
+                        if replace {
+                            best_seg = Some((seg_max_ts, seg.base_offset.max(log_start), seg.next_offset));
+                        }
+                    }
+                }
+                if let Some((_, b, e)) = best_seg {
+                    scan_ranges.push((b, e.min(hwm)));
+                }
+                if last_seg_end < hwm {
+                    scan_ranges.push((last_seg_end.max(log_start), hwm));
                 }
             }
-            return Ok(-1);
+            if scan_ranges.is_empty() {
+                scan_ranges.push((log_start, hwm));
+            }
+            for (start, end) in scan_ranges {
+                let mut cursor = start;
+                while cursor < end {
+                    let fetched = self.fetch(cursor, SCAN_CHUNK_BYTES).await?;
+                    if fetched.records.is_empty() {
+                        break;
+                    }
+                    let decoded = borges_proto::decode_record_batches(&fetched.records)
+                        .map_err(|e| anyhow::anyhow!("decoding records for ListOffsets(-3): {e}"))?;
+                    if decoded.is_empty() {
+                        break;
+                    }
+                    let mut next_cursor = cursor;
+                    for rec in decoded {
+                        next_cursor = next_cursor.max(rec.offset + 1);
+                        if rec.offset >= start && rec.offset < end {
+                            let replace = best.is_none_or(|(bo, bts)| {
+                                rec.timestamp > bts || (rec.timestamp == bts && rec.offset < bo)
+                            });
+                            if replace {
+                                best = Some((rec.offset, rec.timestamp));
+                            }
+                        }
+                    }
+                    if next_cursor <= cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
+                }
+            }
+            return Ok(best.unwrap_or((-1, -1)));
         }
-        Ok(self.high_watermark())
+
+        if timestamp >= 0 {
+            // Skip cold segments whose recorded max_timestamp_ms is strictly below `timestamp`.
+            let mut cursor = log_start;
+            if let Some(pm) = self
+                .meta_store
+                .as_ref()
+                .and_then(|m| m.get_partition_meta(&self.topic, self.partition).ok())
+            {
+                for seg in &pm.segments {
+                    if seg.next_offset <= cursor {
+                        continue;
+                    }
+                    let seg_max_ts = pm
+                        .segment_max_timestamps
+                        .get(&seg.base_offset)
+                        .copied()
+                        .unwrap_or(seg.max_timestamp_ms);
+                    if seg_max_ts > 0 && seg_max_ts < timestamp {
+                        cursor = seg.next_offset;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            while cursor < hwm {
+                let fetched = self.fetch(cursor, SCAN_CHUNK_BYTES).await?;
+                if fetched.records.is_empty() {
+                    break;
+                }
+                let decoded = borges_proto::decode_record_batches(&fetched.records)
+                    .map_err(|e| anyhow::anyhow!("decoding records for ListOffsets: {e}"))?;
+                if decoded.is_empty() {
+                    break;
+                }
+                let mut next_cursor = cursor;
+                for rec in decoded {
+                    next_cursor = next_cursor.max(rec.offset + 1);
+                    if rec.offset >= cursor && rec.timestamp >= timestamp {
+                        return Ok((rec.offset, rec.timestamp));
+                    }
+                }
+                if next_cursor <= cursor {
+                    break;
+                }
+                cursor = next_cursor;
+            }
+            return Ok((-1, -1));
+        }
+
+        Ok((hwm, -1))
     }
 
     async fn recover_batch(&self, base_offset: i64, end_offset: i64, payload: Bytes) -> Result<()> {
@@ -2067,6 +2203,45 @@ mod singleflight_tests {
         let h3 = storage.get_or_create_partition("lag", 0).await.unwrap();
         assert_eq!(h3.lease_epoch, 2);
         assert_eq!(lagging.acquire_calls.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_offsets_detailed_handles_max_timestamp_and_timestamp_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-list-offsets-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = WalBackend::open(dir.join("wal"), borges_wal::WalMode::Null).unwrap();
+        let storage = StorageManager::new(wal);
+        let part = storage.get_or_create_partition("ts-topic", 0).await.unwrap();
+
+        // Empty partition: earliest=0, latest=0, MAX_TIMESTAMP=-1, ts>=0 -> -1.
+        assert_eq!(part.list_offsets_detailed(-2).await.unwrap(), (0, -1));
+        assert_eq!(part.list_offsets_detailed(-1).await.unwrap(), (0, -1));
+        assert_eq!(part.list_offsets_detailed(-3).await.unwrap(), (-1, -1));
+        assert_eq!(part.list_offsets_detailed(1000).await.unwrap(), (-1, -1));
+
+        // Produce 3 batches with non-monotonic timestamps (1000, 5000, 3000) to verify -3 MAX_TIMESTAMP.
+        let make_ts_batch = |ts: i64, val: &[u8]| -> Bytes {
+            borges_proto::build_single_record_batch_full(0, ts, Some(b"k"), Some(val))
+        };
+        part.produce(make_ts_batch(1_000, b"v0")).await.unwrap();
+        part.produce(make_ts_batch(5_000, b"v1")).await.unwrap();
+        part.produce(make_ts_batch(3_000, b"v2")).await.unwrap();
+
+        assert_eq!(part.list_offsets_detailed(-2).await.unwrap(), (0, -1));
+        assert_eq!(part.list_offsets_detailed(-1).await.unwrap(), (3, -1));
+        // MAX_TIMESTAMP (-3) MUST return offset 1 with timestamp 5000 (NOT HWM 3!).
+        assert_eq!(part.list_offsets_detailed(-3).await.unwrap(), (1, 5_000));
+        // offsetsForTimes: >= 2000 hits offset 1 (ts=5000); >= 6000 returns (-1, -1).
+        assert_eq!(part.list_offsets_detailed(2_000).await.unwrap(), (1, 5_000));
+        assert_eq!(part.list_offsets_detailed(6_000).await.unwrap(), (-1, -1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

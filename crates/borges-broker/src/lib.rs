@@ -1546,7 +1546,7 @@ async fn dispatch_request(
                 let mut part_resps = Vec::with_capacity(topic.partitions.len());
                 for part in topic.partitions {
                     let pid = part.partition_index;
-                    let (error_code, offset) = match resolve_partition(
+                    let (error_code, offset, found_ts, leader_epoch) = match resolve_partition(
                         storage,
                         cluster,
                         sasl_auth,
@@ -1557,20 +1557,29 @@ async fn dispatch_request(
                     )
                     .await
                     {
-                        Ok(handle) => match handle.list_offsets(part.timestamp).await {
-                            Ok(off) => (0, off),
+                        Ok(handle) => match handle.list_offsets_detailed(part.timestamp).await {
+                            Ok((off, ts)) => {
+                                let ep = if off >= 0 {
+                                    handle.lease_epoch() as i32
+                                } else {
+                                    -1
+                                };
+                                (0, off, ts, ep)
+                            }
                             Err(e) => {
                                 warn!(topic = %topic_name, partition = pid, error = %e, "list_offsets failed");
-                                (-1, -1)
+                                (6, -1, -1, -1) // NOT_LEADER_OR_FOLLOWER (retriable)
                             }
                         },
-                        Err(code) => (code, -1),
+                        Err(code) => (code, -1, -1, -1),
                     };
                     part_resps.push(
                         ListOffsetsPartitionResponse::default()
                             .with_partition_index(pid)
                             .with_error_code(error_code)
-                            .with_offset(offset),
+                            .with_timestamp(found_ts)
+                            .with_offset(offset)
+                            .with_leader_epoch(leader_epoch),
                     );
                 }
                 topic_resps.push(
