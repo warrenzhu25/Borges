@@ -36,6 +36,8 @@ jobs:
         run: cargo build --release --bin borges-broker --bin borges-bench
       - name: Run stateful raw-wire Differential Oracle (Apache Kafka 4.0.0 KRaft vs Borges)
         run: ./benchmarks/run_kafka_differential_oracle.sh
+      - name: Run full 3-broker Raft + S3 twmb/franz-go conformance suite (150+ tests)
+        run: ./benchmarks/run_3broker_franz_conformance.sh
       - name: Run 4-broker live chaos E2E (exact value-set oracle + negative self-test + 3-broker franz-go)
         run: ./benchmarks/run_live_chaos_e2e.sh
       - name: Run 3->4->3 stateless autoscaling E2E (exact value-set + Broker #4 handover evidence)
