@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -61,6 +61,7 @@ const KEY_LAST_PURGED: &str = "last_purged";
 const KEY_SM_STATE: &str = "sm_state";
 const KEY_SM_HEADER: &str = "sm_header";
 const KEY_SNAP_META: &str = "snap_meta";
+const KEY_SNAP_DATA: &str = "snap_data";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SmHeader {
@@ -646,7 +647,7 @@ impl RedbRaftStateMachine {
         }
         let sm = Self::open(db_path)?;
         let _ = std::fs::remove_file(&sm.snapshot_path);
-        Self::persist_full_snapshot_state(Arc::clone(&sm.db), data.clone(), Vec::new())
+        Self::persist_full_snapshot_state(Arc::clone(&sm.db), data.clone(), Vec::new(), Vec::new())
             .await
             .map_err(|e| anyhow::anyhow!("persisting restored snapshot: {e}"))?;
         *sm.state.write().unwrap() = data;
@@ -730,6 +731,7 @@ impl RedbRaftStateMachine {
         db: Arc<Database>,
         data: MetaStateData,
         snap_meta_bytes: Vec<u8>,
+        snap_data_bytes: Vec<u8>,
     ) -> std::result::Result<(), StorageError<NodeId>> {
         let header_bytes = serde_json::to_vec(&SmHeader {
             last_applied: data.last_applied,
@@ -777,8 +779,12 @@ impl RedbRaftStateMachine {
                 if snap_meta_bytes.is_empty() {
                     meta.remove(KEY_SNAP_META)
                         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                    meta.remove(KEY_SNAP_DATA)
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
                 } else {
                     meta.insert(KEY_SNAP_META, snap_meta_bytes.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                    meta.insert(KEY_SNAP_DATA, snap_data_bytes.as_slice())
                         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
                 }
 
@@ -889,23 +895,15 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbRaftStateMachine {
             snapshot_id: snap_id,
         };
 
-        // Write snapshot blob atomically via fsync + rename, then persist SnapshotMeta in redb.
-        let snap_path = self.snapshot_path.clone();
+        // Persist BOTH `KEY_SNAP_META` and `KEY_SNAP_DATA` inside ONE atomic
+        // `Durability::Immediate` redb transaction (guarded monotonically against
+        // racing with a newer `install_snapshot`), eliminating file-rename/redb split-brain.
         let blob = bytes.clone();
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+        let new_last_log_id = meta.last_log_id;
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
-            let tmp = snap_path.with_extension("json.tmp");
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            f.write_all(&blob)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            f.sync_all()
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            std::fs::rename(&tmp, &snap_path)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-
             let mut txn = db
                 .begin_write()
                 .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
@@ -914,8 +912,23 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbRaftStateMachine {
                 let mut tbl = txn
                     .open_table(SM_TABLE)
                     .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-                tbl.insert(KEY_SNAP_META, meta_bytes.as_slice())
-                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                let should_write = match tbl
+                    .get(KEY_SNAP_META)
+                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+                {
+                    Some(existing) => {
+                        serde_json::from_slice::<SnapshotMeta<NodeId, BasicNode>>(existing.value())
+                            .ok()
+                            .is_none_or(|cur| new_last_log_id >= cur.last_log_id)
+                    }
+                    None => true,
+                };
+                if should_write {
+                    tbl.insert(KEY_SNAP_META, meta_bytes.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                    tbl.insert(KEY_SNAP_DATA, blob.as_slice())
+                        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+                }
             }
             txn.commit()
                 .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
@@ -1157,24 +1170,14 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
         let snap_meta_bytes = serde_json::to_vec(meta)
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
 
-        let snap_path = self.snapshot_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let tmp = snap_path.with_extension("json.tmp");
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            f.write_all(&raw_blob)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            f.sync_all()
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            std::fs::rename(&tmp, &snap_path)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-            Ok::<(), StorageError<NodeId>>(())
-        })
-        .await
-        .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))??;
-
-        Self::persist_full_snapshot_state(Arc::clone(&self.db), data.clone(), snap_meta_bytes)
-            .await?;
+        // Atomically commit full state tables + KEY_SNAP_META + KEY_SNAP_DATA in ONE redb txn.
+        Self::persist_full_snapshot_state(
+            Arc::clone(&self.db),
+            data.clone(),
+            snap_meta_bytes,
+            raw_blob,
+        )
+        .await?;
         *self.state.write().unwrap() = data;
         Ok(())
     }
@@ -1199,11 +1202,18 @@ impl RaftStateMachine<TypeConfig> for RedbRaftStateMachine {
             };
             let meta: SnapshotMeta<NodeId, BasicNode> = serde_json::from_slice(meta_val.value())
                 .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
-            if !snap_path.exists() {
+            let blob = if let Some(data_val) = tbl
+                .get(KEY_SNAP_DATA)
+                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+            {
+                data_val.value().to_vec()
+            } else if snap_path.exists() {
+                // Backward-compatible fallback for pre-atomic external snapshot files.
+                std::fs::read(&snap_path)
+                    .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?
+            } else {
                 return Ok(None);
-            }
-            let blob = std::fs::read(&snap_path)
-                .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
+            };
             Ok(Some(Snapshot {
                 meta,
                 snapshot: Box::new(Cursor::new(blob)),
