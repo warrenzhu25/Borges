@@ -44,23 +44,8 @@ pub struct FlushStats {
 }
 
 enum FlusherCmd {
-    Enqueue(PendingBatch, ByteBudgetPermit),
+    Enqueue(PendingBatch, tokio::sync::OwnedSemaphorePermit),
     FlushNow(oneshot::Sender<Result<FlushStats>>),
-}
-
-/// RAII byte-budget permit held from `StreamsetFlusher::enqueue` through coalescing,
-/// S3 upload, and Raft commit. Dropping it releases the byte permits and decrements
-/// `buffered_bytes`, guaranteeing zero permit leaks on errors or cancellation.
-struct ByteBudgetPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    bytes: u64,
-    buffered_bytes: Arc<AtomicU64>,
-}
-
-impl Drop for ByteBudgetPermit {
-    fn drop(&mut self) {
-        self.buffered_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
 }
 
 /// Tuning parameters for [`StreamsetFlusher`] batching, Mode-A sync coalescing,
@@ -112,7 +97,6 @@ pub struct StreamsetFlusher {
     byte_budget: Arc<Semaphore>,
     max_buffered_bytes: usize,
     enqueue_timeout: Duration,
-    buffered_bytes: Arc<AtomicU64>,
     backpressure_rejects: Arc<AtomicU64>,
 }
 
@@ -151,7 +135,6 @@ impl StreamsetFlusher {
             .max_buffered_bytes
             .clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
         let byte_budget = Arc::new(Semaphore::new(max_buffered_bytes));
-        let buffered_bytes = Arc::new(AtomicU64::new(0));
         let backpressure_rejects = Arc::new(AtomicU64::new(0));
         tokio::spawn(flusher_loop(store, meta, cfg, rx));
         Self {
@@ -159,14 +142,14 @@ impl StreamsetFlusher {
             byte_budget,
             max_buffered_bytes,
             enqueue_timeout: cfg.enqueue_timeout,
-            buffered_bytes,
             backpressure_rejects,
         }
     }
 
     /// Current bytes held across flusher queue, pending coalesce buffer, and in-flight S3 PUTs.
     pub fn buffered_bytes(&self) -> u64 {
-        self.buffered_bytes.load(Ordering::Relaxed)
+        self.max_buffered_bytes
+            .saturating_sub(self.byte_budget.available_permits()) as u64
     }
 
     /// Total `enqueue()` calls rejected because the global byte budget remained exhausted
@@ -184,12 +167,11 @@ impl StreamsetFlusher {
                 self.max_buffered_bytes
             ));
         }
-        let charge = batch.payload.len().max(1);
-        let charge_u32 = u32::try_from(charge).unwrap_or(u32::MAX);
+        let charge = u32::try_from(batch.payload.len().max(1)).unwrap_or(u32::MAX);
         let deadline = tokio::time::Instant::now() + self.enqueue_timeout;
         let permit = match tokio::time::timeout_at(
             deadline,
-            Arc::clone(&self.byte_budget).acquire_many_owned(charge_u32),
+            Arc::clone(&self.byte_budget).acquire_many_owned(charge),
         )
         .await
         {
@@ -199,20 +181,13 @@ impl StreamsetFlusher {
                 self.backpressure_rejects.fetch_add(1, Ordering::Relaxed);
                 return Err(anyhow::anyhow!(
                     "flusher byte budget exhausted ({} / {} bytes); backpressure timeout after {:?}",
-                    self.buffered_bytes.load(Ordering::Relaxed),
+                    self.buffered_bytes(),
                     self.max_buffered_bytes,
                     self.enqueue_timeout
                 ));
             }
         };
-        let bytes_u64 = charge as u64;
-        self.buffered_bytes.fetch_add(bytes_u64, Ordering::Relaxed);
-        let guard = ByteBudgetPermit {
-            _permit: permit,
-            bytes: bytes_u64,
-            buffered_bytes: Arc::clone(&self.buffered_bytes),
-        };
-        match tokio::time::timeout_at(deadline, self.tx.send(FlusherCmd::Enqueue(batch, guard)))
+        match tokio::time::timeout_at(deadline, self.tx.send(FlusherCmd::Enqueue(batch, permit)))
             .await
         {
             Ok(Ok(())) => Ok(()),
@@ -238,6 +213,70 @@ impl StreamsetFlusher {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Due {
+    #[default]
+    Idle,
+    At(tokio::time::Instant),
+    Now,
+}
+
+#[derive(Default)]
+struct PendingBuf {
+    batches: Vec<PendingBatch>,
+    budget: Option<tokio::sync::OwnedSemaphorePermit>,
+    bytes: usize,
+    has_sync: bool,
+    due: Due,
+}
+
+impl PendingBuf {
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    fn push(
+        &mut self,
+        batch: PendingBatch,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        sync_coalesce_window: Duration,
+        sync_flush_bytes: usize,
+        max_bytes: usize,
+    ) {
+        if batch.ack.is_some() {
+            self.has_sync = true;
+            if self.due == Due::Idle {
+                self.due = if sync_coalesce_window.is_zero() {
+                    Due::Now
+                } else {
+                    Due::At(tokio::time::Instant::now() + sync_coalesce_window)
+                };
+            }
+        }
+        self.bytes += batch.payload.len();
+        self.batches.push(batch);
+        match &mut self.budget {
+            Some(merged) => merged.merge(permit),
+            None => self.budget = Some(permit),
+        }
+        let trigger = if self.has_sync {
+            sync_flush_bytes
+        } else {
+            max_bytes
+        };
+        if self.bytes >= trigger {
+            self.due = Due::Now;
+        }
+    }
+
+    fn take(&mut self) -> (Vec<PendingBatch>, Option<tokio::sync::OwnedSemaphorePermit>) {
+        self.bytes = 0;
+        self.has_sync = false;
+        self.due = Due::Idle;
+        (std::mem::take(&mut self.batches), self.budget.take())
+    }
+}
+
 async fn flusher_loop(
     store: Arc<dyn ObjectStore>,
     meta: Arc<dyn MetaStore>,
@@ -252,135 +291,82 @@ async fn flusher_loop(
     let put_attempt_timeout = cfg.put_attempt_timeout;
     let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
 
-    let mut pending: Vec<PendingBatch> = Vec::new();
-    let mut pending_guards: Vec<ByteBudgetPermit> = Vec::new();
-    let mut pending_bytes = 0usize;
-    let mut has_sync_waiter = false;
-    let mut flush_wanted = false;
+    let mut buf = PendingBuf::default();
     let sem = Arc::new(Semaphore::new(max_in_flight));
-    // Records the first background flush error since the last `FlushNow` so `flush_now()`
-    // never reports a false `Ok` after a drained background upload failed.
     let last_async_err: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
-    // Chained commit barrier: S3 PUTs run concurrently up to `max_in_flight`, while
-    // `MetaStore::commit_streamset` and watermark updates execute strictly in submission order.
     let mut prev_commit_done: Option<oneshot::Receiver<()>> = None;
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + flush_interval, flush_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sync_deadline: Option<tokio::time::Instant> = None;
 
-    macro_rules! dispatch_pending {
-        ($permit:expr) => {{
-            let batches = std::mem::take(&mut pending);
-            let guards = std::mem::take(&mut pending_guards);
-            pending_bytes = 0;
-            has_sync_waiter = false;
-            flush_wanted = false;
-            sync_deadline = None;
-            let (done_tx, done_rx) = oneshot::channel();
-            let prev = prev_commit_done.replace(done_rx);
-            spawn_upload_with_permit(
-                Arc::clone(&store),
-                Arc::clone(&meta),
-                $permit,
-                batches,
-                guards,
-                put_attempt_timeout,
-                prev,
-                done_tx,
-                Arc::clone(&last_async_err),
-            );
-        }};
-    }
+    let dispatch = |buf: &mut PendingBuf,
+                    permit: tokio::sync::OwnedSemaphorePermit,
+                    prev_commit_done: &mut Option<oneshot::Receiver<()>>| {
+        let (batches, budget) = buf.take();
+        let (done_tx, done_rx) = oneshot::channel();
+        let prev = prev_commit_done.replace(done_rx);
+        spawn_upload_with_permit(
+            Arc::clone(&store),
+            Arc::clone(&meta),
+            permit,
+            batches,
+            budget,
+            put_attempt_timeout,
+            prev,
+            done_tx,
+            Arc::clone(&last_async_err),
+        );
+    };
 
     loop {
         let sync_sleep = async {
-            match sync_deadline {
-                Some(dl) if !flush_wanted => tokio::time::sleep_until(dl).await,
-                _ => std::future::pending::<()>().await,
+            match buf.due {
+                Due::At(dl) => tokio::time::sleep_until(dl).await,
+                Due::Idle | Due::Now => std::future::pending::<()>().await,
             }
         };
-        // Non-blocking permit-aware adaptive coalescing: when S3 is saturated
-        // (`flush_wanted == true` and all permits are busy), wait for a permit
-        // concurrently with `rx.recv()` so incoming batches keep coalescing into
-        // the next PUT instead of stalling `flusher_loop`.
         let wait_permit = async {
-            if flush_wanted && !pending.is_empty() {
+            if buf.due == Due::Now && !buf.is_empty() {
                 Arc::clone(&sem).acquire_owned().await.ok()
             } else {
                 std::future::pending::<Option<tokio::sync::OwnedSemaphorePermit>>().await
             }
         };
-        let can_recv = pending_bytes < hard_cap;
+        let can_recv = buf.bytes < hard_cap;
 
         tokio::select! {
             Some(permit) = wait_permit => {
-                if !pending.is_empty() {
-                    dispatch_pending!(permit);
+                if !buf.is_empty() {
+                    dispatch(&mut buf, permit, &mut prev_commit_done);
                 } else {
-                    flush_wanted = false;
-                    drop(permit);
+                    buf.due = Due::Idle;
                 }
             }
             maybe_cmd = rx.recv(), if can_recv => {
                 match maybe_cmd {
-                    Some(FlusherCmd::Enqueue(batch, guard)) => {
-                        if batch.ack.is_some() {
-                            has_sync_waiter = true;
-                            if sync_deadline.is_none() && !flush_wanted {
-                                if sync_coalesce_window.is_zero() {
-                                    flush_wanted = true;
-                                } else {
-                                    sync_deadline =
-                                        Some(tokio::time::Instant::now() + sync_coalesce_window);
-                                }
-                            }
-                        }
-                        pending_bytes += batch.payload.len();
-                        pending.push(batch);
-                        pending_guards.push(guard);
-                        let trigger_bytes = if has_sync_waiter {
-                            sync_flush_bytes
-                        } else {
-                            max_bytes
-                        };
-                        if pending_bytes >= trigger_bytes || flush_wanted {
-                            if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                                dispatch_pending!(permit);
-                            } else {
-                                flush_wanted = true;
-                                sync_deadline = None;
-                            }
+                    Some(FlusherCmd::Enqueue(batch, permit)) => {
+                        buf.push(batch, permit, sync_coalesce_window, sync_flush_bytes, max_bytes);
+                        if buf.due == Due::Now
+                            && let Ok(slot) = Arc::clone(&sem).try_acquire_owned()
+                        {
+                            dispatch(&mut buf, slot, &mut prev_commit_done);
                         }
                     }
                     Some(FlusherCmd::FlushNow(reply)) => {
-                        // Drain all earlier in-flight uploads FIRST so newer pending batches
-                        // never overtake and commit ahead of older offsets.
                         let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
                         prev_commit_done = None;
-                        let prior_err = last_async_err
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take());
-                        let batches = std::mem::take(&mut pending);
-                        let _guards = std::mem::take(&mut pending_guards);
-                        pending_bytes = 0;
-                        has_sync_waiter = false;
-                        flush_wanted = false;
-                        sync_deadline = None;
+                        let prior_err = last_async_err.lock().ok().and_then(|mut g| g.take());
+                        let (batches, _budget) = buf.take();
                         let res = if !batches.is_empty() {
-                            match flush_batches(&store, &meta, batches, put_attempt_timeout, None)
+                            flush_batches(&store, &meta, batches, put_attempt_timeout, None)
                                 .await
-                            {
-                                Ok(stats) => match prior_err {
+                                .and_then(|stats| match prior_err {
                                     Some(msg) => Err(anyhow::anyhow!(
                                         "prior background Streamset flush failed: {msg}"
                                     )),
                                     None => Ok(stats),
-                                },
-                                Err(e) => Err(e),
-                            }
+                                })
                         } else if let Some(msg) = prior_err {
                             Err(anyhow::anyhow!(
                                 "prior background Streamset flush failed: {msg}"
@@ -395,40 +381,36 @@ async fn flusher_loop(
                         let _ = reply.send(res);
                     }
                     None => {
-                        // Drain earlier in-flight uploads BEFORE flushing final pending batches
-                        // to preserve strict per-partition offset commit order on shutdown.
                         let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
-                        if !pending.is_empty() {
-                            let batches = std::mem::take(&mut pending);
-                            let _guards = std::mem::take(&mut pending_guards);
-                            if let Err(e) =
+                        let (batches, _budget) = buf.take();
+                        if !batches.is_empty()
+                            && let Err(e) =
                                 flush_batches(&store, &meta, batches, put_attempt_timeout, None)
                                     .await
-                            {
-                                error!(error = %e, "final Streamset flush on shutdown failed");
-                            }
+                        {
+                            error!(error = %e, "final Streamset flush on shutdown failed");
                         }
                         break;
                     }
                 }
             }
             _ = sync_sleep => {
-                sync_deadline = None;
-                if !pending.is_empty() {
-                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                        dispatch_pending!(permit);
+                if !buf.is_empty() {
+                    if let Ok(slot) = Arc::clone(&sem).try_acquire_owned() {
+                        dispatch(&mut buf, slot, &mut prev_commit_done);
                     } else {
-                        flush_wanted = true;
+                        buf.due = Due::Now;
                     }
+                } else {
+                    buf.due = Due::Idle;
                 }
             }
             _ = ticker.tick() => {
-                if !pending.is_empty() {
-                    if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
-                        dispatch_pending!(permit);
+                if !buf.is_empty() {
+                    if let Ok(slot) = Arc::clone(&sem).try_acquire_owned() {
+                        dispatch(&mut buf, slot, &mut prev_commit_done);
                     } else {
-                        flush_wanted = true;
-                        sync_deadline = None;
+                        buf.due = Due::Now;
                     }
                 }
             }
@@ -442,7 +424,7 @@ fn spawn_upload_with_permit(
     meta: Arc<dyn MetaStore>,
     permit: tokio::sync::OwnedSemaphorePermit,
     batches: Vec<PendingBatch>,
-    _byte_guards: Vec<ByteBudgetPermit>,
+    _byte_budget: Option<tokio::sync::OwnedSemaphorePermit>,
     put_attempt_timeout: Duration,
     prev_commit_done: Option<oneshot::Receiver<()>>,
     commit_done_tx: oneshot::Sender<()>,
@@ -450,7 +432,7 @@ fn spawn_upload_with_permit(
 ) {
     tokio::spawn(async move {
         let _permit = permit;
-        let _guards = _byte_guards;
+        let _budget = _byte_budget;
         if let Err(e) = flush_batches(
             &store,
             &meta,
@@ -618,99 +600,64 @@ async fn flush_batches(
     // the entire Streamset payload in RAM.
     let payload = PutPayload::from_iter(chunks);
 
-    // Retry transient ObjectStore PUT failures with per-attempt timeout and full-jitter
-    // exponential backoff (extra backoff on S3 `503 SlowDown`) so brief brownouts never
-    // drop committed batches and hung sockets never permanently pin upload permits.
-    const MAX_PUT_ATTEMPTS: u32 = 6;
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        let put_res =
-            tokio::time::timeout(put_attempt_timeout, store.put(&path, payload.clone())).await;
-        match put_res {
-            Ok(Ok(_)) => break,
-            Ok(Err(e)) if attempt < MAX_PUT_ATTEMPTS => {
-                let err_str = e.to_string();
-                let is_slowdown = err_str.contains("503") || err_str.contains("SlowDown");
-                let cap_ms = (10u64 << (attempt - 1).min(5)) * if is_slowdown { 3 } else { 1 };
-                let jitter_seed = (total_bytes as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ u64::from(attempt).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                let backoff_ms = 1 + (jitter_seed % cap_ms.max(1));
-                warn!(
-                    attempt,
-                    backoff_ms,
-                    is_slowdown,
-                    object_key = %object_key,
-                    error = %err_str,
-                    "transient ObjectStore PUT failure; retrying with full-jitter backoff"
-                );
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    // Retry transient ObjectStore PUT failures with per-attempt timeout and exponential backoff.
+    let put_res: Result<()> = async {
+        const MAX_PUT_ATTEMPTS: u32 = 6;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let err_msg =
+                match tokio::time::timeout(put_attempt_timeout, store.put(&path, payload.clone()))
+                    .await
+                {
+                    Ok(Ok(_)) => return Ok(()),
+                    Ok(Err(e)) => format!("{e}"),
+                    Err(_) => format!("timed out after {put_attempt_timeout:?}"),
+                };
+            if attempt >= MAX_PUT_ATTEMPTS {
+                anyhow::bail!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {err_msg}");
             }
-            Err(_) if attempt < MAX_PUT_ATTEMPTS => {
-                let cap_ms = 20u64 << (attempt - 1).min(5);
-                let backoff_ms = 1 + ((attempt as u64 * 17) % cap_ms.max(1));
-                warn!(
-                    attempt,
-                    backoff_ms,
-                    timeout = ?put_attempt_timeout,
-                    object_key = %object_key,
-                    "ObjectStore PUT attempt timed out; retrying"
-                );
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-            }
-            Ok(Err(e)) => {
-                // Preserve chained commit barrier transitivity: NEVER signal `commit_done_tx`
-                // before `prev_commit_done` completes, otherwise task C can overtake slow task A.
-                if let Some(prev) = prev_commit_done {
-                    let _ = prev.await;
-                }
-                let msg = format!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {e}");
-                for tx in acks {
-                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
-                }
-                return Err(e.into());
-            }
-            Err(_) => {
-                if let Some(prev) = prev_commit_done {
-                    let _ = prev.await;
-                }
-                let msg = format!(
-                    "S3 PUT timed out after {MAX_PUT_ATTEMPTS} attempts ({put_attempt_timeout:?}/attempt)"
-                );
-                for tx in acks {
-                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
-                }
-                return Err(anyhow::anyhow!("{msg}"));
-            }
+            let cap_ms = 10u64 << (attempt - 1).min(5);
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(attempt as u64, |d| d.subsec_nanos() as u64);
+            let backoff_ms = 1 + (now_ns % cap_ms.max(1));
+            warn!(
+                attempt,
+                backoff_ms,
+                object_key = %object_key,
+                error = %err_msg,
+                "transient ObjectStore PUT failure; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     }
-    // Wait for any earlier upload's metadata commit to finish before committing ours,
-    // guaranteeing strictly monotonic per-partition segment commits and watermark updates.
+    .await;
+
+    // Always await `prev_commit_done` before returning (success OR failure) so chained
+    // commit barrier transitivity is preserved and task C can never overtake slow task A.
     if let Some(prev) = prev_commit_done {
         let _ = prev.await;
     }
-    let meta_commit = Arc::clone(meta);
-    let commit_res =
-        match tokio::task::spawn_blocking(move || meta_commit.commit_streamset(&commits)).await {
-            Ok(res) => res,
-            Err(e) => {
-                let msg = format!("commit_streamset blocking task panicked: {e}");
-                for tx in acks {
-                    let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
-                }
-                return Err(anyhow::anyhow!("{msg}"));
-            }
-        };
-    if let Err(e) = commit_res {
+
+    let res = match put_res {
+        Ok(()) => {
+            run_meta_blocking(meta, "commit_streamset", move |m| {
+                m.commit_streamset(&commits)
+            })
+            .await
+        }
+        Err(e) => Err(e),
+    };
+
+    if let Err(e) = res {
         let msg = e.to_string();
         for tx in acks {
             let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
         }
-        return Err(e.into());
+        return Err(e);
     }
 
-    // Advance per-partition flushed watermarks and wake Mode-A sync waiters strictly
-    // AFTER both S3 persistence and MetaStore commit have succeeded.
     for (wm, next_off) in watermarks {
         wm.fetch_max(next_off, Ordering::Release);
     }
@@ -730,6 +677,18 @@ async fn flush_batches(
         partitions_flushed,
         bytes_flushed: total_bytes,
     })
+}
+
+async fn run_meta_blocking<T, E, F>(meta: &Arc<dyn MetaStore>, op: &'static str, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    E: Into<anyhow::Error> + Send + 'static,
+    F: FnOnce(&dyn MetaStore) -> std::result::Result<T, E> + Send + 'static,
+{
+    let m = Arc::clone(meta);
+    tokio::task::spawn_blocking(move || f(m.as_ref()).map_err(Into::into))
+        .await
+        .map_err(|e| anyhow::anyhow!("{op} blocking task panicked: {e}"))?
 }
 
 /// Summary of a single Phase-2 S3 Streamset garbage-collection pass.
@@ -755,10 +714,10 @@ pub async fn run_streamset_gc_once(
     now_ms: u64,
     dry_run: bool,
 ) -> Result<GcStats> {
-    let meta_list = Arc::clone(meta);
-    let eligible = tokio::task::spawn_blocking(move || meta_list.list_gc_eligible_objects(now_ms))
-        .await
-        .map_err(|e| anyhow::anyhow!("list_gc_eligible_objects task panicked: {e}"))??;
+    let eligible = run_meta_blocking(meta, "list_gc_eligible_objects", move |m| {
+        m.list_gc_eligible_objects(now_ms)
+    })
+    .await?;
 
     if eligible.is_empty() || dry_run {
         return Ok(GcStats {
@@ -774,12 +733,11 @@ pub async fn run_streamset_gc_once(
     for key in &eligible {
         // Release-mode fail-closed guard: NEVER physically delete an object if any
         // live partition still references it in metadata (even if tombstoned).
-        let meta_chk = Arc::clone(meta);
         let key_chk = key.clone();
-        let still_referenced =
-            tokio::task::spawn_blocking(move || meta_chk.is_object_referenced(&key_chk))
-                .await
-                .map_err(|e| anyhow::anyhow!("is_object_referenced task panicked: {e}"))??;
+        let still_referenced = run_meta_blocking(meta, "is_object_referenced", move |m| {
+            m.is_object_referenced(&key_chk)
+        })
+        .await?;
         if still_referenced {
             warn!(
                 object_key = %key,
@@ -800,11 +758,11 @@ pub async fn run_streamset_gc_once(
     }
 
     if !deleted.is_empty() {
-        let meta_done = Arc::clone(meta);
         let completed = deleted.clone();
-        tokio::task::spawn_blocking(move || meta_done.complete_gc_objects(&completed))
-            .await
-            .map_err(|e| anyhow::anyhow!("complete_gc_objects task panicked: {e}"))??;
+        run_meta_blocking(meta, "complete_gc_objects", move |m| {
+            m.complete_gc_objects(&completed)
+        })
+        .await?;
     }
 
     Ok(GcStats {
@@ -867,14 +825,11 @@ pub async fn run_orphan_s3_sweeper_once(
             stats.skipped_too_young += 1;
             continue;
         }
-        let meta_chk = Arc::clone(meta);
         let key_chk = key.clone();
-        let is_known = tokio::task::spawn_blocking(move || -> Result<bool> {
-            Ok(meta_chk.is_object_referenced(&key_chk)?
-                || meta_chk.is_object_pending_gc(&key_chk)?)
+        let is_known = run_meta_blocking(meta, "orphan_check", move |m| -> Result<bool> {
+            Ok(m.is_object_referenced(&key_chk)? || m.is_object_pending_gc(&key_chk)?)
         })
-        .await
-        .map_err(|e| anyhow::anyhow!("orphan check blocking task panicked: {e}"))??;
+        .await?;
         if is_known {
             continue;
         }
