@@ -149,8 +149,7 @@ impl SaslPlainAuth {
         Ok(self)
     }
 
-    /// Returns `true` if `principal` is authorized to read (`Fetch`/`ListOffsets`) from `topic`.
-    pub fn can_read(&self, principal: Option<&str>, topic: &str) -> bool {
+    fn can_access(&self, principal: Option<&str>, topic: &str, write: bool) -> bool {
         let Some(ref rules) = self.topic_acls else {
             return true;
         };
@@ -161,28 +160,20 @@ impl SaslPlainAuth {
             return false;
         };
         rules.iter().any(|r| {
-            r.allow_read
-                && r.principal == p
+            let perm = if write { r.allow_write } else { r.allow_read };
+            perm && r.principal == p
                 && (r.topic_prefix == "*" || topic.starts_with(&r.topic_prefix))
         })
     }
 
+    /// Returns `true` if `principal` is authorized to read (`Fetch`/`ListOffsets`) from `topic`.
+    pub fn can_read(&self, principal: Option<&str>, topic: &str) -> bool {
+        self.can_access(principal, topic, false)
+    }
+
     /// Returns `true` if `principal` is authorized to write (`Produce`) to `topic`.
     pub fn can_write(&self, principal: Option<&str>, topic: &str) -> bool {
-        let Some(ref rules) = self.topic_acls else {
-            return true;
-        };
-        if self.admins.is_some() && self.is_admin(principal) {
-            return true;
-        }
-        let Some(p) = principal else {
-            return false;
-        };
-        rules.iter().any(|r| {
-            r.allow_write
-                && r.principal == p
-                && (r.topic_prefix == "*" || topic.starts_with(&r.topic_prefix))
-        })
+        self.can_access(principal, topic, true)
     }
 
     /// Parses comma-separated `user:pass,user2:pass2` entries into a `SaslPlainAuth`.
@@ -241,7 +232,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Loads a PEM certificate chain and private key into a `tokio-rustls` `TlsAcceptor`.

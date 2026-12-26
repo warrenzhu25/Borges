@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use borges_storage::BrokerInfo;
 use bytes::Bytes;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 /// Fixed-seed 64-bit FNV-1a hash (deterministic across processes, OSes, and Rust versions).
 #[inline]
@@ -98,6 +98,24 @@ fn next_unique_member_id(seq: u64) -> String {
     format!("borges-m-{nonce:016x}-{seq}")
 }
 
+fn verify_member<'a>(
+    groups: &'a HashMap<String, GroupState>,
+    group_id: &str,
+    generation_id: i32,
+    member_id: &str,
+) -> Result<&'a GroupState, i16> {
+    let Some(group) = groups.get(group_id) else {
+        return Err(25); // UNKNOWN_MEMBER_ID
+    };
+    if !group.members.contains_key(member_id) {
+        return Err(25); // UNKNOWN_MEMBER_ID
+    }
+    if group.generation_id != generation_id {
+        return Err(22); // ILLEGAL_GENERATION
+    }
+    Ok(group)
+}
+
 /// Thread-safe Consumer Group Coordinator shared across connections on a broker.
 #[derive(Clone, Default)]
 pub struct GroupCoordinator {
@@ -117,7 +135,7 @@ impl GroupCoordinator {
         protocol_name: String,
         protocol_metadata: Bytes,
     ) -> JoinResult {
-        let mut groups = self.groups.write().await;
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let group = groups.entry(group_id.to_string()).or_default();
 
         let member_id = if requested_member_id.is_empty() {
@@ -179,16 +197,9 @@ impl GroupCoordinator {
         assignments: Vec<(String, Bytes)>,
     ) -> Result<Bytes, i16> {
         let wait_rx = {
-            let mut groups = self.groups.write().await;
-            let Some(group) = groups.get_mut(group_id) else {
-                return Err(25); // UNKNOWN_MEMBER_ID
-            };
-            if !group.members.contains_key(member_id) {
-                return Err(25); // UNKNOWN_MEMBER_ID
-            }
-            if group.generation_id != generation_id {
-                return Err(22); // ILLEGAL_GENERATION
-            }
+            let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            verify_member(&groups, group_id, generation_id, member_id)?;
+            let group = groups.get_mut(group_id).unwrap();
             let is_leader = group.leader_id.as_deref() == Some(member_id);
             if is_leader {
                 // Only the elected group leader may publish assignments for this generation.
@@ -229,17 +240,9 @@ impl GroupCoordinator {
             return Err(27); // REBALANCE_IN_PROGRESS
         }
 
-        let groups = self.groups.read().await;
-        let Some(group) = groups.get(group_id) else {
-            return Err(25);
-        };
-        if group.generation_id != generation_id {
-            return Err(22);
-        }
-        match group.members.get(member_id) {
-            Some(m) => Ok(m.assignment.clone()),
-            None => Err(25),
-        }
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        let group = verify_member(&groups, group_id, generation_id, member_id)?;
+        Ok(group.members[member_id].assignment.clone())
     }
 
     /// Validates `OffsetCommit` generation and membership fencing.
@@ -252,7 +255,7 @@ impl GroupCoordinator {
         generation_id: i32,
         member_id: &str,
     ) -> Result<(), i16> {
-        let groups = self.groups.read().await;
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
         if generation_id == -1 && member_id.is_empty() {
             // Standalone assign() consumer or AdminClient offset alter (allowed on unknown/empty groups).
             return match groups.get(group_id) {
@@ -260,37 +263,23 @@ impl GroupCoordinator {
                 _ => Ok(()),
             };
         }
-        let Some(group) = groups.get(group_id) else {
-            return Err(25); // UNKNOWN_MEMBER_ID
-        };
-        if !group.members.contains_key(member_id) {
-            return Err(25); // UNKNOWN_MEMBER_ID
-        }
-        if group.generation_id != generation_id {
-            return Err(22); // ILLEGAL_GENERATION
-        }
+        verify_member(&groups, group_id, generation_id, member_id)?;
         Ok(())
     }
 
     pub async fn heartbeat(&self, group_id: &str, generation_id: i32, member_id: &str) -> i16 {
-        let groups = self.groups.read().await;
-        let Some(group) = groups.get(group_id) else {
-            return 25; // UNKNOWN_MEMBER_ID
-        };
-        if !group.members.contains_key(member_id) {
-            return 25; // UNKNOWN_MEMBER_ID
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        match verify_member(&groups, group_id, generation_id, member_id) {
+            Ok(_) => 0,
+            Err(code) => code,
         }
-        if group.generation_id != generation_id {
-            return 22; // ILLEGAL_GENERATION
-        }
-        0
     }
 
     /// Removes the specified members from `group_id`, returning per-member error codes
     /// (`0` if removed, `25 UNKNOWN_MEMBER_ID` if absent). Bumps `generation_id` when at
     /// least one member was removed and remaining members must rebalance.
     pub async fn leave_group(&self, group_id: &str, member_ids: &[String]) -> Vec<(String, i16)> {
-        let mut groups = self.groups.write().await;
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let Some(group) = groups.get_mut(group_id) else {
             return member_ids.iter().map(|id| (id.clone(), 25)).collect();
         };
@@ -316,12 +305,23 @@ impl GroupCoordinator {
     /// Evicts any cached in-memory group state when this broker is no longer the
     /// Rendezvous coordinator for `group_id`.
     pub async fn evict_group(&self, group_id: &str) {
-        self.groups.write().await.remove(group_id);
+        if !self
+            .groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(group_id)
+        {
+            return;
+        }
+        self.groups
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(group_id);
     }
 
     /// Lists all active consumer groups currently coordinated by this broker.
     pub async fn list_groups(&self) -> Vec<(String, String)> {
-        let groups = self.groups.read().await;
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
         groups
             .iter()
             .map(|(gid, g)| {
@@ -340,7 +340,7 @@ impl GroupCoordinator {
         &self,
         group_id: &str,
     ) -> Option<(String, String, Vec<MemberState>)> {
-        let groups = self.groups.read().await;
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
         let g = groups.get(group_id)?;
         let state = if g.members.is_empty() {
             "Empty"
@@ -357,7 +357,7 @@ impl GroupCoordinator {
     /// Deletes an empty consumer group (`DeleteGroups`).
     /// Returns Kafka error code: `0` (NONE), `68` (NON_EMPTY_GROUP), or `69` (GROUP_ID_NOT_FOUND).
     pub async fn delete_group(&self, group_id: &str) -> i16 {
-        let mut groups = self.groups.write().await;
+        let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
         match groups.get(group_id) {
             None => 69,                             // GROUP_ID_NOT_FOUND
             Some(g) if !g.members.is_empty() => 68, // NON_EMPTY_GROUP
