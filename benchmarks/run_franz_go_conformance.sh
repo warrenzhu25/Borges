@@ -21,8 +21,8 @@ trap cleanup EXIT
 
 if [[ ! -d "$FRANZ_DIR/.git" ]]; then
   git clone --no-checkout https://github.com/twmb/franz-go.git "$FRANZ_DIR"
-  git -C "$FRANZ_DIR" checkout --detach "$FRANZ_COMMIT"
 fi
+git -C "$FRANZ_DIR" checkout --force --detach "$FRANZ_COMMIT" >/dev/null 2>&1
 
 if [[ ! -x "$BIN" ]]; then
   cargo build --release --bin borges-broker
@@ -61,7 +61,7 @@ if grep -q "no tests to run" "$WORK/go_test.log"; then
 fi
 
 PASS_COUNT="$(grep -c '^--- PASS:' "$WORK/go_test.log" || true)"
-SKIP_COUNT="$(grep -c '^--- SKIP:' "$WORK/go_test.log" || true)"
+SKIP_COUNT="$(grep -cE '^[[:space:]]*--- SKIP:' "$WORK/go_test.log" || true)"
 echo "=== franz-go positive evidence: PASS=$PASS_COUNT (min=$MIN_KGO_PASS), SKIP=$SKIP_COUNT (max=$MAX_KGO_SKIP) ==="
 
 if [[ "$PASS_COUNT" -lt "$MIN_KGO_PASS" ]]; then

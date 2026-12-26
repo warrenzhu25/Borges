@@ -29,8 +29,8 @@ if [[ ! -x "$WEED" ]]; then
 fi
 if [[ ! -d "$FRANZ_DIR/.git" ]]; then
   git clone --no-checkout https://github.com/twmb/franz-go.git "$FRANZ_DIR"
-  git -C "$FRANZ_DIR" checkout --detach "$FRANZ_COMMIT"
 fi
+git -C "$FRANZ_DIR" checkout --force --detach "$FRANZ_COMMIT" >/dev/null 2>&1
 if [[ ! -x "$BIN" ]]; then
   cargo build --release --bin borges-broker
 fi
@@ -84,6 +84,10 @@ SKIP_REGEX+="TestShareGroup|TestShareGroupETL|TestShareGroupAckOnClose|TestShare
 SKIP_REGEX+="TestTxnEtl|TestGroupETL|Test848RegexBrokerResolves|"
 SKIP_REGEX+="TestIssueFetchLargerThanBrokerMaxReadBytes|TestClient_ProduceLargeMessages"
 SKIP_REGEX+=")$"
+if [[ -z "$SKIP_REGEX" || "$SKIP_REGEX" == *"||"* || "$SKIP_REGEX" == *"(|"* || "$SKIP_REGEX" == *"|)"* ]]; then
+  echo "ERROR: malformed SKIP_REGEX: $SKIP_REGEX" >&2
+  exit 1
+fi
 
 cd "$FRANZ_DIR"
 KGO_SEEDS=127.0.0.1:19791,127.0.0.1:19792,127.0.0.1:19793 KGO_TEST_RF=1 KGO_TEST_RECORDS=200 \
@@ -94,7 +98,7 @@ if grep -q "no tests to run" "$WORK/go_test.log"; then
   exit 1
 fi
 PASS_COUNT="$(grep -c '^--- PASS:' "$WORK/go_test.log" || true)"
-SKIP_COUNT="$(grep -c '^--- SKIP:' "$WORK/go_test.log" || true)"
+SKIP_COUNT="$(grep -cE '^[[:space:]]*--- SKIP:' "$WORK/go_test.log" || true)"
 echo "=== 3-Broker Raft franz-go positive evidence: PASS=$PASS_COUNT (min=$MIN_KGO_PASS), SKIP=$SKIP_COUNT (max=$MAX_KGO_SKIP) ==="
 test "$PASS_COUNT" -ge "$MIN_KGO_PASS"
 test "$SKIP_COUNT" -le "$MAX_KGO_SKIP"
