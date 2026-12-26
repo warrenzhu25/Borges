@@ -10,6 +10,7 @@
 # - Also runs `twmb/franz-go` conformance suite against the live 3-broker Raft cluster.
 
 set -euo pipefail
+shopt -s inherit_errexit
 
 KAFKA_BIN="${KAFKA_BIN:-/tmp/bench-native/kafka/bin}"
 WEED="${WEED:-/tmp/bench-native/weed}"
@@ -173,31 +174,50 @@ echo "=== [2/5] Starting Kafka 4.x VerifiableProducer (1,200 msgs, Mode A RPO=0,
   >"$WORK/producer.jsonl" 2>"$WORK/producer.err" &
 PRODPID=$!
 
-sleep 1.8
+# Wait until producer has genuinely started writing (>= 30 acks) before Fault 1.
+for _ in $(seq 1 100); do
+  [[ -f "$WORK/producer.jsonl" ]] && [[ "$(grep -c '"name":"producer_send_success"' "$WORK/producer.jsonl" || true)" -ge 30 ]] && break
+  sleep 0.1
+done
+kill -0 "$B4" 2>/dev/null || { echo "ERROR: B4 died prematurely before Fault 1!" >&2; exit 1; }
+kill -0 "$PRODPID" 2>/dev/null || { echo "ERROR: producer exited prematurely before Fault 1!" >&2; exit 1; }
 echo "=== [3/5] CHAOS FAULT 1: kill -9 Stateless Data Broker #4 mid-stream ==="
-kill -9 "$B4" 2>/dev/null || true; B4=""
+kill -9 "$B4"; wait "$B4" 2>/dev/null || true; B4=""
 
-sleep 2.0
-# Discover current Raft Leader dynamically from Prometheus /metrics!
+sleep 1.5
+# Discover current Raft Leader dynamically from Prometheus /metrics and verify NO split-brain!
 LEADER_ID=""
+LEADER_COUNT=0
 for id in 1 2 3; do
   if curl -fsS "http://127.0.0.1:1980$id/metrics" | grep -qx "borges_raft_is_leader 1"; then
     LEADER_ID="$id"
-    break
+    LEADER_COUNT=$((LEADER_COUNT + 1))
   fi
 done
+if [[ "$LEADER_COUNT" -ne 1 ]]; then
+  echo "ERROR: expected exactly 1 Raft leader, found $LEADER_COUNT!" >&2
+  exit 1
+fi
 echo "=== [3/5] CHAOS FAULT 2: kill -9 live Raft Controller Leader (Broker #$LEADER_ID) mid-stream ==="
-if [[ "$LEADER_ID" == "1" ]]; then kill -9 "$B1"; B1="";
-elif [[ "$LEADER_ID" == "2" ]]; then kill -9 "$B2"; B2="";
-elif [[ "$LEADER_ID" == "3" ]]; then kill -9 "$B3"; B3="";
+if [[ "$LEADER_ID" == "1" ]]; then kill -9 "$B1"; wait "$B1" 2>/dev/null || true; B1="";
+elif [[ "$LEADER_ID" == "2" ]]; then kill -9 "$B2"; wait "$B2" 2>/dev/null || true; B2="";
+elif [[ "$LEADER_ID" == "3" ]]; then kill -9 "$B3"; wait "$B3" 2>/dev/null || true; B3="";
 else echo "ERROR: Could not find Raft leader from /metrics!"; exit 1; fi
 
-sleep 2.0
+sleep 1.5
 echo "=== [3/5] CHAOS FAULT 3: Injecting 2.5s S3 TCP blackhole via Chaos Proxy ==="
 touch "$WORK/s3_blackhole"
-sleep 2.5
+sleep 0.4
+ACKED_DURING_START="$(grep -c '"name":"producer_send_success"' "$WORK/producer.jsonl" || true)"
+sleep 2.1
+ACKED_DURING_END="$(grep -c '"name":"producer_send_success"' "$WORK/producer.jsonl" || true)"
 rm -f "$WORK/s3_blackhole"
-echo "S3 Chaos Proxy restored."
+BLACKHOLE_DELTA=$((ACKED_DURING_END - ACKED_DURING_START))
+echo "S3 Chaos Proxy restored (acks during S3 blackhole window: delta=$BLACKHOLE_DELTA)."
+if [[ "$BLACKHOLE_DELTA" -gt 10 ]]; then
+  echo "ERROR: Mode A fake-ACK suspected — $BLACKHOLE_DELTA acks succeeded during S3 blackhole!" >&2
+  exit 1
+fi
 
 # Restart killed Raft controller from its persistent redb directory
 if [[ -n "$LEADER_ID" ]]; then
@@ -205,6 +225,7 @@ if [[ -n "$LEADER_ID" ]]; then
   new_pid=$(start_controller "$LEADER_ID" "1969$LEADER_ID" "1970$LEADER_ID" "1980$LEADER_ID" "")
   eval "B$LEADER_ID=$new_pid"
   for _ in $(seq 1 100); do ss -ltn "sport = :1969$LEADER_ID" | grep -q ":1969$LEADER_ID" && break; sleep 0.1; done
+  ss -ltn "sport = :1969$LEADER_ID" | grep -q ":1969$LEADER_ID" || { echo "ERROR: restarted controller #$LEADER_ID failed to open port!" >&2; exit 1; }
 fi
 
 echo "Waiting for VerifiableProducer to complete all 1,200 messages..."
@@ -216,8 +237,8 @@ echo "=== [4/5] Running Kafka 4.x ConsoleConsumer + Exact Value-Set History Orac
   --bootstrap-server 127.0.0.1:19691,127.0.0.1:19692,127.0.0.1:19693 \
   --topic chaos-verify \
   --from-beginning \
-  --property print.partition=true \
-  --property print.offset=true \
+  --formatter-property print.partition=true \
+  --formatter-property print.offset=true \
   --timeout-ms 10000 \
   >"$WORK/consumed.tsv" 2>"$WORK/consumer.err" || true
 
@@ -237,12 +258,25 @@ echo "Prometheus aggregate borges_produce_requests_total = $TOTAL_PRODUCE"
 [[ "$TOTAL_PRODUCE" -gt 0 ]]
 
 echo "=== [5/5] Running twmb/franz-go conformance suite against LIVE 3-broker Raft cluster ==="
-if [[ -d "$FRANZ_DIR" ]]; then
-  (
-    cd "$FRANZ_DIR"
-    KGO_SEEDS=127.0.0.1:19691,127.0.0.1:19692,127.0.0.1:19693 KGO_TEST_RF=1 KGO_TEST_RECORDS=200 \
-      go test -count=1 -v -timeout 45s ./pkg/kgo \
-      -run "^(TestPing|TestUnknownGroupOffsetFetchPinned|TestGroupSimple|TestConsumeTopicRetrieval|TestDirectPartitionPurge|TestPooling|TestAddRemovePartitions)$"
-  )
+FRANZ_COMMIT="${FRANZ_COMMIT:-d440928ec96bbadbacbaa3b80cb7913627e0d25b}"
+if [[ ! -d "$FRANZ_DIR/.git" ]]; then
+  git clone --no-checkout https://github.com/twmb/franz-go.git "$FRANZ_DIR"
 fi
-echo "=== LIVE 4-BROKER CHAOS + OBSERVABILITY + 3-BROKER FRANZ-GO SUITE PASSED ==="
+git -C "$FRANZ_DIR" checkout --force --detach "$FRANZ_COMMIT" >/dev/null 2>&1
+(
+  cd "$FRANZ_DIR"
+  KGO_SEEDS=127.0.0.1:19691,127.0.0.1:19692,127.0.0.1:19693 KGO_TEST_RF=1 KGO_TEST_RECORDS=200 \
+    go test -count=1 -v -timeout 45s ./pkg/kgo \
+    -run "^(TestPing|TestUnknownGroupOffsetFetchPinned|TestGroupSimple|TestConsumeTopicRetrieval|TestDirectPartitionPurge|TestPooling|TestAddRemovePartitions)$" \
+    | tee "$WORK/franz_7.log"
+)
+if grep -q "no tests to run" "$WORK/franz_7.log"; then
+  echo "ERROR: franz-go 7-test suite matched 0 tests!" >&2
+  exit 1
+fi
+FRANZ7_PASS="$(grep -c '^--- PASS:' "$WORK/franz_7.log" || true)"
+if [[ "$FRANZ7_PASS" -lt 7 ]]; then
+  echo "ERROR: expected 7 franz-go tests to pass, got $FRANZ7_PASS" >&2
+  exit 1
+fi
+echo "=== LIVE 4-BROKER CHAOS + OBSERVABILITY + 3-BROKER FRANZ-GO SUITE PASSED ($FRANZ7_PASS/7) ==="
