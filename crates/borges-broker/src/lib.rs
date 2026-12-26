@@ -15,7 +15,6 @@ use borges_proto::{
 use borges_storage::{ClusterMeta, StorageManager};
 use bytes::{Bytes, BytesMut};
 use coordinator::{GroupCoordinator, select_group_coordinator};
-use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, BrokerId, CreatePartitionsRequest,
     CreatePartitionsResponse, CreateTopicsRequest, CreateTopicsResponse, DeleteGroupsRequest,
@@ -220,29 +219,29 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-/// Handles a single Kafka connection (plain TCP or TLS) with zero-spawn in-connection
-/// pipelining, bounded frame size protection, and optional SASL/PLAIN authentication.
-async fn drain_in_flight<F, W>(
-    in_flight: &mut FuturesOrdered<F>,
-    writer: &mut W,
-    in_flight_produces: &mut usize,
-    prev_stateful_done: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<()>
-where
-    F: std::future::Future<Output = Result<(Bytes, bool)>>,
-    W: AsyncWrite + Unpin,
-{
-    while let Some(res) = in_flight.next().await {
-        let (bytes, _) = res?;
-        if !bytes.is_empty() {
-            writer.write_all(&bytes).await?;
-        }
-    }
-    *in_flight_produces = 0;
-    *prev_stateful_done = None;
-    Ok(())
+/// Ordered response item passed from the connection reader loop to the writer loop.
+enum PendingResponse {
+    /// Already-encoded response bytes (non-Produce requests and SASL responses).
+    Ready(Bytes),
+    /// Pipelined `Produce` already enqueued into partition FIFO mailboxes; awaited by
+    /// the writer loop strictly in arrival order.
+    Produce {
+        pending: PendingProduce,
+        started: std::time::Instant,
+        body_len: u64,
+    },
+    /// Causal barrier: writer drains and flushes all preceding responses before
+    /// acknowledging the reader so non-Produce requests observe prior `Produce` writes.
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
+/// Handles a single Kafka connection (plain TCP or TLS) using a clean two-loop
+/// `read_loop -> bounded FIFO channel -> write_loop` pipeline:
+/// - `Produce` requests enqueue into partition mailboxes synchronously in arrival order
+///   and hand their completion handles to `write_loop`, allowing full group-commit
+///   coalescing across pipelined requests.
+/// - Non-`Produce` requests wait on a `Barrier` if any `Produce` is in flight, then
+///   execute inline in `read_loop`, structurally eliminating `FuturesOrdered` deadlocks.
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S>(
     socket: S,
@@ -260,271 +259,266 @@ where
     metrics.active_connections.fetch_add(1, Ordering::Relaxed);
     let _conn_guard = ActiveConnGuard(Arc::clone(&metrics));
     const MAX_IN_FLIGHT: usize = 16;
-    let (mut reader, mut writer) = tokio::io::split(socket);
-    let mut read_buf = BytesMut::with_capacity(64 * 1024);
-    let mut coalesced = BytesMut::with_capacity(64 * 1024);
-    let mut in_flight = FuturesOrdered::new();
-    // Tracks whether `in_flight` currently holds pipelined Produce completions or
-    // non-Produce stateful requests so cross-API causal order (CreateTopics->Produce,
-    // Produce->Fetch/OffsetCommit/DeleteTopics) is preserved without blocking
-    // consecutive pipelined Produce batches from coalescing into WAL group commits.
-    let mut in_flight_produces: usize = 0;
-    let mut prev_stateful_done: Option<tokio::sync::oneshot::Receiver<()>> = None;
-    let mut eof = false;
-    let mut authenticated = sasl_auth.is_none();
-    let mut is_admin = sasl_auth.is_none();
-    let mut principal: Option<String> = None;
-
     const PRE_AUTH_MAX_FRAME_BYTES: usize = 512 * 1024;
-    loop {
-        let mut frame_limit = if authenticated {
-            max_request_bytes
-        } else {
-            max_request_bytes.min(PRE_AUTH_MAX_FRAME_BYTES)
-        };
-        while in_flight.len() < MAX_IN_FLIGHT
-            && let Some(mut frame) = try_split_frame_bounded(&mut read_buf, frame_limit)?
-        {
-            let (api_key, header) = decode_request_header(&mut frame)?;
-            if !authenticated {
-                match api_key {
-                    ApiKey::ApiVersions => {}
-                    ApiKey::SaslHandshake => {
-                        // Drain any earlier pipelined pre-auth responses (e.g. ApiVersions)
-                        // before writing the SASL response to preserve strict FIFO order.
-                        drain_in_flight(
-                            &mut in_flight,
-                            &mut writer,
-                            &mut in_flight_produces,
-                            &mut prev_stateful_done,
-                        )
-                        .await?;
-                        let req =
-                            SaslHandshakeRequest::decode(&mut frame, header.request_api_version)?;
-                        let code = if req.mechanism.as_str() == "PLAIN" {
-                            0
-                        } else {
-                            33 // UNSUPPORTED_SASL_MECHANISM
-                        };
-                        let resp = SaslHandshakeResponse::default()
-                            .with_error_code(code)
-                            .with_mechanisms(vec![StrBytes::from_static_str("PLAIN")]);
-                        let wire = encode_response(
-                            header.correlation_id,
-                            header.request_api_version,
-                            &resp,
-                        )?;
-                        writer.write_all(&wire).await?;
-                        continue;
-                    }
-                    ApiKey::SaslAuthenticate => {
-                        drain_in_flight(
-                            &mut in_flight,
-                            &mut writer,
-                            &mut in_flight_produces,
-                            &mut prev_stateful_done,
-                        )
-                        .await?;
-                        let req = SaslAuthenticateRequest::decode(
-                            &mut frame,
-                            header.request_api_version,
-                        )?;
-                        let verified_user = sasl_auth
-                            .as_ref()
-                            .and_then(|a| a.verify_plain(&req.auth_bytes));
-                        let ok = verified_user.is_some();
-                        let (code, err_msg) = if let Some(ref user) = verified_user {
-                            authenticated = true;
-                            is_admin = sasl_auth
-                                .as_ref()
-                                .is_none_or(|a| a.is_admin(Some(user.as_str())));
-                            principal = Some(user.clone());
-                            (0, None)
-                        } else {
-                            (
-                                58, // SASL_AUTHENTICATION_FAILED
-                                Some(StrBytes::from_static_str(
-                                    "SASL/PLAIN authentication failed",
-                                )),
-                            )
-                        };
-                        let resp = SaslAuthenticateResponse::default()
-                            .with_error_code(code)
-                            .with_error_message(err_msg);
-                        let wire = encode_response(
-                            header.correlation_id,
-                            header.request_api_version,
-                            &resp,
-                        )?;
-                        writer.write_all(&wire).await?;
-                        if !ok {
-                            anyhow::bail!("SASL/PLAIN authentication failed");
+    const WRITE_COALESCE_CAP: usize = 256 * 1024;
+
+    let (mut reader, mut writer) = tokio::io::split(socket);
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<PendingResponse>(MAX_IN_FLIGHT);
+    let writer_failed = Arc::new(tokio::sync::Notify::new());
+
+    let writer_failed_r = Arc::clone(&writer_failed);
+    let metrics_r = Arc::clone(&metrics);
+    let read_loop = async move {
+        let mut read_buf = BytesMut::with_capacity(64 * 1024);
+        let mut has_pending_produce = false;
+        let mut authenticated = sasl_auth.is_none();
+        let mut is_admin = sasl_auth.is_none();
+        let mut principal: Option<String> = None;
+
+        loop {
+            let mut frame_limit = if authenticated {
+                max_request_bytes
+            } else {
+                max_request_bytes.min(PRE_AUTH_MAX_FRAME_BYTES)
+            };
+            while let Some(mut frame) = try_split_frame_bounded(&mut read_buf, frame_limit)? {
+                let (api_key, header) = decode_request_header(&mut frame)?;
+                if !authenticated {
+                    match api_key {
+                        ApiKey::ApiVersions => {}
+                        ApiKey::SaslHandshake => {
+                            let req = SaslHandshakeRequest::decode(
+                                &mut frame,
+                                header.request_api_version,
+                            )?;
+                            let code = if req.mechanism.as_str() == "PLAIN" {
+                                0
+                            } else {
+                                33 // UNSUPPORTED_SASL_MECHANISM
+                            };
+                            let resp = SaslHandshakeResponse::default()
+                                .with_error_code(code)
+                                .with_mechanisms(vec![StrBytes::from_static_str("PLAIN")]);
+                            let wire = encode_response(
+                                header.correlation_id,
+                                header.request_api_version,
+                                &resp,
+                            )?;
+                            if resp_tx.send(PendingResponse::Ready(wire)).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
                         }
-                        // Immediately upgrade `frame_limit` in-place and `continue` (not `break`)
-                        // so any pipelined post-auth frame already buffered in `read_buf` is
-                        // processed without stalling in `tokio::select!`.
-                        frame_limit = max_request_bytes;
-                        continue;
-                    }
-                    other => {
-                        anyhow::bail!("rejecting unauthenticated Kafka request {other:?}");
+                        ApiKey::SaslAuthenticate => {
+                            let req = SaslAuthenticateRequest::decode(
+                                &mut frame,
+                                header.request_api_version,
+                            )?;
+                            let verified_user = sasl_auth
+                                .as_ref()
+                                .and_then(|a| a.verify_plain(&req.auth_bytes));
+                            let ok = verified_user.is_some();
+                            let (code, err_msg) = if let Some(ref user) = verified_user {
+                                authenticated = true;
+                                is_admin = sasl_auth
+                                    .as_ref()
+                                    .is_none_or(|a| a.is_admin(Some(user.as_str())));
+                                principal = Some(user.clone());
+                                (0, None)
+                            } else {
+                                (
+                                    58, // SASL_AUTHENTICATION_FAILED
+                                    Some(StrBytes::from_static_str(
+                                        "SASL/PLAIN authentication failed",
+                                    )),
+                                )
+                            };
+                            let resp = SaslAuthenticateResponse::default()
+                                .with_error_code(code)
+                                .with_error_message(err_msg);
+                            let wire = encode_response(
+                                header.correlation_id,
+                                header.request_api_version,
+                                &resp,
+                            )?;
+                            if resp_tx.send(PendingResponse::Ready(wire)).await.is_err() {
+                                return Ok(());
+                            }
+                            if !ok {
+                                anyhow::bail!("SASL/PLAIN authentication failed");
+                            }
+                            frame_limit = max_request_bytes;
+                            continue;
+                        }
+                        other => {
+                            anyhow::bail!("rejecting unauthenticated Kafka request {other:?}");
+                        }
                     }
                 }
-            }
-            if api_key == ApiKey::Produce {
-                // If an earlier non-Produce stateful request (e.g. CreateTopics) is queued
-                // in `in_flight`, we MUST drive `in_flight` to completion via `drain_in_flight`
-                // rather than awaiting `prev_stateful_done` directly (since `FuturesOrdered`
-                // only makes progress when polled!).
-                if prev_stateful_done.is_some() {
-                    drain_in_flight(
-                        &mut in_flight,
-                        &mut writer,
-                        &mut in_flight_produces,
-                        &mut prev_stateful_done,
+
+                if api_key == ApiKey::Produce {
+                    let started = std::time::Instant::now();
+                    let body_len = frame.len() as u64;
+                    let pending = enqueue_produce_request(
+                        header.request_api_version,
+                        header.correlation_id,
+                        &mut frame,
+                        &storage,
+                        cluster.as_deref(),
+                        sasl_auth.as_ref(),
+                        principal.as_deref(),
                     )
                     .await?;
-                }
-                let started = std::time::Instant::now();
-                let body_len = frame.len() as u64;
-                let pending = enqueue_produce_request(
-                    header.request_api_version,
-                    header.correlation_id,
-                    &mut frame,
-                    &storage,
-                    cluster.as_deref(),
-                    sasl_auth.as_ref(),
-                    principal.as_deref(),
-                )
-                .await?;
-                let met = Arc::clone(&metrics);
-                in_flight_produces += 1;
-                in_flight.push_back(futures::future::Either::Left(async move {
-                    let res = finish_produce_request(pending).await;
-                    met.produce_latency.observe(started.elapsed());
-                    met.produce_requests_total.fetch_add(1, Ordering::Relaxed);
-                    met.produce_bytes_total
-                        .fetch_add(body_len, Ordering::Relaxed);
-                    if res.is_err() {
-                        met.produce_errors_total.fetch_add(1, Ordering::Relaxed);
+                    if resp_tx
+                        .send(PendingResponse::Produce {
+                            pending,
+                            started,
+                            body_len,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
                     }
-                    res.map(|b| (b, true))
-                }));
-                continue;
-            }
-            // If pipelined Produce requests are in flight and a non-Produce request arrives
-            // on the same connection (e.g. Fetch/ListOffsets/OffsetCommit/DeleteTopics),
-            // drain those Produce completions first to preserve read-your-own-writes and
-            // cross-API causal order with zero overhead on pure Producer/Consumer sockets.
-            if in_flight_produces > 0 {
-                drain_in_flight(
-                    &mut in_flight,
-                    &mut writer,
-                    &mut in_flight_produces,
-                    &mut prev_stateful_done,
-                )
-                .await?;
-            }
-            let is_stateful = matches!(
-                api_key,
-                ApiKey::OffsetCommit
-                    | ApiKey::JoinGroup
-                    | ApiKey::SyncGroup
-                    | ApiKey::LeaveGroup
-                    | ApiKey::CreateTopics
-                    | ApiKey::DeleteTopics
-                    | ApiKey::CreatePartitions
-                    | ApiKey::IncrementalAlterConfigs
-                    | ApiKey::DeleteGroups
-                    | ApiKey::InitProducerId
-            );
-            let (wait_prev, signal_done) = if is_stateful {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                (prev_stateful_done.replace(rx), Some(tx))
-            } else {
-                (None, None)
-            };
-            let cfg = Arc::clone(&config);
-            let st = storage.clone();
-            let coord = coordinator.clone();
-            let cl = cluster.clone();
-            let met = Arc::clone(&metrics);
-            let sa = sasl_auth.clone();
-            let pr = principal.clone();
-            in_flight.push_back(futures::future::Either::Right(async move {
-                if let Some(prev) = wait_prev {
-                    let _ = prev.await;
+                    has_pending_produce = true;
+                    continue;
                 }
-                let res = dispatch_request_owned(
+
+                // Wait for any earlier pipelined Produce requests to finish persisting before
+                // executing a non-Produce request (preserves read-your-own-writes and causal order).
+                if has_pending_produce {
+                    let (b_tx, b_rx) = tokio::sync::oneshot::channel();
+                    if resp_tx.send(PendingResponse::Barrier(b_tx)).await.is_err() {
+                        return Ok(());
+                    }
+                    let _ = b_rx.await;
+                    has_pending_produce = false;
+                }
+
+                let wire = dispatch_request_owned(
                     api_key,
                     header.request_api_version,
                     header.correlation_id,
                     frame,
-                    cfg,
-                    st,
-                    coord,
-                    cl,
-                    met,
+                    Arc::clone(&config),
+                    storage.clone(),
+                    coordinator.clone(),
+                    cluster.clone(),
+                    Arc::clone(&metrics_r),
                     is_admin,
-                    sa,
-                    pr,
+                    sasl_auth.clone(),
+                    principal.clone(),
                 )
-                .await;
-                if let Some(tx) = signal_done {
-                    let _ = tx.send(());
+                .await?;
+                if resp_tx.send(PendingResponse::Ready(wire)).await.is_err() {
+                    return Ok(());
                 }
-                res.map(|b| (b, false))
-            }));
+            }
+
+            let n = tokio::select! {
+                biased;
+                _ = writer_failed_r.notified() => return Ok(()),
+                res = reader.read_buf(&mut read_buf) => res?,
+            };
+            if n == 0 {
+                break;
+            }
         }
+        Ok::<(), anyhow::Error>(())
+    };
 
-        if eof && in_flight.is_empty() {
-            break;
-        }
+    let write_loop = async move {
+        let mut coalesced = BytesMut::with_capacity(64 * 1024);
+        let mut peeked: Option<PendingResponse> = None;
 
-        tokio::select! {
-            biased;
+        loop {
+            let first = match peeked.take() {
+                Some(p) => p,
+                None => match resp_rx.recv().await {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
 
-            Some(res) = in_flight.next(), if !in_flight.is_empty() => {
-                let (first, first_is_produce) = res?;
-                if first_is_produce {
-                    in_flight_produces -= 1;
+            match first {
+                PendingResponse::Ready(bytes) => {
+                    if !bytes.is_empty() {
+                        coalesced.extend_from_slice(&bytes);
+                    }
                 }
-                // Coalesce any additional already-completed FIFO responses into a single
-                // TCP write syscall; skip empty responses (e.g. `Produce(acks=0)`).
-                if let Some(Some(second_res)) = in_flight.next().now_or_never() {
-                    let (second, second_is_produce) = second_res?;
-                    if second_is_produce {
-                        in_flight_produces -= 1;
+                PendingResponse::Produce {
+                    pending,
+                    started,
+                    body_len,
+                } => {
+                    let res = finish_produce_request(pending).await;
+                    metrics.produce_latency.observe(started.elapsed());
+                    metrics
+                        .produce_requests_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    metrics
+                        .produce_bytes_total
+                        .fetch_add(body_len, Ordering::Relaxed);
+                    if res.is_err() {
+                        metrics.produce_errors_total.fetch_add(1, Ordering::Relaxed);
                     }
-                    coalesced.clear();
-                    coalesced.extend_from_slice(&first);
-                    coalesced.extend_from_slice(&second);
-                    while let Some(Some(next_res)) = in_flight.next().now_or_never() {
-                        let (next_bytes, next_is_produce) = next_res?;
-                        if next_is_produce {
-                            in_flight_produces -= 1;
-                        }
-                        coalesced.extend_from_slice(&next_bytes);
+                    let bytes = res?;
+                    if !bytes.is_empty() {
+                        coalesced.extend_from_slice(&bytes);
                     }
+                }
+                PendingResponse::Barrier(tx) => {
                     if !coalesced.is_empty() {
                         writer.write_all(&coalesced).await?;
+                        coalesced.clear();
                     }
-                } else if !first.is_empty() {
-                    writer.write_all(&first).await?;
-                }
-                if in_flight.is_empty() {
-                    prev_stateful_done = None;
+                    let _ = tx.send(());
+                    continue;
                 }
             }
 
-            read_res = reader.read_buf(&mut read_buf), if !eof && in_flight.len() < MAX_IN_FLIGHT => {
-                if read_res? == 0 {
-                    eof = true;
+            // Non-blocking coalesce of any immediately ready trailing responses into a single
+            // TCP write syscall (never await an unready Produce just to coalesce).
+            while coalesced.len() < WRITE_COALESCE_CAP {
+                match resp_rx.try_recv() {
+                    Ok(PendingResponse::Ready(bytes)) => {
+                        if !bytes.is_empty() {
+                            coalesced.extend_from_slice(&bytes);
+                        }
+                    }
+                    Ok(PendingResponse::Barrier(tx)) => {
+                        if !coalesced.is_empty() {
+                            writer.write_all(&coalesced).await?;
+                            coalesced.clear();
+                        }
+                        let _ = tx.send(());
+                        break;
+                    }
+                    Ok(next @ PendingResponse::Produce { .. }) => {
+                        peeked = Some(next);
+                        break;
+                    }
+                    Err(_) => break,
                 }
+            }
+
+            if !coalesced.is_empty() {
+                writer.write_all(&coalesced).await?;
+                coalesced.clear();
             }
         }
-    }
+        Ok::<(), anyhow::Error>(())
+    };
 
+    let (read_res, write_res) = tokio::join!(read_loop, async {
+        let res = write_loop.await;
+        if res.is_err() {
+            writer_failed.notify_one();
+        }
+        res
+    });
+    read_res?;
+    write_res?;
     Ok(())
 }
 
