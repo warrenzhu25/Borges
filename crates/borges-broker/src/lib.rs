@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Result;
-use borges_proto::{
-    decode_request_header, encode_response, encode_response_with_capacity, try_split_frame_bounded,
-};
+use borges_proto::{decode_request_header, encode_response, try_split_frame_bounded};
 use borges_storage::{ClusterMeta, StorageManager};
 use bytes::{Bytes, BytesMut};
 use coordinator::{GroupCoordinator, select_group_coordinator};
@@ -1458,13 +1456,11 @@ async fn dispatch_request(
                 }
             };
 
-            let mut total_records_bytes = 0usize;
             let topic_resps = if resolved.len() == 1 && resolved[0].1.len() == 1 {
                 let (topic_name, mut parts) = resolved.into_iter().next().unwrap();
                 let (pid, fetch_offset, p_max, access) = parts.pop().unwrap();
-                let (len, part_resp) =
+                let (_len, part_resp) =
                     fetch_part(topic_name.clone(), pid, fetch_offset, p_max, access).await;
-                total_records_bytes += len;
                 vec![
                     FetchableTopicResponse::default()
                         .with_topic(TopicName(StrBytes::from_string(topic_name)))
@@ -1476,34 +1472,15 @@ async fn dispatch_request(
                         fetch_part(topic_name.clone(), pid, off, p_max, access)
                     });
                     let results = futures::future::join_all(part_futs).await;
-                    let mut topic_bytes = 0usize;
-                    let mut part_resps = Vec::with_capacity(results.len());
-                    for (len, p) in results {
-                        topic_bytes += len;
-                        part_resps.push(p);
-                    }
-                    (
-                        topic_bytes,
-                        FetchableTopicResponse::default()
-                            .with_topic(TopicName(StrBytes::from_string(topic_name)))
-                            .with_partitions(part_resps),
-                    )
+                    let part_resps = results.into_iter().map(|(_len, p)| p).collect();
+                    FetchableTopicResponse::default()
+                        .with_topic(TopicName(StrBytes::from_string(topic_name)))
+                        .with_partitions(part_resps)
                 });
-                let results = futures::future::join_all(topic_futs).await;
-                let mut resps = Vec::with_capacity(results.len());
-                for (b, t) in results {
-                    total_records_bytes += b;
-                    resps.push(t);
-                }
-                resps
+                futures::future::join_all(topic_futs).await
             };
             let resp = FetchResponse::default().with_responses(topic_resps);
-            Ok(encode_response_with_capacity(
-                correlation_id,
-                api_version,
-                &resp,
-                total_records_bytes + 256,
-            )?)
+            Ok(encode_response(correlation_id, api_version, &resp)?)
         }
         ApiKey::ListOffsets => {
             let req = ListOffsetsRequest::decode(body, api_version)?;
