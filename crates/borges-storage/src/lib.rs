@@ -750,6 +750,13 @@ async fn partition_actor_loop(
                 let mut cur_offset = next_offset;
                 let mut total_bytes = 0usize;
                 let mut pending_pstates: HashMap<i64, ProducerSeqState> = HashMap::new();
+                // Duplicates matching an unflushed batch in `pending_pstates` must wait
+                // until this coalesced group actually finishes WAL/S3 commit before ACKing.
+                let mut deferred_dup_replies: Vec<(
+                    i64,
+                    i64,
+                    oneshot::Sender<Result<ProduceResult>>,
+                )> = Vec::new();
                 for (raw, reply) in batch_cmds.drain(..) {
                     // Check idempotent producer sequence deduplication (`producer_id >= 0`).
                     let batch_meta = inspect_record_batch_meta(&raw).ok();
@@ -757,9 +764,12 @@ async fn partition_actor_loop(
                         && bm.producer_id >= 0
                         && bm.base_sequence >= 0
                     {
-                        let existing = pending_pstates
-                            .get(&bm.producer_id)
-                            .or_else(|| producer_states.get(&bm.producer_id));
+                        let (existing, is_pending) =
+                            if let Some(st) = pending_pstates.get(&bm.producer_id) {
+                                (Some(st), true)
+                            } else {
+                                (producer_states.get(&bm.producer_id), false)
+                            };
                         if let Some(st) = existing {
                             if bm.producer_epoch < st.producer_epoch {
                                 let _ = reply.send(Err(anyhow::anyhow!(
@@ -771,27 +781,37 @@ async fn partition_actor_loop(
                                 continue;
                             }
                             if bm.producer_epoch == st.producer_epoch {
-                                let expected = if st.last_sequence == i32::MAX {
-                                    0
-                                } else {
-                                    st.last_sequence + 1
-                                };
-                                if bm.base_sequence <= st.last_sequence {
-                                    // Idempotent retry duplicate: return original base_offset without writing!
-                                    let _ = reply.send(Ok(ProduceResult {
-                                        base_offset: st.last_base_offset,
-                                        next_offset: cur_offset,
-                                        lease_epoch,
-                                        wal: WalAppendResult {
-                                            wal_offset: 0,
-                                            handoff_ns: 0,
-                                            io_ns: 0,
-                                            group_batch_size: 0,
-                                        },
-                                    }));
-                                    continue;
-                                }
+                                let expected =
+                                    ((st.last_sequence as i64 + 1) & (i32::MAX as i64)) as i32;
                                 if bm.base_sequence != expected {
+                                    // 31-bit modular backward distance from `expected`: values in
+                                    // `1..=2^30` are strictly behind `expected` (including across
+                                    // the `i32::MAX -> 0` wrap boundary) and represent duplicates.
+                                    let backward = ((expected as i64 - bm.base_sequence as i64)
+                                        & (i32::MAX as i64))
+                                        as i32;
+                                    if backward > 0 && backward <= (1 << 30) {
+                                        if is_pending {
+                                            deferred_dup_replies.push((
+                                                st.last_base_offset,
+                                                cur_offset,
+                                                reply,
+                                            ));
+                                        } else {
+                                            let _ = reply.send(Ok(ProduceResult {
+                                                base_offset: st.last_base_offset,
+                                                next_offset: cur_offset,
+                                                lease_epoch,
+                                                wal: WalAppendResult {
+                                                    wal_offset: 0,
+                                                    handoff_ns: 0,
+                                                    io_ns: 0,
+                                                    group_batch_size: 0,
+                                                },
+                                            }));
+                                        }
+                                        continue;
+                                    }
                                     let _ = reply.send(Err(anyhow::anyhow!(
                                         "OUT_OF_ORDER_SEQUENCE_NUMBER: pid={} got={} expected={}",
                                         bm.producer_id,
@@ -814,7 +834,9 @@ async fn partition_actor_loop(
                                 && bm.base_sequence >= 0
                                 && count > 0
                             {
-                                let last_seq = bm.base_sequence.wrapping_add((count - 1) as i32);
+                                let last_seq = ((bm.base_sequence as i64 + count - 1)
+                                    & (i32::MAX as i64))
+                                    as i32;
                                 let st = ProducerSeqState {
                                     producer_epoch: bm.producer_epoch,
                                     last_sequence: last_seq,
@@ -926,6 +948,21 @@ async fn partition_actor_loop(
                                             wal: wal_res,
                                         }));
                                     }
+                                    for (dup_base, dup_next, reply) in
+                                        deferred_dup_replies.drain(..)
+                                    {
+                                        let _ = reply.send(Ok(ProduceResult {
+                                            base_offset: dup_base,
+                                            next_offset: dup_next,
+                                            lease_epoch,
+                                            wal: WalAppendResult {
+                                                wal_offset: 0,
+                                                handoff_ns: 0,
+                                                io_ns: 0,
+                                                group_batch_size: 0,
+                                            },
+                                        }));
+                                    }
                                     let _ = hwm_tx.send(next_offset);
                                 }
                                 Err(e) => {
@@ -945,6 +982,9 @@ async fn partition_actor_loop(
                                     }
                                     let msg = e.to_string();
                                     for (_, _, _, _, reply) in staged {
+                                        let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                                    }
+                                    for (_, _, reply) in deferred_dup_replies.drain(..) {
                                         let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
                                     }
                                 }
@@ -1010,6 +1050,19 @@ async fn partition_actor_loop(
                                     wal: wal_res,
                                 }));
                             }
+                            for (dup_base, dup_next, reply) in deferred_dup_replies.drain(..) {
+                                let _ = reply.send(Ok(ProduceResult {
+                                    base_offset: dup_base,
+                                    next_offset: dup_next,
+                                    lease_epoch,
+                                    wal: WalAppendResult {
+                                        wal_offset: 0,
+                                        handoff_ns: 0,
+                                        io_ns: 0,
+                                        group_batch_size: 0,
+                                    },
+                                }));
+                            }
                             let _ = hwm_tx.send(next_offset);
                         }
                         #[cfg(debug_assertions)]
@@ -1030,6 +1083,9 @@ async fn partition_actor_loop(
                     Err(e) => {
                         let msg = e.to_string();
                         for (_, _, _, _, reply) in prepared.drain(..) {
+                            let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
+                        }
+                        for (_, _, reply) in deferred_dup_replies.drain(..) {
                             let _ = reply.send(Err(anyhow::anyhow!("{msg}")));
                         }
                     }
@@ -1823,5 +1879,47 @@ mod singleflight_tests {
             .await
             .expect("transient error must not poison singleflight");
         assert_eq!(ok, Bytes::from_static(b"healthy-payload!"));
+    }
+
+    #[tokio::test]
+    async fn idempotent_sequence_31bit_wraparound_accepts_zero_and_dedups_max() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-wrap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = WalBackend::open(dir.join("wal.log"), borges_wal::WalMode::Null).unwrap();
+        let storage = StorageManager::new(wal);
+        let part = storage
+            .get_or_create_partition("wrap-topic", 0)
+            .await
+            .unwrap();
+
+        let make_batch = |pid: i64, epoch: i16, base_seq: i32| -> Bytes {
+            borges_proto::build_idempotent_record_batch(0, b"k", b"v", pid, epoch, base_seq, 0)
+        };
+
+        // 1. Batch at base_sequence = i32::MAX (1 record -> last_sequence = i32::MAX).
+        let r1 = part.produce(make_batch(7, 0, i32::MAX)).await.unwrap();
+        assert_eq!(r1.base_offset, 0);
+        assert_eq!(r1.next_offset, 1);
+
+        // 2. Legal wrap-around to base_sequence = 0 MUST be accepted (not treated as dup!).
+        let r2 = part.produce(make_batch(7, 0, 0)).await.unwrap();
+        assert_eq!(r2.base_offset, 1);
+        assert_eq!(r2.next_offset, 2);
+
+        // 3. Duplicate retry of pre-wrap i32::MAX MUST be deduplicated cleanly.
+        let r_dup = part.produce(make_batch(7, 0, i32::MAX)).await.unwrap();
+        assert_eq!(r_dup.next_offset, 2);
+
+        // 4. Out-of-order jump to seq=5 MUST be rejected.
+        let err = part.produce(make_batch(7, 0, 5)).await.unwrap_err();
+        assert!(err.to_string().contains("OUT_OF_ORDER_SEQUENCE_NUMBER"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
