@@ -47,15 +47,15 @@ PEERS="1=127.0.0.1:19101,2=127.0.0.1:19102,3=127.0.0.1:19103"
 TOKEN="cluster-e2e-secret"
 
 "$BIN" serve --broker-id 1 --listen 127.0.0.1:19091 --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19101 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
 B1=$!
 "$BIN" serve --broker-id 2 --listen 127.0.0.1:19092 --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19102 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
 B2=$!
 "$BIN" serve --broker-id 3 --listen 127.0.0.1:19093 --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18334 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19103 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 

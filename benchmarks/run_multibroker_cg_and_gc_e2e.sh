@@ -42,17 +42,17 @@ TOKEN="cg-gc-e2e-secret"
 # Start 3 Raft Controller brokers with background Lakehouse compaction + 2s two-phase GC
 # (only the active Raft leader runs compaction + GC!).
 "$BIN" serve --broker-id 1 --listen 127.0.0.1:19291 --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --gc-interval-secs 2 --gc-grace-secs 2 \
   --raft-listen 127.0.0.1:19301 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
 B1=$!
 "$BIN" serve --broker-id 2 --listen 127.0.0.1:19292 --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --gc-interval-secs 2 --gc-grace-secs 2 \
   --raft-listen 127.0.0.1:19302 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
 B2=$!
 "$BIN" serve --broker-id 3 --listen 127.0.0.1:19293 --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --gc-interval-secs 2 --gc-grace-secs 2 \
   --raft-listen 127.0.0.1:19303 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
@@ -63,7 +63,7 @@ done
 
 # Start 100% Stateless Broker #4
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19294 --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b4.log" 2>&1 &
 B4=$!
 for _ in $(seq 1 100); do ss -ltn "sport = :19294" | grep -q ":19294" && break; sleep 0.1; done
@@ -104,7 +104,7 @@ fi
 
 echo "=== Phase 3: Fresh empty-WAL Stateless Broker #5 reading 600 records after Streamset GC (True Parquet Cold Fallback!) ==="
 "$BIN" serve --broker-id 5 --listen 127.0.0.1:19295 --wal-path "$WORK/b5/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18336 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b5.log" 2>&1 &
 B5=$!
 for _ in $(seq 1 100); do ss -ltn "sport = :19295" | grep -q ":19295" && break; sleep 0.1; done

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Jepsen-style live fault-injection + endurance soak harness for Borges:
 #   - Boots SeaweedFS S3 + 3-node persistent Raft cluster + Stateless Data Broker #4
-#     with Mode A (`--sync-s3-acks`, RPO=0) and Prometheus metrics.
+#     with Mode A (`--ack s3`, RPO=0) and Prometheus metrics.
 #   - Drives sustained verifiable Java producer traffic (`enable.idempotence=true`) for
 #     `SOAK_SECS` (default 45s for CI/local; set `SOAK_SECS=3600`+ for multi-hour soak).
 #   - Nemesis repeatedly injects real `SIGKILL` crashes & restarts of Stateless Broker #4
@@ -84,7 +84,7 @@ TOKEN="jepsen-soak-token"
 start_b3_async() {
   "$BIN" serve --broker-id 3 --listen 127.0.0.1:19393 --metrics-listen 127.0.0.1:19903 \
     --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-    --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --sync-s3-acks \
+    --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --ack s3 \
     --raft-listen 127.0.0.1:19403 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" \
     --raft-token "$TOKEN" >>"$WORK/b3.log" 2>&1 &
   B3=$!
@@ -99,7 +99,7 @@ start_b4() {
   rm -rf "$WORK/b4" && mkdir -p "$WORK/b4"
   "$BIN" serve --broker-id 4 --listen 127.0.0.1:19394 --metrics-listen 127.0.0.1:19904 \
     --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-    --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --sync-s3-acks \
+    --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --ack s3 \
     --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >>"$WORK/b4.log" 2>&1 &
   B4=$!
   wait_port 19394
@@ -107,13 +107,13 @@ start_b4() {
 
 "$BIN" serve --broker-id 1 --listen 127.0.0.1:19391 --metrics-listen 127.0.0.1:19901 \
   --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19401 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" \
   --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
 B1=$!
 "$BIN" serve --broker-id 2 --listen 127.0.0.1:19392 --metrics-listen 127.0.0.1:19902 \
   --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18337 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19402 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" \
   --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
 B2=$!

@@ -115,7 +115,7 @@ start_controller() {
   local id="$1" kport="$2" rport="$3" mport="$4" extra="${5:-}"
   "$BIN" serve --broker-id "$id" --listen "127.0.0.1:$kport" \
     --wal-path "$WORK/b$id/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-    --s3-endpoint http://127.0.0.1:18339 --s3-bucket borges --sync-s3-acks --s3-sync-coalesce-ms 10 \
+    --s3-endpoint http://127.0.0.1:18339 --s3-bucket borges --ack s3 --s3-sync-coalesce-ms 10 \
     --raft-listen "127.0.0.1:$rport" --raft-peers "$PEERS" --raft-dir "$WORK/b$id/raft" \
     --raft-token "$TOKEN" --metrics-listen "127.0.0.1:$mport" $extra \
     >>"$WORK/b$id.log" 2>&1 &
@@ -133,7 +133,7 @@ done
 # Start Stateless Data Broker #4
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19694 \
   --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18339 --s3-bucket borges --sync-s3-acks --s3-sync-coalesce-ms 10 \
+  --s3-endpoint http://127.0.0.1:18339 --s3-bucket borges --ack s3 --s3-sync-coalesce-ms 10 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" --metrics-listen 127.0.0.1:19804 \
   >"$WORK/b4.log" 2>&1 &
 B4=$!

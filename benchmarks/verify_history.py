@@ -49,14 +49,17 @@ def parse_producer_files(paths):
                 if name == "producer_send_success":
                     val = str(ev["value"])
                     acked.add(val)
-                    if "partition" in ev and "offset" in ev:
-                        key = (int(ev["partition"]), int(ev["offset"]))
-                        if key in acked_positions and acked_positions[key] != val:
-                            raise ValueError(
-                                f"{path}:{lineno}: conflicting producer ACK at {key}: "
-                                f"{acked_positions[key]!r} vs {val!r}"
-                            )
-                        acked_positions[key] = val
+                    if "partition" not in ev or "offset" not in ev:
+                        raise ValueError(
+                            f"{path}:{lineno}: producer_send_success missing partition/offset: {ev!r}"
+                        )
+                    key = (int(ev["partition"]), int(ev["offset"]))
+                    if key in acked_positions and acked_positions[key] != val:
+                        raise ValueError(
+                            f"{path}:{lineno}: conflicting producer ACK at {key}: "
+                            f"{acked_positions[key]!r} vs {val!r}"
+                        )
+                    acked_positions[key] = val
                 elif name == "producer_send_error":
                     errors += 1
                     if "value" in ev and ev["value"] is not None:
@@ -330,7 +333,7 @@ def run_self_test():
         require(r_ok.returncode == 0, f"CLI valid case failed: {r_ok.stderr}")
 
         r_bad = subprocess.run(
-            [sys.executable, script, "--producer", prod_path, "--consumed", corrupt_cons, "--min-acked", "2"],
+            [sys.executable, "-O", script, "--producer", prod_path, "--consumed", corrupt_cons, "--min-acked", "2"],
             capture_output=True,
             text=True,
         )
@@ -340,7 +343,18 @@ def run_self_test():
             f"CLI corrupt consumer output missing tag: {r_bad.stderr}",
         )
 
-    print("OK: verify_history.py --self-test passed (12/12 unit + CLI oracle checks)")
+        # 13. Producer ACK missing partition/offset MUST fail (never silently downgrade to value-only).
+        missing_coord_prod = os.path.join(td, "missing_coord_prod.jsonl")
+        with open(missing_coord_prod, "w", encoding="utf-8") as f:
+            f.write('{"name":"producer_send_success","value":"a"}\n')
+        r_missing = subprocess.run(
+            [sys.executable, "-O", script, "--producer", missing_coord_prod, "--consumed", good_cons, "--min-acked", "1"],
+            capture_output=True,
+            text=True,
+        )
+        require(r_missing.returncode != 0, "ACK missing partition/offset MUST fail")
+
+    print("OK: verify_history.py --self-test passed (13/13 unit + CLI oracle checks)")
 
 
 def main():
@@ -360,6 +374,8 @@ def main():
 
     if not args.producer or not args.consumed:
         ap.error("--producer and --consumed are required unless --self-test is set")
+    if args.min_acked < 0:
+        ap.error("--min-acked must be >= 0")
 
     acked, acked_positions, indeterminate, errors = parse_producer_files(args.producer)
     records, parse_violations = parse_consumed_file(args.consumed)

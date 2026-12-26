@@ -39,15 +39,15 @@ CONTROLLERS="127.0.0.1:19201,127.0.0.1:19202,127.0.0.1:19203"
 TOKEN="stateless-e2e-secret"
 
 "$BIN" serve --broker-id 1 --listen 127.0.0.1:19191 --wal-path "$WORK/b1/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19201 --raft-peers "$PEERS" --raft-dir "$WORK/b1/raft" --raft-bootstrap --raft-token "$TOKEN" >"$WORK/b1.log" 2>&1 &
 B1=$!
 "$BIN" serve --broker-id 2 --listen 127.0.0.1:19192 --wal-path "$WORK/b2/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19202 --raft-peers "$PEERS" --raft-dir "$WORK/b2/raft" --raft-token "$TOKEN" >"$WORK/b2.log" 2>&1 &
 B2=$!
 "$BIN" serve --broker-id 3 --listen 127.0.0.1:19193 --wal-path "$WORK/b3/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --ack s3 \
   --raft-listen 127.0.0.1:19203 --raft-peers "$PEERS" --raft-dir "$WORK/b3/raft" --raft-token "$TOKEN" >"$WORK/b3.log" 2>&1 &
 B3=$!
 
@@ -68,7 +68,7 @@ echo "=== Producing 1,000 verifiable records across 3 brokers ==="
 
 echo "=== SCALE-OUT (3 -> 4): Starting 100% Stateless Data Broker #4 (zero Raft, zero redb!) ==="
 "$BIN" serve --broker-id 4 --listen 127.0.0.1:19194 --wal-path "$WORK/b4/broker.wal" --wal-mode pwritev --sync-policy os-buffered --wal-shards 2 \
-  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --sync-s3-acks \
+  --s3-endpoint http://127.0.0.1:18335 --s3-bucket borges --ack s3 \
   --controller-addrs "$CONTROLLERS" --raft-token "$TOKEN" >"$WORK/b4.log" 2>&1 &
 B4=$!
 for _ in $(seq 1 100); do ss -ltn "sport = :19194" | grep -q ":19194" && break; sleep 0.1; done

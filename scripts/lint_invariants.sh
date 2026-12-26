@@ -36,8 +36,13 @@ for f in "${SH_FILES[@]}"; do
 done
 
 # 2. Prevent bypassing Clippy determinism denials in crates/.
-if grep -rnE '#\[allow\(clippy::disallowed_(types|methods)' crates/ >/dev/null; then
+grep_rc=0
+grep -rnE '#\[allow\(clippy::disallowed_(types|methods)' crates/ >/dev/null || grep_rc=$?
+if [[ "$grep_rc" -eq 0 ]]; then
   echo "FAIL: found #[allow(clippy::disallowed_*)] bypass in crates/" >&2
+  fail=1
+elif [[ "$grep_rc" -gt 1 ]]; then
+  echo "FAIL: grep failed scanning crates/ (exit=$grep_rc)" >&2
   fail=1
 fi
 

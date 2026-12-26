@@ -24,7 +24,7 @@ fi
   --wal-path "$WORK_DIR/broker.wal" \
   --object-store-dir "$WORK_DIR/obj" \
   --meta-path "$WORK_DIR/meta.redb" \
-  --sync-s3-acks \
+  --ack s3 \
   >"$WORK_DIR/broker.log" 2>&1 &
 BROKER_PID=$!
 
