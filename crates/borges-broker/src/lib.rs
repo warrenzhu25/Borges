@@ -1676,9 +1676,10 @@ async fn dispatch_request(
                 .map(|p| (p.name.to_string(), p.metadata.clone()))
                 .unwrap_or_default();
             let joined = coordinator
-                .join_group_with_timeouts(
+                .join_group_full(
                     req.group_id.as_str(),
                     req.member_id.as_str(),
+                    req.group_instance_id.as_deref(),
                     proto_name,
                     proto_meta,
                     req.session_timeout_ms,

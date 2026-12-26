@@ -73,6 +73,8 @@ struct GroupState {
     protocol_name: String,
     leader_id: Option<String>,
     members: HashMap<String, MemberState>,
+    /// KIP-345 static membership mapping (`group_instance_id -> active member_id`).
+    static_members: HashMap<String, String>,
 }
 
 impl Default for GroupState {
@@ -90,6 +92,7 @@ impl Default for GroupState {
             protocol_name: String::new(),
             leader_id: None,
             members: HashMap::new(),
+            static_members: HashMap::new(),
         }
     }
 }
@@ -149,6 +152,8 @@ impl GroupState {
         }
         self.joined_in_round
             .retain(|id| self.members.contains_key(id));
+        self.static_members
+            .retain(|_, mid| self.members.contains_key(mid));
         self.ensure_valid_leader();
         if self.preparing_round.is_some() {
             if self.members.is_empty()
@@ -318,9 +323,36 @@ impl GroupCoordinator {
         session_timeout_ms: i32,
         rebalance_timeout_ms: i32,
     ) -> JoinResult {
+        self.join_group_full(
+            group_id,
+            requested_member_id,
+            None,
+            protocol_name,
+            protocol_metadata,
+            session_timeout_ms,
+            rebalance_timeout_ms,
+        )
+        .await
+    }
+
+    /// Joins a consumer group with KIP-345 static membership (`group_instance_id`),
+    /// Kafka `session_timeout_ms` liveness tracking, and a multi-member
+    /// `PreparingRebalance` synchronization barrier (`rebalance_timeout_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn join_group_full(
+        &self,
+        group_id: &str,
+        requested_member_id: &str,
+        group_instance_id: Option<&str>,
+        protocol_name: String,
+        protocol_metadata: Bytes,
+        session_timeout_ms: i32,
+        rebalance_timeout_ms: i32,
+    ) -> JoinResult {
         let session_timeout = clamp_session_timeout(session_timeout_ms);
         let rebalance_wait = clamp_rebalance_wait(rebalance_timeout_ms, session_timeout_ms);
         let now = Instant::now();
+        let static_inst = group_instance_id.filter(|s| !s.is_empty());
 
         let wait_state: Option<(String, u64, watch::Receiver<u64>)> = {
             let mut groups = self.groups.write().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +365,40 @@ impl GroupCoordinator {
             } else {
                 requested_member_id.to_string()
             };
+
+            // KIP-345 Static Membership: if a known `group_instance_id` rejoins a Stable group
+            // with unchanged subscription metadata, replace the old member_id in-place without
+            // bumping `generation_id` or triggering a stop-the-world rebalance!
+            if let Some(inst) = static_inst
+                && let Some(old_mid) = group.static_members.get(inst).cloned()
+                && let Some(old_state) = group.members.remove(&old_mid)
+            {
+                let same_meta = old_state.protocol_metadata == protocol_metadata;
+                let was_leader = group.leader_id.as_deref() == Some(old_mid.as_str());
+                group.joined_in_round.remove(&old_mid);
+                if same_meta && group.preparing_round.is_none() && group.generation_id > 0 {
+                    group.members.insert(
+                        member_id.clone(),
+                        MemberState {
+                            member_id: member_id.clone(),
+                            protocol_metadata,
+                            assignment: old_state.assignment,
+                            session_timeout,
+                            last_heartbeat: now,
+                        },
+                    );
+                    group
+                        .static_members
+                        .insert(inst.to_string(), member_id.clone());
+                    if was_leader {
+                        group.leader_id = Some(member_id.clone());
+                    }
+                    return group.build_join_result(member_id);
+                }
+                if was_leader {
+                    group.leader_id = Some(member_id.clone());
+                }
+            }
 
             if !protocol_name.is_empty() {
                 group.protocol_name = protocol_name;
@@ -347,6 +413,11 @@ impl GroupCoordinator {
                     last_heartbeat: now,
                 },
             );
+            if let Some(inst) = static_inst {
+                group
+                    .static_members
+                    .insert(inst.to_string(), member_id.clone());
+            }
 
             let round = match group.preparing_round {
                 Some(r) => r,
@@ -525,6 +596,9 @@ impl GroupCoordinator {
             }
         }
         if any_removed {
+            group
+                .static_members
+                .retain(|_, mid| group.members.contains_key(mid));
             group.ensure_valid_leader();
             if group.preparing_round.is_some() {
                 if group.members.is_empty()
@@ -920,5 +994,53 @@ mod tests {
         assert_eq!(coord.heartbeat("ttl-g", 2, &a.member_id).await, 25);
         assert_eq!(coord.heartbeat("ttl-g", 2, &b.member_id).await, 22);
         assert_eq!(coord.heartbeat("ttl-g", 3, &b.member_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn static_member_rolling_restart_reclaims_slot_without_rebalance() {
+        let coord = GroupCoordinator::new();
+
+        // Pod-1 joins with group_instance_id="pod-1" -> gen=1 leader.
+        let p1 = coord
+            .join_group_full(
+                "static-g",
+                "",
+                Some("pod-1"),
+                "range".into(),
+                Bytes::from_static(b"sub-v1"),
+                5000,
+                500,
+            )
+            .await;
+        assert_eq!(p1.generation_id, 1);
+        let assigned = coord
+            .sync_group(
+                "static-g",
+                1,
+                &p1.member_id,
+                vec![(p1.member_id.clone(), Bytes::from_static(b"p0-p1"))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(assigned, Bytes::from_static(b"p0-p1"));
+
+        // Pod-1 restarts (new empty member_id, same group_instance_id & subscription) ->
+        // reclaims slot on the EXACT SAME generation_id=1 without triggering rebalance!
+        let p1_new = coord
+            .join_group_full(
+                "static-g",
+                "",
+                Some("pod-1"),
+                "range".into(),
+                Bytes::from_static(b"sub-v1"),
+                5000,
+                500,
+            )
+            .await;
+        assert_eq!(p1_new.generation_id, 1);
+        assert_ne!(p1_new.member_id, p1.member_id);
+        // Old pod's member_id is immediately fenced (25 UNKNOWN_MEMBER_ID).
+        assert_eq!(coord.heartbeat("static-g", 1, &p1.member_id).await, 25);
+        assert_eq!(coord.heartbeat("static-g", 1, &p1_new.member_id).await, 0);
     }
 }
