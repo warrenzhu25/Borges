@@ -222,6 +222,27 @@ impl Drop for ActiveConnGuard {
 
 /// Handles a single Kafka connection (plain TCP or TLS) with zero-spawn in-connection
 /// pipelining, bounded frame size protection, and optional SASL/PLAIN authentication.
+async fn drain_in_flight<F, W>(
+    in_flight: &mut FuturesOrdered<F>,
+    writer: &mut W,
+    in_flight_produces: &mut usize,
+    prev_stateful_done: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<(Bytes, bool)>>,
+    W: AsyncWrite + Unpin,
+{
+    while let Some(res) = in_flight.next().await {
+        let (bytes, _) = res?;
+        if !bytes.is_empty() {
+            writer.write_all(&bytes).await?;
+        }
+    }
+    *in_flight_produces = 0;
+    *prev_stateful_done = None;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S>(
     socket: S,
@@ -271,14 +292,13 @@ where
                     ApiKey::SaslHandshake => {
                         // Drain any earlier pipelined pre-auth responses (e.g. ApiVersions)
                         // before writing the SASL response to preserve strict FIFO order.
-                        while let Some(res) = in_flight.next().await {
-                            let (bytes, _): (Bytes, bool) = res?;
-                            if !bytes.is_empty() {
-                                writer.write_all(&bytes).await?;
-                            }
-                        }
-                        in_flight_produces = 0;
-                        prev_stateful_done = None;
+                        drain_in_flight(
+                            &mut in_flight,
+                            &mut writer,
+                            &mut in_flight_produces,
+                            &mut prev_stateful_done,
+                        )
+                        .await?;
                         let req =
                             SaslHandshakeRequest::decode(&mut frame, header.request_api_version)?;
                         let code = if req.mechanism.as_str() == "PLAIN" {
@@ -298,14 +318,13 @@ where
                         continue;
                     }
                     ApiKey::SaslAuthenticate => {
-                        while let Some(res) = in_flight.next().await {
-                            let (bytes, _): (Bytes, bool) = res?;
-                            if !bytes.is_empty() {
-                                writer.write_all(&bytes).await?;
-                            }
-                        }
-                        in_flight_produces = 0;
-                        prev_stateful_done = None;
+                        drain_in_flight(
+                            &mut in_flight,
+                            &mut writer,
+                            &mut in_flight_produces,
+                            &mut prev_stateful_done,
+                        )
+                        .await?;
                         let req = SaslAuthenticateRequest::decode(
                             &mut frame,
                             header.request_api_version,
@@ -341,7 +360,9 @@ where
                         if !ok {
                             anyhow::bail!("SASL/PLAIN authentication failed");
                         }
-                        continue;
+                        // Break inner frame loop so `frame_limit` immediately upgrades from
+                        // PRE_AUTH_MAX_FRAME_BYTES to `max_request_bytes` for pipelined frames.
+                        break;
                     }
                     other => {
                         anyhow::bail!("rejecting unauthenticated Kafka request {other:?}");
@@ -349,11 +370,18 @@ where
                 }
             }
             if api_key == ApiKey::Produce {
-                // If an earlier non-Produce stateful request (e.g. CreateTopics) is still
-                // running on this connection, wait for it before enqueuing Produce so
-                // CreateTopics -> Produce ordering is preserved.
-                if let Some(prev) = prev_stateful_done.take() {
-                    let _ = prev.await;
+                // If an earlier non-Produce stateful request (e.g. CreateTopics) is queued
+                // in `in_flight`, we MUST drive `in_flight` to completion via `drain_in_flight`
+                // rather than awaiting `prev_stateful_done` directly (since `FuturesOrdered`
+                // only makes progress when polled!).
+                if prev_stateful_done.is_some() {
+                    drain_in_flight(
+                        &mut in_flight,
+                        &mut writer,
+                        &mut in_flight_produces,
+                        &mut prev_stateful_done,
+                    )
+                    .await?;
                 }
                 let started = std::time::Instant::now();
                 let body_len = frame.len() as u64;
@@ -387,13 +415,13 @@ where
             // drain those Produce completions first to preserve read-your-own-writes and
             // cross-API causal order with zero overhead on pure Producer/Consumer sockets.
             if in_flight_produces > 0 {
-                while let Some(res) = in_flight.next().await {
-                    let (bytes, _) = res?;
-                    if !bytes.is_empty() {
-                        writer.write_all(&bytes).await?;
-                    }
-                }
-                in_flight_produces = 0;
+                drain_in_flight(
+                    &mut in_flight,
+                    &mut writer,
+                    &mut in_flight_produces,
+                    &mut prev_stateful_done,
+                )
+                .await?;
             }
             let is_stateful = matches!(
                 api_key,
