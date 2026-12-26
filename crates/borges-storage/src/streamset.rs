@@ -14,7 +14,7 @@ use bytes::Bytes;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::meta::{MetaStore, ProducerSeqState, SegmentCommit, SegmentEntry};
 
@@ -237,6 +237,10 @@ async fn flusher_loop(
     let mut has_sync_waiter = false;
     let mut flush_wanted = false;
     let sem = Arc::new(Semaphore::new(max_in_flight));
+    // Records the first background flush error since the last `FlushNow` so `flush_now()`
+    // never reports a false `Ok` after a drained background upload failed.
+    let last_async_err: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
     // Chained commit barrier: S3 PUTs run concurrently up to `max_in_flight`, while
     // `MetaStore::commit_streamset` and watermark updates execute strictly in submission order.
     let mut prev_commit_done: Option<oneshot::Receiver<()>> = None;
@@ -264,6 +268,7 @@ async fn flusher_loop(
                 put_attempt_timeout,
                 prev,
                 done_tx,
+                Arc::clone(&last_async_err),
             );
         }};
     }
@@ -333,6 +338,10 @@ async fn flusher_loop(
                         // never overtake and commit ahead of older offsets.
                         let _in_flight_drain = sem.acquire_many(max_in_flight as u32).await;
                         prev_commit_done = None;
+                        let prior_err = last_async_err
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
                         let batches = std::mem::take(&mut pending);
                         let _guards = std::mem::take(&mut pending_guards);
                         pending_bytes = 0;
@@ -340,7 +349,21 @@ async fn flusher_loop(
                         flush_wanted = false;
                         sync_deadline = None;
                         let res = if !batches.is_empty() {
-                            flush_batches(&store, &meta, batches, put_attempt_timeout, None).await
+                            match flush_batches(&store, &meta, batches, put_attempt_timeout, None)
+                                .await
+                            {
+                                Ok(stats) => match prior_err {
+                                    Some(msg) => Err(anyhow::anyhow!(
+                                        "prior background Streamset flush failed: {msg}"
+                                    )),
+                                    None => Ok(stats),
+                                },
+                                Err(e) => Err(e),
+                            }
+                        } else if let Some(msg) = prior_err {
+                            Err(anyhow::anyhow!(
+                                "prior background Streamset flush failed: {msg}"
+                            ))
                         } else {
                             Ok(FlushStats {
                                 object_key: None,
@@ -357,7 +380,12 @@ async fn flusher_loop(
                         if !pending.is_empty() {
                             let batches = std::mem::take(&mut pending);
                             let _guards = std::mem::take(&mut pending_guards);
-                            let _ = flush_batches(&store, &meta, batches, put_attempt_timeout, None).await;
+                            if let Err(e) =
+                                flush_batches(&store, &meta, batches, put_attempt_timeout, None)
+                                    .await
+                            {
+                                error!(error = %e, "final Streamset flush on shutdown failed");
+                            }
                         }
                         break;
                     }
@@ -397,6 +425,7 @@ fn spawn_upload_with_permit(
     put_attempt_timeout: Duration,
     prev_commit_done: Option<oneshot::Receiver<()>>,
     commit_done_tx: oneshot::Sender<()>,
+    last_async_err: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
@@ -411,6 +440,11 @@ fn spawn_upload_with_permit(
         .await
         {
             warn!(error = %e, "concurrent Streamset flush failed");
+            if let Ok(mut g) = last_async_err.lock()
+                && g.is_none()
+            {
+                *g = Some(e.to_string());
+            }
         }
         let _ = commit_done_tx.send(());
     });
@@ -604,6 +638,11 @@ async fn flush_batches(
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
             Ok(Err(e)) => {
+                // Preserve chained commit barrier transitivity: NEVER signal `commit_done_tx`
+                // before `prev_commit_done` completes, otherwise task C can overtake slow task A.
+                if let Some(prev) = prev_commit_done {
+                    let _ = prev.await;
+                }
                 let msg = format!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {e}");
                 for tx in acks {
                     let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
@@ -611,6 +650,9 @@ async fn flush_batches(
                 return Err(e.into());
             }
             Err(_) => {
+                if let Some(prev) = prev_commit_done {
+                    let _ = prev.await;
+                }
                 let msg = format!(
                     "S3 PUT timed out after {MAX_PUT_ATTEMPTS} attempts ({put_attempt_timeout:?}/attempt)"
                 );
@@ -1292,6 +1334,112 @@ mod tests {
         assert_eq!(stats.scanned, 0);
         assert_eq!(stats.deleted, 0);
         assert!(store.head(&ObjectPath::from(non_bst)).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies that if middle task B fails all S3 PUT attempts while earlier task A is still
+    /// uploading, task B still waits for A's barrier before releasing task C so C never overtakes A.
+    #[tokio::test]
+    async fn streamset_chained_barrier_survives_middle_put_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "borges-barrier-transitivity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let chaos = Arc::new(ChaosObjectStore::new(
+            mem,
+            ChaosConfig {
+                seed: 1,
+                put_fail_pct: 0,
+                get_fail_pct: 0,
+                max_delay_ms: 0,
+            },
+        ));
+        let store: Arc<dyn ObjectStore> = chaos.clone();
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+        meta.create_topic("bar", 2).unwrap();
+        let pm0 = meta.acquire_partition_lease("bar", 0).unwrap();
+        let pm1 = meta.acquire_partition_lease("bar", 1).unwrap();
+
+        let (a_done_tx, a_done_rx) = oneshot::channel::<()>();
+        let (b_done_tx, b_done_rx) = oneshot::channel::<()>();
+        let (c_ack_tx, c_ack_rx) = oneshot::channel::<Result<()>>();
+
+        // Task B runs with partitioned S3 so all 6 PUT attempts fail immediately, while Task A
+        // has NOT yet signaled `a_done_tx`.
+        chaos.set_partitioned(true);
+        let st_b = Arc::clone(&store);
+        let mt_b = Arc::clone(&meta);
+        let task_b = tokio::spawn(async move {
+            let _ = flush_batches(
+                &st_b,
+                &mt_b,
+                vec![PendingBatch {
+                    topic: "bar".into(),
+                    partition: 1,
+                    lease_epoch: pm1.lease_epoch,
+                    base_offset: 0,
+                    next_offset: 1,
+                    payload: Bytes::from_static(b"b-fails"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                }],
+                Duration::from_millis(50),
+                Some(a_done_rx),
+            )
+            .await;
+            let _ = b_done_tx.send(());
+        });
+
+        // Wait briefly for B to exhaust PUT retries, then unpartition S3 and launch Task C.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        chaos.set_partitioned(false);
+
+        let st_c = Arc::clone(&store);
+        let mt_c = Arc::clone(&meta);
+        let task_c = tokio::spawn(async move {
+            flush_batches(
+                &st_c,
+                &mt_c,
+                vec![PendingBatch {
+                    topic: "bar".into(),
+                    partition: 0,
+                    lease_epoch: pm0.lease_epoch,
+                    base_offset: 0,
+                    next_offset: 1,
+                    payload: Bytes::from_static(b"c-succeeds"),
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: Some(c_ack_tx),
+                }],
+                Duration::from_millis(200),
+                Some(b_done_rx),
+            )
+            .await
+        });
+
+        // While Task A is still in flight, Task C MUST NOT commit!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            meta.get_partition_meta("bar", 0)
+                .unwrap()
+                .segments
+                .is_empty(),
+            "Task C overtook slow Task A when middle Task B failed PUT!"
+        );
+
+        // Once Task A finishes, B releases C, and C commits cleanly.
+        let _ = a_done_tx.send(());
+        let _ = task_b.await;
+        task_c.await.unwrap().unwrap();
+        c_ack_rx.await.unwrap().unwrap();
+        assert_eq!(meta.get_partition_meta("bar", 0).unwrap().segments.len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
