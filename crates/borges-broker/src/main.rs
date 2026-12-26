@@ -7,7 +7,7 @@ use anyhow::Result;
 use borges_broker::{BorgesBroker, BrokerConfig};
 use borges_lakehouse::LakehouseCompactor;
 use borges_storage::{
-    ClusterMeta, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId, RedbMetaStore,
+    AckMode, ClusterMeta, HeartbeatTracker, MetaStore, NetworkRaftMetaStore, NodeId, RedbMetaStore,
     RedbRaftLogStore, RedbRaftStateMachine, StatelessClusterMetaStore, StorageManager,
     StreamsetConfig, TcpRaftNetworkFactory,
 };
@@ -42,6 +42,23 @@ impl From<CliWalMode> for WalMode {
             CliWalMode::IoUring => WalMode::IoUring,
             CliWalMode::Pwritev => WalMode::Pwritev,
             CliWalMode::Null => WalMode::Null,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliAckMode {
+    /// Zero local WAL I/O: ACK only after S3 PUT + Raft/MetaStore commit (RPO=0, default with S3).
+    S3,
+    /// Local WAL sync ACK + async S3 upload (2–5ms latency; single-node disk loss risks unflushed tail).
+    Wal,
+}
+
+impl From<CliAckMode> for AckMode {
+    fn from(m: CliAckMode) -> Self {
+        match m {
+            CliAckMode::S3 => AckMode::S3,
+            CliAckMode::Wal => AckMode::Wal,
         }
     }
 }
@@ -171,7 +188,12 @@ enum Command {
         /// to join as a 100% stateless Data Broker (zero local Raft/redb state).
         #[arg(long)]
         controller_addrs: Option<String>,
-        /// Enable Mode A (Shared-S3 Sync Group-Commit, RPO=0): wait for S3 PUT + MetaStore commit before ACKing Produce.
+        /// Durability mode for Produce ACKs: `s3` (zero local WAL, ACK after S3 + Raft commit, RPO=0)
+        /// or `wal` (ACK after local WAL sync + async S3 upload). Defaults to `s3` when object storage
+        /// is configured, or `wal` in standalone local-disk mode.
+        #[arg(long, value_enum)]
+        ack: Option<CliAckMode>,
+        /// Deprecated alias for `--ack s3`.
         #[arg(long, default_value_t = false)]
         sync_s3_acks: bool,
         /// Mode A Streamset coalescing window in milliseconds (trades a few ms for much lower S3 PUT API costs).
@@ -403,6 +425,7 @@ async fn async_main() -> Result<()> {
             raft_token,
             raft_tls,
             controller_addrs,
+            ack,
             sync_s3_acks,
             s3_sync_coalesce_ms,
             s3_sync_flush_bytes,
@@ -442,15 +465,6 @@ async fn async_main() -> Result<()> {
                 .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
                 .unwrap_or_else(|| "borges-raft-dev-token".to_string());
             let raft_mtls = raft_tls.build()?;
-            // Recover any valid CRC32C-protected WAL frames from disk BEFORE opening
-            // the fresh WAL generation so unflushed acknowledged writes are never lost.
-            let recovered_frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
-            let wal = WalBackend::open_with_options(
-                &wal_path,
-                wal_mode.into(),
-                sync_policy.into(),
-                wal_shards,
-            )?;
             let adv_host = advertised_host.unwrap_or_else(|| listen.ip().to_string());
             let adv_port = advertised_port.unwrap_or(listen.port() as i32);
 
@@ -492,6 +506,34 @@ async fn async_main() -> Result<()> {
                 } else {
                     None
                 };
+
+            let effective_ack = match (ack, sync_s3_acks, shared_store.is_some()) {
+                (Some(a), _, _) => AckMode::from(a),
+                (None, true, _) => AckMode::S3,
+                (None, false, true) => AckMode::S3,
+                (None, false, false) => AckMode::Wal,
+            };
+            if effective_ack == AckMode::Wal && shared_store.is_some() {
+                tracing::warn!(
+                    "running with --ack wal: Produce ACKs after local WAL sync before S3 upload (single-node disk loss can lose unflushed tail)"
+                );
+            }
+            // In `AckMode::S3` with shared object storage, skip local WAL completely
+            // (zero local disk writes or recovery needed; broker is truly stateless).
+            let (recovered_frames, wal) = if effective_ack == AckMode::S3 && shared_store.is_some()
+            {
+                tracing::info!("--ack s3 enabled: bypassing local WAL (zero local disk I/O)");
+                (Vec::new(), WalBackend::open(&wal_path, WalMode::Null)?)
+            } else {
+                let frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
+                let wal = WalBackend::open_with_options(
+                    &wal_path,
+                    wal_mode.into(),
+                    sync_policy.into(),
+                    wal_shards,
+                )?;
+                (frames, wal)
+            };
 
             // Optional multi-broker cluster mode:
             //   1. `--raft-listen`: persistent 3-node openraft Metadata Controller (+ Data Broker).
@@ -649,7 +691,8 @@ async fn async_main() -> Result<()> {
                             "background Lakehouse compaction + two-phase Streamset GC enabled"
                         );
                     }
-                    let flush_interval = if sync_s3_acks {
+                    let is_s3_ack = effective_ack == AckMode::S3;
+                    let flush_interval = if is_s3_ack {
                         Duration::from_millis(s3_sync_coalesce_ms.max(25))
                     } else {
                         Duration::from_millis(250)
@@ -660,7 +703,7 @@ async fn async_main() -> Result<()> {
                     streamset_cfg.max_in_flight = s3_max_in_flight;
                     streamset_cfg.max_buffered_bytes = s3_max_buffered_bytes;
                     StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
-                        .with_sync_s3_durability(sync_s3_acks)
+                        .with_ack_mode(effective_ack)
                         .with_cold_reader(compactor)
                 }
                 None => StorageManager::new(wal),

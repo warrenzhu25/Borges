@@ -59,6 +59,19 @@ pub use streamset::{
     run_orphan_s3_sweeper_once, run_streamset_gc_once,
 };
 
+/// Controls the durability boundary at which `Produce` acknowledges clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AckMode {
+    /// **S3 (`--ack s3`)**: zero local WAL I/O; ACKs only after S3 PUT +
+    /// Raft/MetaStore commit (RPO=0, truly stateless broker).
+    #[default]
+    S3,
+    /// **WAL (`--ack wal`)**: ACKs immediately after local WAL sync and
+    /// uploads to S3 asynchronously (2–5ms latency; single-node disk loss
+    /// before S3 flush can lose unflushed tail).
+    Wal,
+}
+
 /// Pluggable cold-tier reader (implemented by `borges-lakehouse`) so a Kafka `Fetch`
 /// can transparently replay historical records from Parquet after raw Streamset
 /// log objects are garbage-collected.
@@ -343,7 +356,7 @@ impl PartitionHandle {
         tail_cache_global_bytes: Arc<AtomicUsize>,
         warm_cache_global_bytes: Arc<AtomicUsize>,
         singleflight: Arc<S3Singleflight>,
-        sync_s3_durability: bool,
+        ack_mode: AckMode,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (hwm_tx, hwm_rx) = watch::channel(initial_meta.next_offset);
@@ -396,7 +409,7 @@ impl PartitionHandle {
             flusher,
             max_tail_cache_bytes,
             tail_cache_global_bytes,
-            sync_s3_durability,
+            ack_mode,
             hwm_tx,
             rx,
         ));
@@ -670,7 +683,7 @@ async fn partition_actor_loop(
     flusher: Option<StreamsetFlusher>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
-    sync_s3_durability: bool,
+    ack_mode: AckMode,
     hwm_tx: watch::Sender<i64>,
     mut rx: mpsc::Receiver<PartitionCmd>,
 ) {
@@ -723,14 +736,11 @@ async fn partition_actor_loop(
                         Err(_) => break,
                     }
                 }
-                // In Mode A (sync S3), allow a brief 1ms micro-coalesce window when a single
-                // Produce arrives so concurrent clients on the same partition catch the same
-                // S3 PUT instead of suffering lock-step phase-slip (2x S3 RTT + 2x PUTs).
-                if sync_s3_durability
-                    && flusher.is_some()
-                    && !saw_non_produce
-                    && batch_cmds.len() < MAX_PART_COALESCE
-                {
+                // In `AckMode::S3`, allow a brief 1ms micro-coalesce window so
+                // concurrent clients on the same partition share a single S3 PUT instead
+                // of suffering lock-step phase-slip (2x S3 RTT + 2x PUTs).
+                let use_s3_ack = ack_mode == AckMode::S3 && flusher.is_some();
+                if use_s3_ack && !saw_non_produce && batch_cmds.len() < MAX_PART_COALESCE {
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
                     while batch_cmds.len() < MAX_PART_COALESCE {
                         match tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -858,24 +868,33 @@ async fn partition_actor_loop(
                     continue;
                 }
 
-                let first_base_offset = prepared[0].0;
-                let wal_payload = encode_wal_envelope(
-                    &topic,
-                    partition,
-                    first_base_offset,
-                    cur_offset,
-                    &prepared,
-                    total_bytes,
-                );
+                // In `AckMode::S3`, bypass local WAL completely (zero local disk I/O):
+                // S3 PUT + Raft/MetaStore commit is the sole durability boundary.
+                let wal_outcome = if use_s3_ack {
+                    Ok(WalAppendResult {
+                        wal_offset: 0,
+                        handoff_ns: 0,
+                        io_ns: 0,
+                        group_batch_size: prepared.len(),
+                    })
+                } else {
+                    let first_base_offset = prepared[0].0;
+                    let wal_payload = encode_wal_envelope(
+                        &topic,
+                        partition,
+                        first_base_offset,
+                        cur_offset,
+                        &prepared,
+                        total_bytes,
+                    );
+                    wal.append_sharded(Some(partition as usize), wal_payload)
+                        .await
+                };
 
-                match wal
-                    .append_sharded(Some(partition as usize), wal_payload)
-                    .await
-                {
+                match wal_outcome {
                     Ok(wal_res) => {
-                        let use_mode_a = sync_s3_durability && flusher.is_some();
-                        if use_mode_a {
-                            // Mode A (Shared-S3 Sync Group-Commit, RPO=0): enqueue all coalesced
+                        if use_s3_ack {
+                            // `AckMode::S3` (RPO=0, zero local WAL): enqueue all coalesced
                             // batches into StreamsetFlusher and wait for S3 PUT + Raft/MetaStore
                             // commit BEFORE exposing them to TailCache/HWM or ACKing clients.
                             let flusher = flusher.as_ref().unwrap();
@@ -1439,7 +1458,7 @@ pub struct StorageManager {
     tail_cache_global_bytes: Arc<AtomicUsize>,
     warm_cache_global_bytes: Arc<AtomicUsize>,
     singleflight: Arc<S3Singleflight>,
-    sync_s3_durability: bool,
+    ack_mode: AckMode,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
@@ -1458,7 +1477,7 @@ impl StorageManager {
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             singleflight: Arc::new(S3Singleflight::new(32)),
-            sync_s3_durability: false,
+            ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -1502,16 +1521,21 @@ impl StorageManager {
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             warm_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             singleflight: Arc::new(S3Singleflight::new(32)),
-            sync_s3_durability: false,
+            ack_mode: AckMode::Wal,
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Enables Mode A (Shared-S3 Sync Group-Commit, RPO=0): `Produce` waits for
-    /// S3 PUT + `MetaStore` commit before exposing records to `Fetch` or ACKing clients.
+    /// Sets the `Produce` durability boundary (`AckMode::S3` vs `AckMode::Wal`).
+    pub fn with_ack_mode(mut self, mode: AckMode) -> Self {
+        self.ack_mode = mode;
+        self
+    }
+
+    /// Alias for [`Self::with_ack_mode`] (`true` -> `AckMode::S3`, `false` -> `AckMode::Wal`).
     pub fn with_sync_s3_durability(mut self, enabled: bool) -> Self {
-        self.sync_s3_durability = enabled;
+        self.ack_mode = if enabled { AckMode::S3 } else { AckMode::Wal };
         self
     }
 
@@ -1734,7 +1758,7 @@ impl StorageManager {
             Arc::clone(&self.tail_cache_global_bytes),
             Arc::clone(&self.warm_cache_global_bytes),
             Arc::clone(&self.singleflight),
-            self.sync_s3_durability,
+            self.ack_mode,
         );
         parts[pid] = Some(handle.clone());
         Some(handle)
