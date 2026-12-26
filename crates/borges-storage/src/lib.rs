@@ -1305,6 +1305,7 @@ pub struct StorageManager {
     tail_cache_global_bytes: Arc<AtomicUsize>,
     chunk_cache: Arc<ChunkCache>,
     ack_mode: AckMode,
+    gc_grace: Duration,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
     mem_consumer_offsets: OffsetMap,
@@ -1324,6 +1325,7 @@ impl StorageManager {
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
             ack_mode: AckMode::Wal,
+            gc_grace: Duration::from_secs(300),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
             pid_block: Arc::new(std::sync::Mutex::new((1, 1))),
@@ -1367,6 +1369,7 @@ impl StorageManager {
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
             ack_mode: AckMode::Wal,
+            gc_grace: Duration::from_secs(300),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
             pid_block: Arc::new(std::sync::Mutex::new((1, 1))),
@@ -1414,6 +1417,17 @@ impl StorageManager {
     pub fn with_max_tail_cache_bytes(mut self, bytes: usize) -> Self {
         self.max_tail_cache_bytes = bytes;
         self
+    }
+
+    /// Configures the two-phase S3 GC grace window applied on topic deletion.
+    pub fn with_gc_grace(mut self, grace: Duration) -> Self {
+        self.gc_grace = grace;
+        self
+    }
+
+    /// Returns the configured two-phase S3 GC grace window.
+    pub fn gc_grace(&self) -> Duration {
+        self.gc_grace
     }
 
     pub async fn commit_consumer_offset(

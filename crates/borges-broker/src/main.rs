@@ -724,6 +724,7 @@ async fn async_main() -> Result<()> {
                     streamset_cfg.max_buffered_bytes = s3_max_buffered_bytes;
                     StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
                         .with_ack_mode(effective_ack)
+                        .with_gc_grace(Duration::from_secs(gc_grace_secs))
                 }
                 None => StorageManager::new(wal),
             };

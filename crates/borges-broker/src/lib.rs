@@ -1249,9 +1249,7 @@ async fn dispatch_request(
                     );
                     continue;
                 }
-                let existed = storage
-                    .delete_topic(&name, std::time::Duration::from_secs(300))
-                    .await;
+                let existed = storage.delete_topic(&name, storage.gc_grace()).await;
                 results.push(
                     DeletableTopicResult::default()
                         .with_name(Some(TopicName(StrBytes::from_string(name))))
