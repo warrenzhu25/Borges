@@ -179,17 +179,17 @@ V4 不在今天盲目押宝某一条路线，而是在 Phase A 砍掉 70% 非 WA
 
 为了保证重构过程零失控、不引入回归，每个子步骤拆成独立的小粒度原子 Commit，且每一步都必须通过全量单元测试（含确定性仿真测试 DST / BMC）、`clippy -D warnings` 与静态护栏检查。
 
-### Phase A：不影响现有 WAL 功能的无条件瘦身（当前执行中）
-* **A1（已完成）**：移除 Kafka Fetch 路径中的 `ColdReader` Parquet 回退，让 `borges-lakehouse` 成为纯单向导出器，不再删除保留期内的 `.bst` 分段。
-* **A2（进行中）**：用单一防扫描污染 2-Queue `ChunkCache`（内建 Detached Singleflight）替换分散的 `WarmSegmentCache` + `S3Singleflight`。
-* **A3**：将 Consumer Group 权威状态（成员、Generation、Assignment、静态成员）迁入 3 节点 OpenRaft 状态机，Broker 转为无状态转发层，消除扩缩容 Rebalance。
-* **A4**：将 4 套 `MetaStore` 收口为统一 `async MetaClient`，引入基于 `meta_revision` 的增量 `WatchDelta` 替代 500ms 全量 JSON 拉取，明确划分 `controller / broker / dev` 角色。
-* **A5**：抽出独立无状态 `worker` 角色，承载 L0→L1 `.bst` Compaction、单向标准 Apache Iceberg v2 导出与单一逻辑 `upload_epoch` GC，彻底解放 Raft Leader。
+### Phase A：不影响现有 WAL 功能的无条件瘦身（已落地）
+* **A1（已完成 `a56dfd5`）**：移除 Kafka Fetch 路径中的 `ColdReader` Parquet 回退，让 `borges-lakehouse` 成为纯单向导出器，不再删除保留期内的 `.bst` 分段。
+* **A2（已完成 `0926b7d`）**：用单一防扫描污染 2-Queue `ChunkCache`（内建 Detached Singleflight）替换分散的 `WarmSegmentCache` + `S3Singleflight`。
+* **A3（已完成 `141b9cb`、`d6656fd`）**：将 Consumer Group 权威状态（成员、Generation、Assignment、KIP-345 静态成员）迁入 3 节点 OpenRaft 状态机，`GroupCoordinator` 懒加载并持久化，实现扩缩容与故障切换 0 Rebalance。
+* **A4（核心已完成 `49e3e78`、`97ef62c`）**：为 `GetState` 增加 `known_last_applied` 版本号门控（`StateUnchanged` 跳过无变更全量 JSON 传输），并为并发启动选主窗口加上 15 秒 `register_self` 重试保护；后续可进一步收口 `async MetaClient` 抽象。
+* **A5（核心已完成 `210dc50`、`1db4cba`）**：解除 `serve` 进程无条件起 `LakehouseCompactor` 线程池的耦合，提供独立无状态 `borges-broker worker`（含原生 AWS S3 与 `--once` 模式）并修复 `DeleteTopics` 透传 `--gc-grace-secs`；后续可在 `worker` 中继续补齐 L0→L1 `.bst` Compaction 与标准 Apache Iceberg v2 输出。
 
-### Phase B：写路径 `CommitBackend` 抽象与延迟路线拍板（Phase A 验收后启动）
-* **B1**：抽象极薄 `CommitBackend` 接口，将写路径与系统其余部分物理隔离。
-* **B2**：完善纯 S3-Native 的 Commit-Time Offset 分配、自适应微攒批与 Hedged PUT，并验证 S3 Express / GCS Rapid 延迟表现。
-* **B3**：基于实测端到端延迟数据，决定写层是彻底收敛至纯 S3 / S3 Express，还是保留瘦身版 Append-Only WAL / 接入共享云盘 WAL。
+### Phase B：写路径 `CommitBackend` 抽象与延迟优化（已落地）
+* **B1（已完成 `0bd906f`）**：抽出极薄零分配 `CommitBackend` 笼子（`S3Native` / `LocalWal`），将写路径持久层与 `PartitionActor` 及系统其余模块物理隔离。
+* **B2（已完成 `91ea05e`）**：在 `StreamsetFlusher` 中实现可选 Hedged S3 PUT（`--s3-hedge-put-ms`），向同一不可变 `.bst` 对象键对冲长尾慢写，零孤儿对象且正常路径零额外 PUT 费用。
+* **B3（已完成 `c2c6448`）**：移除死 `WalMode::IoUring` 与每分片后台预分配线程（改为按需懒打开 `SegmentRing`），并在 CLI/日志中显式标注 `--ack wal/local` 为 `durability=local (acks=1 semantics)`。
 
 ### 里程碑验收门禁
 1. **每次原子 Commit**：`cargo test --workspace` 全绿、`rustfmt --edition 2024 --check`、`cargo clippy --all-targets -- -D warnings`、`./scripts/lint_invariants.sh` 全绿。
