@@ -39,8 +39,6 @@ pub struct WalAppendResult {
 pub enum WalMode {
     /// Unified single-backend `pwrite` (`write_all_at`) + `O_DIRECT|O_DSYNC` / `fdatasync`.
     Auto,
-    /// Retained as an alias for `Auto` (legacy CLI compatibility).
-    IoUring,
     /// Explicit `pwrite` (`write_all_at`) + `fdatasync` / `O_DIRECT|O_DSYNC`.
     Pwritev,
     /// Zero-disk null backend (used by `--ack s3` and pure protocol benchmarks).
@@ -162,71 +160,56 @@ const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Fixed size of each preallocated / pre-zeroed WAL segment file (64 MiB).
 const WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Background pre-allocator and ring recycler for 64 MiB WAL segments.
-/// Pre-zeros up to `ring_segments` segments once, then recycles rotated files
-/// in-place without re-zeroing (fenced via monotonically increasing `generation` tags).
-struct RollingSegmentPool {
-    ready_rx: Receiver<File>,
-    recycle_tx: Sender<File>,
+/// Lazy on-demand ring of 64 MiB WAL segment files (zero background threads,
+/// zero upfront disk pre-zeroing on broker startup). Opens `.seg000001`..`.seg00000N`
+/// only when the active segment fills up, then recycles rotated handles in-place
+/// (fenced via monotonically increasing `generation` tags).
+struct SegmentRing {
+    base_path: PathBuf,
+    sync_policy: SyncPolicy,
+    direct_enabled: bool,
+    max_segments: u64,
+    next_seg_idx: u64,
+    recycled: std::collections::VecDeque<File>,
 }
 
-impl RollingSegmentPool {
-    fn spawn(
+impl SegmentRing {
+    fn new(
         base_path: PathBuf,
         sync_policy: SyncPolicy,
         direct_enabled: bool,
         ring_segments: u64,
     ) -> Self {
-        let cap = ring_segments.max(2) as usize;
-        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<File>(cap);
-        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<File>(cap);
-        let _ = std::thread::Builder::new()
-            .name("borges-wal-segpool".into())
-            .spawn(move || {
-                for seg_idx in 1..ring_segments.max(2) {
-                    let mut p = base_path.as_os_str().to_os_string();
-                    p.push(format!(".seg{seg_idx:06}"));
-                    let seg_path = PathBuf::from(p);
-                    let existed_before = seg_path.exists();
-                    match WalBackend::open_wal_file_with_direct(
-                        &seg_path,
-                        sync_policy,
-                        direct_enabled,
-                    ) {
-                        Ok(file) => {
-                            if ready_tx.send(file).is_err() {
-                                if !existed_before {
-                                    let _ = std::fs::remove_file(&seg_path);
-                                }
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, path = %seg_path.display(), "WAL segment pre-allocation failed");
-                            return;
-                        }
-                    }
-                }
-                while let Ok(old_file) = recycle_rx.recv() {
-                    if ready_tx.send(old_file).is_err() {
-                        break;
-                    }
-                }
-            });
         Self {
-            ready_rx,
-            recycle_tx,
+            base_path,
+            sync_policy,
+            direct_enabled,
+            max_segments: ring_segments.max(2),
+            next_seg_idx: 1,
+            recycled: std::collections::VecDeque::new(),
         }
     }
 
-    fn next_segment(&self) -> Result<File> {
-        self.ready_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("WAL rolling segment pool stopped"))
+    fn next_segment(&mut self) -> Result<File> {
+        if self.next_seg_idx < self.max_segments {
+            let seg_idx = self.next_seg_idx;
+            self.next_seg_idx += 1;
+            let mut p = self.base_path.as_os_str().to_os_string();
+            p.push(format!(".seg{seg_idx:06}"));
+            let seg_path = PathBuf::from(p);
+            return WalBackend::open_wal_file_with_direct(
+                &seg_path,
+                self.sync_policy,
+                self.direct_enabled,
+            );
+        }
+        self.recycled
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("WAL segment ring exhausted"))
     }
 
-    fn recycle(&self, old_file: File) {
-        let _ = self.recycle_tx.try_send(old_file);
+    fn recycle(&mut self, old_file: File) {
+        self.recycled.push_back(old_file);
     }
 }
 
@@ -264,9 +247,7 @@ impl WalBackend {
                     inner: WalInner::Null(Arc::new(AtomicU64::new(0))),
                 })
             }
-            WalMode::Auto | WalMode::IoUring | WalMode::Pwritev => {
-                Self::spawn_pwrite(path, sync_policy, shards)
-            }
+            WalMode::Auto | WalMode::Pwritev => Self::spawn_pwrite(path, sync_policy, shards),
         }
     }
 
@@ -429,12 +410,12 @@ impl WalBackend {
             let spath = Self::shard_path(&path, s);
             let initial_gen = next_generation_for_lane(&spath);
             let (file, off, direct) = Self::open_wal_file(&spath, sync_policy)?;
-            let pool = RollingSegmentPool::spawn(spath, sync_policy, direct, ring_per_shard);
+            let ring = SegmentRing::new(spath, sync_policy, direct, ring_per_shard);
             let (tx, rx) = crossbeam_channel::bounded::<WriteReq>(4096);
             std::thread::Builder::new()
                 .name(format!("borges-wal-s{s}"))
                 .spawn(move || {
-                    pwrite_worker_loop(file, off, initial_gen, sync_policy, direct, pool, rx)
+                    pwrite_worker_loop(file, off, initial_gen, sync_policy, direct, ring, rx)
                 })?;
             shard_txs.push(tx);
         }
@@ -625,7 +606,7 @@ fn pwrite_worker_loop(
     initial_generation: u32,
     sync_policy: SyncPolicy,
     direct: bool,
-    pool: RollingSegmentPool,
+    mut ring: SegmentRing,
     rx: Receiver<WriteReq>,
 ) {
     #[cfg(not(unix))]
@@ -670,10 +651,10 @@ fn pwrite_worker_loop(
             * AlignedBuf::ALIGN as u64;
         if offset > 0
             && offset + est_len > WAL_SEGMENT_BYTES
-            && let Ok(next_file) = pool.next_segment()
+            && let Ok(next_file) = ring.next_segment()
         {
             let old_file = std::mem::replace(&mut file, next_file);
-            pool.recycle(old_file);
+            ring.recycle(old_file);
             segment_base_offset += offset;
             offset = 0;
             generation = generation.wrapping_add(1).max(1);

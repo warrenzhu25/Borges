@@ -48,7 +48,9 @@ impl From<CliWalMode> for WalMode {
 enum CliAckMode {
     /// Zero local WAL I/O: ACK only after S3 PUT + Raft/MetaStore commit (RPO=0, default with S3).
     S3,
-    /// Local WAL sync ACK + async S3 upload (2–5ms latency; single-node disk loss risks unflushed tail).
+    /// Local WAL sync ACK + async S3 upload (durability=local / acks=1 semantics, 1–5ms latency;
+    /// single-node disk loss before S3 flush can lose unflushed tail).
+    #[value(alias = "local")]
     Wal,
 }
 
@@ -539,9 +541,10 @@ async fn async_main() -> Result<()> {
                 (None, false, true) => AckMode::S3,
                 (None, false, false) => AckMode::Wal,
             };
-            if effective_ack == AckMode::Wal && shared_store.is_some() {
+            if effective_ack == AckMode::Wal {
                 tracing::warn!(
-                    "running with --ack wal: Produce ACKs after local WAL sync before S3 upload (single-node disk loss can lose unflushed tail)"
+                    durability = "local",
+                    "running with --ack wal/local (acks=1 semantics): Produce ACKs after local WAL sync before S3 upload; single-node disk loss can lose unflushed tail (use --ack s3 for RPO=0)"
                 );
             }
             // In `AckMode::S3` with shared object storage, skip local WAL completely
