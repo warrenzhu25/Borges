@@ -202,16 +202,35 @@ impl StatelessClusterMetaStore {
         advertised_port: i32,
         rebalance_on_join: bool,
     ) -> Result<()> {
-        let t_send = Instant::now();
-        self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
+        let info = BrokerInfo {
             broker_id: self.broker_id,
             incarnation_id: self.incarnation_id,
             advertised_host,
             advertised_port,
             raft_addr: String::new(),
             alive: true,
-        }))
-        .await?;
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let t_send = loop {
+            let attempt_send = Instant::now();
+            match self
+                .write_async(MetaCommand::RegisterBroker(info.clone()))
+                .await
+            {
+                Ok(_) => break attempt_send,
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    debug!(
+                        broker_id = self.broker_id,
+                        error = %e,
+                        "stateless register_self waiting for Raft controller leader, retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        };
         if rebalance_on_join {
             let _ = self.write_async(MetaCommand::RebalancePartitions).await?;
         }

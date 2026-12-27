@@ -949,18 +949,38 @@ impl NetworkRaftMetaStore {
         advertised_port: i32,
         raft_addr: String,
     ) -> Result<()> {
-        let t_send = Instant::now();
-        self.write_async(MetaCommand::RegisterBroker(BrokerInfo {
+        let info = BrokerInfo {
             broker_id: self.broker_id,
             incarnation_id: self.incarnation_id,
             advertised_host,
             advertised_port,
             raft_addr,
             alive: true,
-        }))
-        .await?;
-        *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
-        Ok(())
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let t_send = Instant::now();
+            match self
+                .write_async(MetaCommand::RegisterBroker(info.clone()))
+                .await
+            {
+                Ok(_) => {
+                    *self.local_lease_until.write().unwrap() = t_send + self.local_lease_ttl;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    debug!(
+                        broker_id = self.broker_id,
+                        error = %e,
+                        "register_self waiting for Raft leader election, retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
     }
 
     /// Sends one heartbeat to the current Raft leader; updates `local_lease_until`
