@@ -73,6 +73,10 @@ pub struct StreamsetConfig {
     /// Per-attempt timeout for each `ObjectStore::put` call so hung TCP sockets never
     /// permanently pin an in-flight upload permit.
     pub put_attempt_timeout: Duration,
+    /// Optional hedged PUT delay: when `Some(d)`, if the primary S3 PUT has not
+    /// completed within `d`, a duplicate PUT is sent to the exact same immutable
+    /// `.bst` key to cut P99 tail latency without creating orphan objects.
+    pub hedge_put_after: Option<Duration>,
 }
 
 impl StreamsetConfig {
@@ -86,8 +90,15 @@ impl StreamsetConfig {
             max_buffered_bytes: 128 * 1024 * 1024,
             enqueue_timeout: Duration::from_secs(10),
             put_attempt_timeout: Duration::from_secs(15),
+            hedge_put_after: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PutPolicy {
+    attempt_timeout: Duration,
+    hedge_after: Option<Duration>,
 }
 
 /// Handle to the shared multi-partition `StreamsetFlusher` task.
@@ -288,7 +299,10 @@ async fn flusher_loop(
     let flush_interval = cfg.flush_interval.max(Duration::from_millis(1));
     let sync_coalesce_window = cfg.sync_coalesce_window;
     let sync_flush_bytes = cfg.sync_flush_bytes.max(1).min(max_bytes);
-    let put_attempt_timeout = cfg.put_attempt_timeout;
+    let put_policy = PutPolicy {
+        attempt_timeout: cfg.put_attempt_timeout,
+        hedge_after: cfg.hedge_put_after,
+    };
     let hard_cap = max_bytes.saturating_mul(8).max(max_bytes);
 
     let mut buf = PendingBuf::default();
@@ -312,7 +326,7 @@ async fn flusher_loop(
             permit,
             batches,
             budget,
-            put_attempt_timeout,
+            put_policy,
             prev,
             done_tx,
             Arc::clone(&last_async_err),
@@ -359,7 +373,7 @@ async fn flusher_loop(
                         let prior_err = last_async_err.lock().ok().and_then(|mut g| g.take());
                         let (batches, _budget) = buf.take();
                         let res = if !batches.is_empty() {
-                            flush_batches(&store, &meta, batches, put_attempt_timeout, None)
+                            flush_batches(&store, &meta, batches, put_policy, None)
                                 .await
                                 .and_then(|stats| match prior_err {
                                     Some(msg) => Err(anyhow::anyhow!(
@@ -385,7 +399,7 @@ async fn flusher_loop(
                         let (batches, _budget) = buf.take();
                         if !batches.is_empty()
                             && let Err(e) =
-                                flush_batches(&store, &meta, batches, put_attempt_timeout, None)
+                                flush_batches(&store, &meta, batches, put_policy, None)
                                     .await
                         {
                             error!(error = %e, "final Streamset flush on shutdown failed");
@@ -425,7 +439,7 @@ fn spawn_upload_with_permit(
     permit: tokio::sync::OwnedSemaphorePermit,
     batches: Vec<PendingBatch>,
     _byte_budget: Option<tokio::sync::OwnedSemaphorePermit>,
-    put_attempt_timeout: Duration,
+    put_policy: PutPolicy,
     prev_commit_done: Option<oneshot::Receiver<()>>,
     commit_done_tx: oneshot::Sender<()>,
     last_async_err: Arc<std::sync::Mutex<Option<String>>>,
@@ -433,15 +447,7 @@ fn spawn_upload_with_permit(
     tokio::spawn(async move {
         let _permit = permit;
         let _budget = _byte_budget;
-        if let Err(e) = flush_batches(
-            &store,
-            &meta,
-            batches,
-            put_attempt_timeout,
-            prev_commit_done,
-        )
-        .await
-        {
+        if let Err(e) = flush_batches(&store, &meta, batches, put_policy, prev_commit_done).await {
             warn!(error = %e, "concurrent Streamset flush failed");
             if let Ok(mut g) = last_async_err.lock()
                 && g.is_none()
@@ -502,11 +508,60 @@ fn extract_max_timestamp_ms(payload: &[u8]) -> i64 {
 /// so each segment preserves exact lease fencing and offset contiguity inside the immutable
 /// Streamset object, writes ONE zero-copy object to `ObjectStore`, and commits all segment
 /// entries atomically to `MetaStore` in submission order.
+/// Executes a single `ObjectStore::put` attempt with per-attempt timeout and optional
+/// tail-latency hedging to the exact same immutable `path` (zero orphan objects).
+async fn put_with_optional_hedge(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjectPath,
+    payload: &PutPayload,
+    policy: PutPolicy,
+    attempt: u32,
+) -> std::result::Result<(), String> {
+    let overall = async {
+        if attempt == 1
+            && let Some(hedge_delay) = policy.hedge_after
+            && !hedge_delay.is_zero()
+            && hedge_delay < policy.attempt_timeout
+        {
+            let mut primary = Box::pin(store.put(path, payload.clone()));
+            tokio::select! {
+                res = &mut primary => {
+                    return res.map(|_| ()).map_err(|e| e.to_string());
+                }
+                _ = tokio::time::sleep(hedge_delay) => {}
+            }
+            // Primary PUT exceeded hedge delay: launch identical duplicate PUT to the
+            // exact same immutable object key and take whichever succeeds first.
+            let mut hedge = Box::pin(store.put(path, payload.clone()));
+            tokio::select! {
+                res = &mut primary => match res {
+                    Ok(_) => Ok(()),
+                    Err(e1) => hedge.await.map(|_| ()).map_err(|e2| format!("primary={e1}; hedge={e2}")),
+                },
+                res = &mut hedge => match res {
+                    Ok(_) => Ok(()),
+                    Err(e2) => primary.await.map(|_| ()).map_err(|e1| format!("primary={e1}; hedge={e2}")),
+                },
+            }
+        } else {
+            store
+                .put(path, payload.clone())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    };
+    match tokio::time::timeout(policy.attempt_timeout, overall).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("timed out after {:?}", policy.attempt_timeout)),
+    }
+}
+
 async fn flush_batches(
     store: &Arc<dyn ObjectStore>,
     meta: &Arc<dyn MetaStore>,
     batches: Vec<PendingBatch>,
-    put_attempt_timeout: Duration,
+    put_policy: PutPolicy,
     prev_commit_done: Option<oneshot::Receiver<()>>,
 ) -> Result<FlushStats> {
     if batches.is_empty() {
@@ -607,12 +662,9 @@ async fn flush_batches(
         loop {
             attempt += 1;
             let err_msg =
-                match tokio::time::timeout(put_attempt_timeout, store.put(&path, payload.clone()))
-                    .await
-                {
-                    Ok(Ok(_)) => return Ok(()),
-                    Ok(Err(e)) => format!("{e}"),
-                    Err(_) => format!("timed out after {put_attempt_timeout:?}"),
+                match put_with_optional_hedge(store, &path, &payload, put_policy, attempt).await {
+                    Ok(()) => return Ok(()),
+                    Err(msg) => msg,
                 };
             if attempt >= MAX_PUT_ATTEMPTS {
                 anyhow::bail!("S3 PUT failed after {MAX_PUT_ATTEMPTS} attempts: {err_msg}");
@@ -1219,7 +1271,10 @@ mod tests {
                     ack: None,
                 },
             ],
-            Duration::from_secs(5),
+            PutPolicy {
+                attempt_timeout: Duration::from_secs(5),
+                hedge_after: None,
+            },
             None,
         )
         .await;
@@ -1257,7 +1312,10 @@ mod tests {
                     ack: None,
                 },
             ],
-            Duration::from_secs(5),
+            PutPolicy {
+                attempt_timeout: Duration::from_secs(5),
+                hedge_after: None,
+            },
             None,
         )
         .await
@@ -1368,7 +1426,10 @@ mod tests {
                     flushed_watermark: None,
                     ack: None,
                 }],
-                Duration::from_millis(50),
+                PutPolicy {
+                    attempt_timeout: Duration::from_millis(50),
+                    hedge_after: None,
+                },
                 Some(a_done_rx),
             )
             .await;
@@ -1396,7 +1457,10 @@ mod tests {
                     flushed_watermark: None,
                     ack: Some(c_ack_tx),
                 }],
-                Duration::from_millis(200),
+                PutPolicy {
+                    attempt_timeout: Duration::from_millis(200),
+                    hedge_after: None,
+                },
                 Some(b_done_rx),
             )
             .await
@@ -1418,6 +1482,144 @@ mod tests {
         task_c.await.unwrap().unwrap();
         c_ack_rx.await.unwrap().unwrap();
         assert_eq!(meta.get_partition_meta("bar", 0).unwrap().segments.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hedged_s3_put_beats_straggler_without_creating_orphans() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct StragglerFirstPutStore {
+            inner: Arc<InMemory>,
+            puts: AtomicUsize,
+        }
+
+        impl std::fmt::Display for StragglerFirstPutStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "StragglerFirstPutStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for StragglerFirstPutStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                let n = self.puts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate a 600ms S3 tail-latency straggler on the first attempt.
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+            async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+                self.inner.delete(location).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+                self.inner.copy(from, to).await
+            }
+            async fn copy_if_not_exists(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+            ) -> object_store::Result<()> {
+                self.inner.copy_if_not_exists(from, to).await
+            }
+        }
+
+        let inner = Arc::new(InMemory::new());
+        let wrapped = Arc::new(StragglerFirstPutStore {
+            inner: Arc::clone(&inner),
+            puts: AtomicUsize::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = wrapped.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "borges-hedge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(crate::RedbMetaStore::open(dir.join("meta.redb")).unwrap());
+        meta.create_topic("hedge-t", 1).unwrap();
+        let pm = meta.acquire_partition_lease("hedge-t", 0).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let stats = flush_batches(
+            &store,
+            &meta,
+            vec![PendingBatch {
+                topic: "hedge-t".into(),
+                partition: 0,
+                lease_epoch: pm.lease_epoch,
+                base_offset: 0,
+                next_offset: 1,
+                payload: Bytes::from_static(b"hedged-payload"),
+                producer_update: None,
+                flushed_watermark: None,
+                ack: None,
+            }],
+            PutPolicy {
+                attempt_timeout: Duration::from_secs(2),
+                hedge_after: Some(Duration::from_millis(25)),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "hedged PUT should beat 600ms straggler, took {elapsed:?}"
+        );
+        assert_eq!(wrapped.puts.load(Ordering::SeqCst), 2);
+        // Exact same immutable key -> only 1 object in ObjectStore (zero orphans!).
+        let list = inner.list_with_delimiter(None).await.unwrap();
+        assert_eq!(list.objects.len() + list.common_prefixes.len(), 1);
+        let key = stats.object_key.unwrap();
+        let stored = inner
+            .get(&ObjectPath::from(key.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(stored, Bytes::from_static(b"hedged-payload"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -209,6 +209,11 @@ enum Command {
         /// (default 128 MiB). Prevents OOM during prolonged S3 outages or `503 SlowDown` brownouts.
         #[arg(long, default_value_t = 128 * 1024 * 1024)]
         s3_max_buffered_bytes: usize,
+        /// Optional hedged S3 PUT delay in milliseconds (0 = disabled). When > 0, if the primary
+        /// S3 PUT has not completed within this delay, a duplicate PUT is sent to the exact same
+        /// immutable `.bst` key to cut P99 tail latency without creating orphan objects.
+        #[arg(long, default_value_t = 0)]
+        s3_hedge_put_ms: u64,
         /// Hard graceful shutdown deadline in seconds on SIGTERM/SIGINT (keep below K8s terminationGracePeriodSeconds).
         #[arg(long, default_value_t = 25)]
         drain_timeout_secs: u64,
@@ -445,6 +450,7 @@ async fn async_main() -> Result<()> {
             s3_sync_flush_bytes,
             s3_max_in_flight,
             s3_max_buffered_bytes,
+            s3_hedge_put_ms,
             drain_timeout_secs,
             gc_interval_secs,
             gc_grace_secs,
@@ -722,6 +728,8 @@ async fn async_main() -> Result<()> {
                     streamset_cfg.sync_flush_bytes = s3_sync_flush_bytes;
                     streamset_cfg.max_in_flight = s3_max_in_flight;
                     streamset_cfg.max_buffered_bytes = s3_max_buffered_bytes;
+                    streamset_cfg.hedge_put_after =
+                        (s3_hedge_put_ms > 0).then(|| Duration::from_millis(s3_hedge_put_ms));
                     StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
                         .with_ack_mode(effective_ack)
                         .with_gc_grace(Duration::from_secs(gc_grace_secs))
