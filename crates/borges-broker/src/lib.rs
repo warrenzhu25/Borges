@@ -396,21 +396,40 @@ where
                     has_pending_produce = false;
                 }
 
-                let wire = dispatch_request_owned(
+                let wire_res = dispatch_request(
                     api_key,
                     header.request_api_version,
                     header.correlation_id,
-                    frame,
-                    Arc::clone(&config),
-                    storage.clone(),
-                    coordinator.clone(),
-                    cluster.clone(),
-                    Arc::clone(&metrics_r),
+                    &mut frame,
+                    &config,
+                    &storage,
+                    &coordinator,
+                    cluster.as_deref(),
+                    &metrics_r,
                     is_admin,
-                    sasl_auth.clone(),
-                    principal.clone(),
+                    sasl_auth.as_ref(),
+                    principal.as_deref(),
                 )
-                .await?;
+                .await;
+                if api_key == ApiKey::Fetch {
+                    // `fetch_latency` is observed inside `ApiKey::Fetch` after long-poll wait
+                    // completes so 30s idle waits do not distort P99 read latency; protocol
+                    // errors are counted there too.
+                    metrics_r
+                        .fetch_requests_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    match &wire_res {
+                        Ok(out) => {
+                            metrics_r
+                                .fetch_bytes_total
+                                .fetch_add(out.len() as u64, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            metrics_r.fetch_errors_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let wire = wire_res?;
                 if resp_tx.send(PendingResponse::Ready(wire)).await.is_err() {
                     return Ok(());
                 }
@@ -523,72 +542,6 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_request_owned(
-    api_key: ApiKey,
-    api_version: i16,
-    correlation_id: i32,
-    mut body: Bytes,
-    config: Arc<BrokerConfig>,
-    storage: StorageManager,
-    coordinator: GroupCoordinator,
-    cluster: Option<Arc<dyn ClusterMeta>>,
-    metrics: Arc<BrokerMetrics>,
-    is_admin: bool,
-    sasl_auth: Option<SaslPlainAuth>,
-    principal: Option<String>,
-) -> Result<Bytes> {
-    let body_len = body.len() as u64;
-    let started = std::time::Instant::now();
-    let res = dispatch_request(
-        api_key,
-        api_version,
-        correlation_id,
-        &mut body,
-        &config,
-        &storage,
-        &coordinator,
-        cluster.as_deref(),
-        &metrics,
-        is_admin,
-        sasl_auth.as_ref(),
-        principal.as_deref(),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    match api_key {
-        ApiKey::Produce => {
-            metrics.produce_latency.observe(elapsed);
-            metrics
-                .produce_requests_total
-                .fetch_add(1, Ordering::Relaxed);
-            metrics
-                .produce_bytes_total
-                .fetch_add(body_len, Ordering::Relaxed);
-            if res.is_err() {
-                metrics.produce_errors_total.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        ApiKey::Fetch => {
-            // `fetch_latency` is observed inside `ApiKey::Fetch` after long-poll wait completes
-            // so 30s idle waits do not distort P99 read latency; protocol errors are counted there too.
-            metrics.fetch_requests_total.fetch_add(1, Ordering::Relaxed);
-            match &res {
-                Ok(out) => {
-                    metrics
-                        .fetch_bytes_total
-                        .fetch_add(out.len() as u64, Ordering::Relaxed);
-                }
-                Err(_) => {
-                    metrics.fetch_errors_total.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        _ => {}
-    }
-    res
-}
-
 /// Resolves ACL, leadership, and partition handle in one shared check.
 async fn resolve_partition(
     storage: &StorageManager,
@@ -627,6 +580,24 @@ async fn ensure_group_coordinator(
         coordinator.evict_group(group_id).await;
         false
     }
+}
+
+/// Verifies group ACL and coordinator ownership in one shared check, returning
+/// `Err(30)` (`GROUP_AUTHORIZATION_FAILED`) or `Err(16)` (`NOT_COORDINATOR`).
+async fn check_group_access(
+    cluster: Option<&dyn ClusterMeta>,
+    coordinator: &GroupCoordinator,
+    sasl_auth: Option<&SaslPlainAuth>,
+    principal: Option<&str>,
+    group_id: &str,
+) -> std::result::Result<(), i16> {
+    if sasl_auth.is_some_and(|a| !a.can_access_group(principal, group_id)) {
+        return Err(30); // GROUP_AUTHORIZATION_FAILED
+    }
+    if !ensure_group_coordinator(cluster, coordinator, group_id).await {
+        return Err(16); // NOT_COORDINATOR
+    }
+    Ok(())
 }
 
 /// Returns `(broker_id, advertised_host, advertised_port)` for all live brokers (or self fallback).
@@ -1354,19 +1325,6 @@ async fn dispatch_request(
             let resp = DeleteGroupsResponse::default().with_results(results);
             Ok(encode_response(correlation_id, api_version, &resp)?)
         }
-        ApiKey::Produce => {
-            let pending = enqueue_produce_request(
-                api_version,
-                correlation_id,
-                body,
-                storage,
-                cluster,
-                sasl_auth,
-                principal,
-            )
-            .await?;
-            finish_produce_request(pending, cluster, metrics).await
-        }
         ApiKey::Fetch => {
             const MAX_SERVER_FETCH_BYTES: usize = 64 * 1024 * 1024;
             let req = FetchRequest::decode(body, api_version)?;
@@ -1657,15 +1615,17 @@ async fn dispatch_request(
         }
         ApiKey::JoinGroup => {
             let req = JoinGroupRequest::decode(body, api_version)?;
-            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
+            if let Err(code) = check_group_access(
+                cluster,
+                coordinator,
+                sasl_auth,
+                principal,
+                req.group_id.as_str(),
+            )
+            .await
+            {
                 let resp = JoinGroupResponse::default()
-                    .with_error_code(30) // GROUP_AUTHORIZATION_FAILED
-                    .with_generation_id(-1);
-                return Ok(encode_response(correlation_id, api_version, &resp)?);
-            }
-            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
-                let resp = JoinGroupResponse::default()
-                    .with_error_code(16) // NOT_COORDINATOR
+                    .with_error_code(code)
                     .with_generation_id(-1);
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
@@ -1707,12 +1667,16 @@ async fn dispatch_request(
         }
         ApiKey::SyncGroup => {
             let req = SyncGroupRequest::decode(body, api_version)?;
-            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
-                let resp = SyncGroupResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
-                return Ok(encode_response(correlation_id, api_version, &resp)?);
-            }
-            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
-                let resp = SyncGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
+            if let Err(code) = check_group_access(
+                cluster,
+                coordinator,
+                sasl_auth,
+                principal,
+                req.group_id.as_str(),
+            )
+            .await
+            {
+                let resp = SyncGroupResponse::default().with_error_code(code);
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
             let assignments = req
@@ -1738,12 +1702,16 @@ async fn dispatch_request(
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(body, api_version)?;
-            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
-                let resp = HeartbeatResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
-                return Ok(encode_response(correlation_id, api_version, &resp)?);
-            }
-            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
-                let resp = HeartbeatResponse::default().with_error_code(16); // NOT_COORDINATOR
+            if let Err(code) = check_group_access(
+                cluster,
+                coordinator,
+                sasl_auth,
+                principal,
+                req.group_id.as_str(),
+            )
+            .await
+            {
+                let resp = HeartbeatResponse::default().with_error_code(code);
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
             let code = coordinator
@@ -1758,12 +1726,16 @@ async fn dispatch_request(
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(body, api_version)?;
-            if sasl_auth.is_some_and(|a| !a.can_access_group(principal, req.group_id.as_str())) {
-                let resp = LeaveGroupResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
-                return Ok(encode_response(correlation_id, api_version, &resp)?);
-            }
-            if !ensure_group_coordinator(cluster, coordinator, req.group_id.as_str()).await {
-                let resp = LeaveGroupResponse::default().with_error_code(16); // NOT_COORDINATOR
+            if let Err(code) = check_group_access(
+                cluster,
+                coordinator,
+                sasl_auth,
+                principal,
+                req.group_id.as_str(),
+            )
+            .await
+            {
+                let resp = LeaveGroupResponse::default().with_error_code(code);
                 return Ok(encode_response(correlation_id, api_version, &resp)?);
             }
             let member_ids: Vec<String> = if api_version < 3 {
@@ -1800,21 +1772,20 @@ async fn dispatch_request(
         ApiKey::OffsetCommit => {
             let req = OffsetCommitRequest::decode(body, api_version)?;
             let group_id = req.group_id.to_string();
-            let fence_err = if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &group_id))
-            {
-                Some(30) // GROUP_AUTHORIZATION_FAILED
-            } else if ensure_group_coordinator(cluster, coordinator, &group_id).await {
-                coordinator
-                    .validate_offset_commit(
-                        &group_id,
-                        req.generation_id_or_member_epoch,
-                        req.member_id.as_str(),
-                    )
+            let fence_err =
+                match check_group_access(cluster, coordinator, sasl_auth, principal, &group_id)
                     .await
-                    .err()
-            } else {
-                Some(16) // NOT_COORDINATOR
-            };
+                {
+                    Err(code) => Some(code),
+                    Ok(()) => coordinator
+                        .validate_offset_commit(
+                            &group_id,
+                            req.generation_id_or_member_epoch,
+                            req.member_id.as_str(),
+                        )
+                        .await
+                        .err(),
+                };
             let mut topic_resps = Vec::with_capacity(req.topics.len());
             for t in req.topics {
                 let topic_name = t.name.to_string();
@@ -1857,19 +1828,13 @@ async fn dispatch_request(
                 let mut group_resps = Vec::with_capacity(req.groups.len());
                 for g in req.groups {
                     let gid = g.group_id.to_string();
-                    if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &gid)) {
+                    if let Err(code) =
+                        check_group_access(cluster, coordinator, sasl_auth, principal, &gid).await
+                    {
                         group_resps.push(
                             OffsetFetchResponseGroup::default()
                                 .with_group_id(g.group_id)
-                                .with_error_code(30), // GROUP_AUTHORIZATION_FAILED
-                        );
-                        continue;
-                    }
-                    if !ensure_group_coordinator(cluster, coordinator, &gid).await {
-                        group_resps.push(
-                            OffsetFetchResponseGroup::default()
-                                .with_group_id(g.group_id)
-                                .with_error_code(16), // NOT_COORDINATOR
+                                .with_error_code(code),
                         );
                         continue;
                     }
@@ -1907,12 +1872,10 @@ async fn dispatch_request(
                 OffsetFetchResponse::default().with_groups(group_resps)
             } else {
                 let gid = req.group_id.to_string();
-                if sasl_auth.is_some_and(|a| !a.can_access_group(principal, &gid)) {
-                    let resp = OffsetFetchResponse::default().with_error_code(30); // GROUP_AUTHORIZATION_FAILED
-                    return Ok(encode_response(correlation_id, api_version, &resp)?);
-                }
-                if !ensure_group_coordinator(cluster, coordinator, &gid).await {
-                    let resp = OffsetFetchResponse::default().with_error_code(16); // NOT_COORDINATOR
+                if let Err(code) =
+                    check_group_access(cluster, coordinator, sasl_auth, principal, &gid).await
+                {
+                    let resp = OffsetFetchResponse::default().with_error_code(code);
                     return Ok(encode_response(correlation_id, api_version, &resp)?);
                 }
                 let req_topics = req.topics.map(|ts| {
