@@ -118,6 +118,123 @@ impl RaftTlsArgs {
     }
 }
 
+/// Shared object-store CLI flags (native AWS S3, S3-compatible endpoint, or local directory).
+#[derive(Args, Debug, Clone)]
+struct ObjectStoreArgs {
+    /// Optional shared object-store directory for multi-partition Streamset tiering.
+    #[arg(long)]
+    object_store_dir: Option<PathBuf>,
+    /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333` for SeaweedFS/MinIO).
+    /// Omit when targeting native AWS S3 with `--s3-bucket` + `--s3-region` (uses IRSA/IMDSv2/env creds).
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+    /// S3 bucket name. Passing `--s3-bucket` alone enables native AWS S3 (virtual-hosted style,
+    /// standard AWS credential chain); passing `--s3-endpoint` defaults the bucket to `borges`.
+    #[arg(long)]
+    s3_bucket: Option<String>,
+    /// S3 region (used with `--s3-bucket` or `--s3-endpoint`).
+    #[arg(long, default_value = "us-east-1")]
+    s3_region: String,
+    /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
+    #[arg(long)]
+    s3_access_key: Option<String>,
+    /// S3 secret access key (prefer `AWS_SECRET_ACCESS_KEY` env / IAM role in production).
+    #[arg(long)]
+    s3_secret_key: Option<String>,
+}
+
+type BuiltObjectStore = (Arc<dyn object_store::ObjectStore>, Option<PathBuf>);
+
+impl ObjectStoreArgs {
+    fn build_optional(
+        &self,
+        allow_localhost_dev_creds: bool,
+        create_local_dir: bool,
+    ) -> Result<Option<BuiltObjectStore>> {
+        if self.s3_endpoint.is_some() || self.s3_bucket.is_some() {
+            let bucket = self.s3_bucket.as_deref().unwrap_or("borges");
+            let mut builder = AmazonS3Builder::from_env()
+                .with_bucket_name(bucket)
+                .with_region(&self.s3_region);
+            let is_localhost_endpoint = self
+                .s3_endpoint
+                .as_deref()
+                .is_some_and(|e| e.starts_with("http://127.0.0.1"));
+            if let Some(ref endpoint) = self.s3_endpoint {
+                builder = builder
+                    .with_endpoint(endpoint)
+                    .with_allow_http(endpoint.starts_with("http://"))
+                    .with_virtual_hosted_style_request(false);
+            }
+            if let Some(ak) = self.s3_access_key.as_deref() {
+                builder = builder.with_access_key_id(ak);
+            } else if allow_localhost_dev_creds
+                && is_localhost_endpoint
+                && std::env::var("AWS_ACCESS_KEY_ID").is_err()
+            {
+                builder = builder.with_access_key_id("borges");
+            }
+            if let Some(sk) = self.s3_secret_key.as_deref() {
+                builder = builder.with_secret_access_key(sk);
+            } else if allow_localhost_dev_creds
+                && is_localhost_endpoint
+                && std::env::var("AWS_SECRET_ACCESS_KEY").is_err()
+            {
+                builder = builder.with_secret_access_key("borges123");
+            }
+            Ok(Some((Arc::new(builder.build()?), None)))
+        } else if let Some(ref dir) = self.object_store_dir {
+            if create_local_dir {
+                std::fs::create_dir_all(dir)?;
+            }
+            Ok(Some((
+                Arc::new(LocalFileSystem::new_with_prefix(dir)?),
+                Some(dir.clone()),
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn build_required(
+        &self,
+        cmd_name: &str,
+        create_local_dir: bool,
+    ) -> Result<Arc<dyn object_store::ObjectStore>> {
+        self.build_optional(false, create_local_dir)?
+            .map(|(store, _)| store)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{cmd_name} requires --s3-bucket, --s3-endpoint, or --object-store-dir"
+                )
+            })
+    }
+}
+
+fn resolve_raft_token(opt: Option<String>) -> String {
+    opt.or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
+        .unwrap_or_else(|| "borges-raft-dev-token".to_string())
+}
+
+fn parse_csv_addrs(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+async fn shutdown_signal() -> Result<&'static str> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+            Ok("SIGINT")
+        }
+        _ = sigterm.recv() => Ok("SIGTERM"),
+    }
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
@@ -137,26 +254,8 @@ enum Command {
         sync_policy: CliSyncPolicy,
         #[arg(long, default_value_t = 4)]
         wal_shards: usize,
-        /// Optional shared object-store directory for multi-partition Streamset tiering.
-        #[arg(long)]
-        object_store_dir: Option<PathBuf>,
-        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333` for SeaweedFS/MinIO).
-        /// Omit when targeting native AWS S3 with `--s3-bucket` + `--s3-region` (uses IRSA/IMDSv2/env creds).
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        /// S3 bucket name. Passing `--s3-bucket` alone enables native AWS S3 (virtual-hosted style,
-        /// standard AWS credential chain); passing `--s3-endpoint` defaults the bucket to `borges`.
-        #[arg(long)]
-        s3_bucket: Option<String>,
-        /// S3 region (used with `--s3-bucket` or `--s3-endpoint`).
-        #[arg(long, default_value = "us-east-1")]
-        s3_region: String,
-        /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
-        #[arg(long)]
-        s3_access_key: Option<String>,
-        /// S3 secret access key (prefer `AWS_SECRET_ACCESS_KEY` env / IAM role in production).
-        #[arg(long)]
-        s3_secret_key: Option<String>,
+        #[command(flatten)]
+        object_store: ObjectStoreArgs,
         /// Optional shared metadata JSON or `.redb` path (used together with `--object-store-dir` or `--s3-endpoint`).
         #[arg(long)]
         meta_path: Option<PathBuf>,
@@ -292,24 +391,8 @@ enum Command {
         /// Comma-separated Raft Metadata Controller addresses (`host1:port1,host2:port2,...`).
         #[arg(long)]
         controller_addrs: String,
-        /// Optional S3-compatible endpoint URL (e.g. `http://127.0.0.1:8333`).
-        /// Omit when targeting native AWS S3 with `--s3-bucket` + `--s3-region` (uses IRSA/IMDSv2/env creds).
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        /// Optional local object-store directory (alternative to `--s3-endpoint` / `--s3-bucket`).
-        #[arg(long)]
-        object_store_dir: Option<PathBuf>,
-        /// S3 bucket name (passing `--s3-bucket` without `--s3-endpoint` enables native AWS S3).
-        #[arg(long)]
-        s3_bucket: Option<String>,
-        #[arg(long, default_value = "us-east-1")]
-        s3_region: String,
-        /// S3 access key ID (prefer `AWS_ACCESS_KEY_ID` env / IAM role in production).
-        #[arg(long)]
-        s3_access_key: Option<String>,
-        /// S3 secret access key (prefer `AWS_SECRET_ACCESS_KEY` env / IAM role in production).
-        #[arg(long)]
-        s3_secret_key: Option<String>,
+        #[command(flatten)]
+        object_store: ObjectStoreArgs,
         /// Shared-secret token authenticating internal Raft RPC traffic
         /// (prefer `BORGES_RAFT_TOKEN` env var in production).
         #[arg(long)]
@@ -342,16 +425,8 @@ enum Command {
         /// Local Raft controller `--raft-dir` containing `raft-sm.redb`.
         #[arg(long)]
         raft_dir: PathBuf,
-        /// Optional S3-compatible endpoint URL (uses AWS env/IMDS/IRSA credential chain).
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        /// Optional local object-store directory (alternative to `--s3-endpoint`).
-        #[arg(long)]
-        object_store_dir: Option<PathBuf>,
-        #[arg(long, default_value = "borges")]
-        s3_bucket: String,
-        #[arg(long, default_value = "us-east-1")]
-        s3_region: String,
+        #[command(flatten)]
+        object_store: ObjectStoreArgs,
         /// Object key under which to store the backup snapshot (e.g. `backups/meta-snap.json`).
         #[arg(long, default_value = "backups/meta-latest.json")]
         backup_key: String,
@@ -361,16 +436,8 @@ enum Command {
         /// Target local `--raft-dir` to initialize with the restored `raft-sm.redb`.
         #[arg(long)]
         raft_dir: PathBuf,
-        /// Optional S3-compatible endpoint URL (uses AWS env/IMDS/IRSA credential chain).
-        #[arg(long)]
-        s3_endpoint: Option<String>,
-        /// Optional local object-store directory (alternative to `--s3-endpoint`).
-        #[arg(long)]
-        object_store_dir: Option<PathBuf>,
-        #[arg(long, default_value = "borges")]
-        s3_bucket: String,
-        #[arg(long, default_value = "us-east-1")]
-        s3_region: String,
+        #[command(flatten)]
+        object_store: ObjectStoreArgs,
         /// Object key of the backup snapshot to restore.
         #[arg(long, default_value = "backups/meta-latest.json")]
         backup_key: String,
@@ -430,12 +497,7 @@ async fn async_main() -> Result<()> {
             wal_mode,
             sync_policy,
             wal_shards,
-            object_store_dir,
-            s3_endpoint,
-            s3_bucket,
-            s3_region,
-            s3_access_key,
-            s3_secret_key,
+            object_store,
             meta_path,
             broker_id,
             broker_id_from_hostname_offset,
@@ -484,57 +546,30 @@ async fn async_main() -> Result<()> {
             } else {
                 (broker_id, raft_bootstrap)
             };
-            let raft_token = raft_token
-                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
-                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
+            let raft_token = resolve_raft_token(raft_token);
             let raft_mtls = raft_tls.build()?;
             let adv_host = advertised_host.unwrap_or_else(|| listen.ip().to_string());
             let adv_port = advertised_port.unwrap_or(listen.port() as i32);
 
-            let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> = if s3_endpoint
-                .is_some()
-                || s3_bucket.is_some()
-            {
-                let bucket = s3_bucket.unwrap_or_else(|| "borges".to_string());
-                // Start from standard AWS env/IMDSv2/IRSA credential chain; only apply explicit
-                // CLI keys when provided (keeping dev defaults only for localhost custom endpoints).
-                let mut builder = AmazonS3Builder::from_env()
-                    .with_bucket_name(&bucket)
-                    .with_region(&s3_region);
-                let is_localhost_endpoint = s3_endpoint
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("http://127.0.0.1"));
-                if let Some(ref endpoint) = s3_endpoint {
-                    builder = builder
-                        .with_endpoint(endpoint)
-                        .with_allow_http(endpoint.starts_with("http://"))
-                        .with_virtual_hosted_style_request(false);
-                }
-                if let Some(ak) = s3_access_key.as_deref() {
-                    builder = builder.with_access_key_id(ak);
-                } else if std::env::var("AWS_ACCESS_KEY_ID").is_err() && is_localhost_endpoint {
-                    builder = builder.with_access_key_id("borges");
-                }
-                if let Some(sk) = s3_secret_key.as_deref() {
-                    builder = builder.with_secret_access_key(sk);
-                } else if std::env::var("AWS_SECRET_ACCESS_KEY").is_err() && is_localhost_endpoint {
-                    builder = builder.with_secret_access_key("borges123");
-                }
-                let s3 = builder.build()?;
-                let default_meta = wal_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("/tmp"))
-                    .join("meta.redb");
-                Some((Arc::new(s3), meta_path.unwrap_or(default_meta)))
-            } else if let Some(dir) = object_store_dir {
-                std::fs::create_dir_all(&dir)?;
-                let store = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
-                let meta_file = meta_path.unwrap_or_else(|| dir.join("meta.redb"));
-                Some((store, meta_file))
-            } else {
-                None
-            };
+            let shared_store: Option<(Arc<dyn object_store::ObjectStore>, PathBuf)> = object_store
+                .build_optional(true, true)?
+                .map(|(store, local_dir)| {
+                    let meta_file = meta_path.unwrap_or_else(|| match local_dir {
+                        Some(dir) => dir.join("meta.redb"),
+                        None => wal_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("/tmp"))
+                            .join("meta.redb"),
+                    });
+                    (store, meta_file)
+                });
 
+            let explicit_s3_ack = matches!(ack, Some(CliAckMode::S3)) || sync_s3_acks;
+            if explicit_s3_ack && shared_store.is_none() {
+                anyhow::bail!(
+                    "--ack s3 requires shared object storage (--s3-bucket, --s3-endpoint, or --object-store-dir); refusing to fall back to local WAL"
+                );
+            }
             let effective_ack = match (ack, sync_s3_acks, shared_store.is_some()) {
                 (Some(a), _, _) => AckMode::from(a),
                 (None, true, _) => AckMode::S3,
@@ -806,38 +841,39 @@ async fn async_main() -> Result<()> {
                     }
                 });
             }
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let drain_deadline = Duration::from_secs(drain_timeout_secs.max(1));
             tokio::select! {
                 res = broker.serve(listener) => res?,
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!(broker_id, "SIGINT received; flipping /readyz -> 503 and initiating bounded graceful drain");
+                sig = shutdown_signal() => {
+                    let sig = sig?;
+                    tracing::info!(
+                        broker_id,
+                        signal = sig,
+                        "shutdown signal received; flipping /readyz -> 503 and initiating bounded graceful drain"
+                    );
                     metrics_for_drain.set_draining(true);
                     if let Some(ref stateless) = stateless_handle {
                         stateless.begin_drain();
                     }
-                    let _ = tokio::time::timeout(drain_deadline, async {
+                    let drain_res = tokio::time::timeout(drain_deadline, async {
                         tokio::time::sleep(Duration::from_millis(25)).await;
-                        let _ = storage_for_drain.flush_streamsets().await;
-                        if let Some(ref stateless) = stateless_handle {
-                            let _ = stateless.drain_self().await;
+                        if let Err(e) = storage_for_drain.flush_streamsets().await {
+                            tracing::warn!(broker_id, error = %e, "final Streamset flush during drain failed");
                         }
-                    }).await;
-                }
-                _ = sigterm.recv() => {
-                    tracing::info!(broker_id, "SIGTERM received; flipping /readyz -> 503 and initiating bounded graceful drain");
-                    metrics_for_drain.set_draining(true);
-                    if let Some(ref stateless) = stateless_handle {
-                        stateless.begin_drain();
+                        if let Some(ref stateless) = stateless_handle
+                            && let Err(e) = stateless.drain_self().await
+                        {
+                            tracing::warn!(broker_id, error = %e, "stateless drain_self RPC failed");
+                        }
+                    })
+                    .await;
+                    if drain_res.is_err() {
+                        tracing::warn!(
+                            broker_id,
+                            timeout_secs = drain_deadline.as_secs(),
+                            "graceful drain timed out before completing"
+                        );
                     }
-                    let _ = tokio::time::timeout(drain_deadline, async {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        let _ = storage_for_drain.flush_streamsets().await;
-                        if let Some(ref stateless) = stateless_handle {
-                            let _ = stateless.drain_self().await;
-                        }
-                    }).await;
                 }
             }
         }
@@ -849,15 +885,8 @@ async fn async_main() -> Result<()> {
             raft_token,
             raft_tls,
         } => {
-            let addrs: Vec<String> = controllers
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            let raft_token = raft_token
-                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
-                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
+            let addrs = parse_csv_addrs(&controllers);
+            let raft_token = resolve_raft_token(raft_token);
             let raft_mtls = raft_tls.build()?;
             let voters = borges_storage::raft_replace_controller_rpc_with_mtls(
                 &addrs,
@@ -873,12 +902,7 @@ async fn async_main() -> Result<()> {
         Command::Compactor {
             raft_tls,
             controller_addrs,
-            s3_endpoint,
-            object_store_dir,
-            s3_bucket,
-            s3_region,
-            s3_access_key,
-            s3_secret_key,
+            object_store,
             raft_token,
             gc_interval_secs,
             gc_grace_secs,
@@ -889,43 +913,9 @@ async fn async_main() -> Result<()> {
             once,
         } => {
             let compactor_mtls = raft_tls.build()?;
-            let raft_token = raft_token
-                .or_else(|| std::env::var("BORGES_RAFT_TOKEN").ok())
-                .unwrap_or_else(|| "borges-raft-dev-token".to_string());
-            let store: Arc<dyn object_store::ObjectStore> = if s3_endpoint.is_some()
-                || s3_bucket.is_some()
-            {
-                let bucket = s3_bucket.as_deref().unwrap_or("borges");
-                let mut builder = AmazonS3Builder::from_env()
-                    .with_bucket_name(bucket)
-                    .with_region(&s3_region);
-                if let Some(ref endpoint) = s3_endpoint {
-                    builder = builder
-                        .with_endpoint(endpoint)
-                        .with_allow_http(endpoint.starts_with("http://"))
-                        .with_virtual_hosted_style_request(false);
-                }
-                if let Some(ref key) = s3_access_key {
-                    builder = builder.with_access_key_id(key);
-                }
-                if let Some(ref secret) = s3_secret_key {
-                    builder = builder.with_secret_access_key(secret);
-                }
-                Arc::new(builder.build()?)
-            } else if let Some(dir) = object_store_dir {
-                std::fs::create_dir_all(&dir)?;
-                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
-            } else {
-                anyhow::bail!(
-                    "worker/compactor requires --s3-bucket, --s3-endpoint, or --object-store-dir"
-                );
-            };
-            let controllers: Vec<String> = controller_addrs
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
+            let raft_token = resolve_raft_token(raft_token);
+            let store = object_store.build_required("worker/compactor", true)?;
+            let controllers = parse_csv_addrs(&controller_addrs);
             let stateless = StatelessClusterMetaStore::new(
                 -1,
                 0,
@@ -1021,27 +1011,10 @@ async fn async_main() -> Result<()> {
         }
         Command::MetaBackup {
             raft_dir,
-            s3_endpoint,
-            object_store_dir,
-            s3_bucket,
-            s3_region,
+            object_store,
             backup_key,
         } => {
-            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
-                let s3 = AmazonS3Builder::from_env()
-                    .with_endpoint(&endpoint)
-                    .with_bucket_name(&s3_bucket)
-                    .with_region(&s3_region)
-                    .with_allow_http(endpoint.starts_with("http://"))
-                    .with_virtual_hosted_style_request(false)
-                    .build()?;
-                Arc::new(s3)
-            } else if let Some(dir) = object_store_dir {
-                std::fs::create_dir_all(&dir)?;
-                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
-            } else {
-                anyhow::bail!("meta-backup requires either --s3-endpoint or --object-store-dir");
-            };
+            let store = object_store.build_required("meta-backup", true)?;
             let sm = RedbRaftStateMachine::open(&raft_dir)?;
             let bytes = sm.backup_to_object_store(&store, &backup_key).await?;
             println!(
@@ -1051,10 +1024,7 @@ async fn async_main() -> Result<()> {
         }
         Command::MetaRestore {
             raft_dir,
-            s3_endpoint,
-            object_store_dir,
-            s3_bucket,
-            s3_region,
+            object_store,
             backup_key,
             force,
         } => {
@@ -1065,20 +1035,7 @@ async fn async_main() -> Result<()> {
                 );
             }
             std::fs::create_dir_all(&raft_dir)?;
-            let store: Arc<dyn object_store::ObjectStore> = if let Some(endpoint) = s3_endpoint {
-                let s3 = AmazonS3Builder::from_env()
-                    .with_endpoint(&endpoint)
-                    .with_bucket_name(&s3_bucket)
-                    .with_region(&s3_region)
-                    .with_allow_http(endpoint.starts_with("http://"))
-                    .with_virtual_hosted_style_request(false)
-                    .build()?;
-                Arc::new(s3)
-            } else if let Some(dir) = object_store_dir {
-                Arc::new(LocalFileSystem::new_with_prefix(&dir)?)
-            } else {
-                anyhow::bail!("meta-restore requires either --s3-endpoint or --object-store-dir");
-            };
+            let store = object_store.build_required("meta-restore", false)?;
             let _sm =
                 RedbRaftStateMachine::restore_from_object_store(&store, &backup_key, &raft_dir)
                     .await?;
