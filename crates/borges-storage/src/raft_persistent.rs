@@ -1155,6 +1155,28 @@ impl MetaStore for NetworkRaftMetaStore {
         Ok(())
     }
 
+    fn compact_segments(
+        &self,
+        topic: &str,
+        partition: i32,
+        replace_base_offset: i64,
+        replace_next_offset: i64,
+        merged_entry: crate::meta::SegmentEntry,
+        delete_after_ms: u64,
+    ) -> Result<bool> {
+        match self.write_blocking(MetaCommand::CompactSegments {
+            topic: topic.to_string(),
+            partition,
+            replace_base_offset,
+            replace_next_offset,
+            merged_entry,
+            delete_after_ms,
+        })? {
+            MetaResponse::Bool(ok) => Ok(ok),
+            _ => anyhow::bail!("unexpected raft response for compact_segments"),
+        }
+    }
+
     fn upsert_consumer_group(
         &self,
         group_id: &str,

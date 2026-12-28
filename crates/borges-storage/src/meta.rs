@@ -291,6 +291,22 @@ pub trait MetaStore: Send + Sync {
         Ok(true)
     }
 
+    /// Atomically replaces a contiguous range of L0 segments `[replace_base_offset..replace_next_offset)`
+    /// with a single merged L1 `.bst` `SegmentEntry`, scheduling newly unreferenced L0 objects for
+    /// two-phase GC after `delete_after_ms`. Returns `Ok(true)` if compacted, `Ok(false)` if the
+    /// range no longer matches (e.g. concurrent worker or retention).
+    fn compact_segments(
+        &self,
+        _topic: &str,
+        _partition: i32,
+        _replace_base_offset: i64,
+        _replace_next_offset: i64,
+        _merged_entry: SegmentEntry,
+        _delete_after_ms: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Phase 2 completion: removes physically deleted Streamset keys from the GC tombstone map.
     fn complete_gc_objects(&self, _object_keys: &[String]) -> Result<()> {
         Ok(())

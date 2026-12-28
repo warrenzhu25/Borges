@@ -104,6 +104,16 @@ pub enum MetaCommand {
     DeleteConsumerGroup {
         group_id: String,
     },
+    /// Atomically replaces a contiguous L0 segment range `[replace_base_offset..replace_next_offset)`
+    /// with a single compacted L1 `.bst` segment and tombstones newly unreferenced L0 objects.
+    CompactSegments {
+        topic: String,
+        partition: i32,
+        replace_base_offset: i64,
+        replace_next_offset: i64,
+        merged_entry: crate::meta::SegmentEntry,
+        delete_after_ms: u64,
+    },
 }
 
 /// Replicated segment commit payload (alias of [`SegmentCommit`]).
@@ -956,6 +966,70 @@ impl MetaStateData {
             MetaCommand::DeleteConsumerGroup { group_id } => {
                 let existed = self.consumer_groups.remove(&group_id).is_some();
                 MetaResponse::Bool(existed)
+            }
+            MetaCommand::CompactSegments {
+                topic,
+                partition,
+                replace_base_offset,
+                replace_next_offset,
+                merged_entry,
+                delete_after_ms,
+            } => {
+                if merged_entry.base_offset != replace_base_offset
+                    || merged_entry.next_offset != replace_next_offset
+                    || replace_next_offset <= replace_base_offset
+                {
+                    return MetaResponse::Bool(false);
+                }
+                let pk = Self::part_key(&topic, partition);
+                let Some(meta) = self.partitions.get_mut(&pk) else {
+                    return MetaResponse::Bool(false);
+                };
+                let start = meta
+                    .segments
+                    .partition_point(|s| s.base_offset < replace_base_offset);
+                if start >= meta.segments.len()
+                    || meta.segments[start].base_offset != replace_base_offset
+                {
+                    return MetaResponse::Bool(false);
+                }
+                let mut end = start;
+                let mut expected_next = replace_base_offset;
+                while end < meta.segments.len() && meta.segments[end].base_offset == expected_next {
+                    expected_next = meta.segments[end].next_offset;
+                    end += 1;
+                    if expected_next >= replace_next_offset {
+                        break;
+                    }
+                }
+                if expected_next != replace_next_offset || end.saturating_sub(start) < 2 {
+                    return MetaResponse::Bool(false);
+                }
+
+                let merged_key = merged_entry.object_key.clone();
+                let merged_base = merged_entry.base_offset;
+                let merged_ts = merged_entry.max_timestamp_ms;
+                let mut old_keys = std::collections::BTreeSet::<String>::new();
+                for old in meta.segments.drain(start..end) {
+                    meta.segment_max_timestamps.remove(&old.base_offset);
+                    if old.object_key != merged_key {
+                        old_keys.insert(old.object_key);
+                    }
+                }
+                meta.segments.insert(start, merged_entry);
+                if merged_ts > 0 {
+                    meta.segment_max_timestamps.insert(merged_base, merged_ts);
+                }
+
+                for key in old_keys {
+                    if !self.is_object_referenced(&key) {
+                        self.pending_gc_objects
+                            .entry(key)
+                            .and_modify(|d| *d = (*d).min(delete_after_ms))
+                            .or_insert(delete_after_ms);
+                    }
+                }
+                MetaResponse::Bool(true)
             }
         }
     }
