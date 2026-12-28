@@ -37,9 +37,7 @@ use tracing::{debug, info, warn};
 use crate::meta::{
     MetaError, MetaStore, PartitionMeta, PruneSegmentEntry, SegmentCommit, TopicConfig,
 };
-use crate::raft_meta::{
-    BrokerInfo, MetaCommand, MetaResponse, MetaStateData, NodeId, RaftSegmentCommit, TypeConfig,
-};
+use crate::raft_meta::{BrokerInfo, MetaCommand, MetaResponse, MetaStateData, NodeId, TypeConfig};
 use crate::raft_rpc::{RaftRpcReq, RaftRpcResp, RpcConnPool};
 
 pub use crate::raft_rpc::{
@@ -386,17 +384,12 @@ impl RedbRaftStateMachine {
         })
     }
 
-    pub fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
-        let g = self.state.read().unwrap();
-        g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default()
+    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&MetaStateData) -> R) -> R {
+        f(&self.state.read().unwrap())
     }
 
-    pub fn list_topics(&self) -> Vec<(String, i32)> {
-        let g = self.state.read().unwrap();
-        g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    pub fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        self.with_state(|s| s.get_partition_meta(topic, partition))
     }
 
     pub fn fetch_consumer_offset(
@@ -405,88 +398,15 @@ impl RedbRaftStateMachine {
         topic: &str,
         partition: i32,
     ) -> Option<i64> {
-        let g = self.state.read().unwrap();
-        g.consumer_offsets
-            .get(&MetaStateData::offset_key(group_id, topic, partition))
-            .copied()
-    }
-
-    pub fn list_consumer_offsets(&self, group_id: &str) -> Vec<(String, i32, i64)> {
-        let g = self.state.read().unwrap();
-        g.consumer_offsets
-            .iter()
-            .filter_map(|(k, &off)| {
-                let (gid, topic, pid) = MetaStateData::parse_offset_key(k)?;
-                (gid == group_id).then_some((topic.to_string(), pid, off))
-            })
-            .collect()
-    }
-
-    pub fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
-        let g = self.state.read().unwrap();
-        g.brokers.values().filter(|b| b.alive).cloned().collect()
+        self.with_state(|s| s.fetch_consumer_offset(group_id, topic, partition))
     }
 
     pub fn list_all_brokers(&self) -> Vec<BrokerInfo> {
-        let g = self.state.read().unwrap();
-        g.brokers.values().cloned().collect()
-    }
-
-    pub fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
-        let g = self.state.read().unwrap();
-        g.pending_gc_objects
-            .iter()
-            .filter(|(_, delete_after)| **delete_after <= now_ms)
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
-    pub fn is_object_referenced(&self, object_key: &str) -> bool {
-        let g = self.state.read().unwrap();
-        g.partitions
-            .values()
-            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key))
-    }
-
-    pub fn is_object_pending_gc(&self, object_key: &str) -> bool {
-        self.state
-            .read()
-            .unwrap()
-            .pending_gc_objects
-            .contains_key(object_key)
-    }
-
-    pub fn get_topic_config(&self, topic: &str) -> TopicConfig {
-        self.state
-            .read()
-            .unwrap()
-            .topic_configs
-            .get(topic)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn get_consumer_group(&self, group_id: &str) -> Option<crate::meta::PersistedGroupState> {
-        self.state
-            .read()
-            .unwrap()
-            .consumer_groups
-            .get(group_id)
-            .cloned()
-    }
-
-    pub fn list_consumer_groups(&self) -> Vec<(String, crate::meta::PersistedGroupState)> {
-        self.state
-            .read()
-            .unwrap()
-            .consumer_groups
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        self.with_state(MetaStateData::list_all_brokers)
     }
 
     pub(crate) fn snapshot_data(&self) -> MetaStateData {
-        self.state.read().unwrap().clone()
+        self.with_state(Clone::clone)
     }
 
     /// Returns a cloned snapshot only when `last_applied` differs from `known_last_applied`,
@@ -867,7 +787,7 @@ impl NetworkRaftMetaStore {
     }
 
     pub fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
-        self.sm.list_alive_brokers()
+        self.sm.with_state(MetaStateData::list_alive_brokers)
     }
 
     pub fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
@@ -1038,7 +958,7 @@ impl NetworkRaftMetaStore {
                 };
                 let my_id = store.broker_id as NodeId;
                 if cur_leader == Some(my_id) {
-                    let alive = store.sm.list_alive_brokers();
+                    let alive = store.sm.with_state(MetaStateData::list_alive_brokers);
                     if leader_term != Some(cur_term) {
                         // Newly elected Raft leader (or new term) waits a full lease_ttl before reaping.
                         store.heartbeats.reset_all_alive(&alive);
@@ -1118,7 +1038,7 @@ impl MetaStore for NetworkRaftMetaStore {
     }
 
     fn list_topics(&self) -> Result<Vec<(String, i32)>> {
-        Ok(self.sm.list_topics())
+        Ok(self.sm.with_state(MetaStateData::list_topics))
     }
 
     fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
@@ -1132,45 +1052,15 @@ impl MetaStore for NetworkRaftMetaStore {
     }
 
     fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        Ok(self.sm.get_partition_meta(topic, partition))
+        Ok(self
+            .sm
+            .with_state(|s| s.get_partition_meta(topic, partition)))
     }
 
     fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        let raft_commits: Vec<RaftSegmentCommit> = commits
-            .iter()
-            .map(|c| RaftSegmentCommit {
-                topic: c.topic.clone(),
-                partition: c.partition,
-                expected_epoch: c.expected_epoch,
-                entry: c.entry.clone(),
-                producer_updates: c.producer_updates.clone(),
-            })
-            .collect();
-        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
-        match self
-            .write_blocking(MetaCommand::CommitStreamset {
-                commit_id,
-                commits: raft_commits,
-            })
-            .map_err(MetaError::Io)?
-        {
-            MetaResponse::CommitResult(Ok(())) => Ok(()),
-            MetaResponse::CommitResult(Err(msg)) => {
-                let parts: Vec<&str> = msg.split(':').collect();
-                if parts.len() == 5 && parts[0] == "stale" {
-                    return Err(MetaError::StaleLeaseEpoch {
-                        topic: parts[1].to_string(),
-                        partition: parts[2].parse().unwrap_or(0),
-                        expected: parts[3].parse().unwrap_or(0),
-                        actual: parts[4].parse().unwrap_or(0),
-                    });
-                }
-                Err(MetaError::Io(anyhow::anyhow!(msg)))
-            }
-            _ => Err(MetaError::Io(anyhow::anyhow!(
-                "unexpected raft response for commit_streamset"
-            ))),
-        }
+        let cmd = MetaStateData::build_commit_streamset_cmd(commits);
+        let resp = self.write_blocking(cmd).map_err(MetaError::Io)?;
+        MetaStateData::decode_commit_result(resp)
     }
 
     fn next_streamset_id(&self) -> Result<u64> {
@@ -1202,11 +1092,13 @@ impl MetaStore for NetworkRaftMetaStore {
         topic: &str,
         partition: i32,
     ) -> Result<Option<i64>> {
-        Ok(self.sm.fetch_consumer_offset(group_id, topic, partition))
+        Ok(self
+            .sm
+            .with_state(|s| s.fetch_consumer_offset(group_id, topic, partition)))
     }
 
     fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
-        Ok(self.sm.list_consumer_offsets(group_id))
+        Ok(self.sm.with_state(|s| s.list_consumer_offsets(group_id)))
     }
 
     fn prune_segments(&self, entries: &[PruneSegmentEntry], delete_after_ms: u64) -> Result<usize> {
@@ -1220,19 +1112,19 @@ impl MetaStore for NetworkRaftMetaStore {
     }
 
     fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
-        Ok(self.sm.list_gc_eligible_objects(now_ms))
+        Ok(self.sm.with_state(|s| s.list_gc_eligible_objects(now_ms)))
     }
 
     fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
-        Ok(self.sm.is_object_referenced(object_key))
+        Ok(self.sm.with_state(|s| s.is_object_referenced(object_key)))
     }
 
     fn is_object_pending_gc(&self, object_key: &str) -> Result<bool> {
-        Ok(self.sm.is_object_pending_gc(object_key))
+        Ok(self.sm.with_state(|s| s.is_object_pending_gc(object_key)))
     }
 
     fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
-        Ok(self.sm.get_topic_config(topic))
+        Ok(self.sm.with_state(|s| s.get_topic_config(topic)))
     }
 
     fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
@@ -1288,11 +1180,11 @@ impl MetaStore for NetworkRaftMetaStore {
         &self,
         group_id: &str,
     ) -> Result<Option<crate::meta::PersistedGroupState>> {
-        Ok(self.sm.get_consumer_group(group_id))
+        Ok(self.sm.with_state(|s| s.get_consumer_group(group_id)))
     }
 
     fn list_consumer_groups(&self) -> Result<Vec<(String, crate::meta::PersistedGroupState)>> {
-        Ok(self.sm.list_consumer_groups())
+        Ok(self.sm.with_state(MetaStateData::list_consumer_groups))
     }
 }
 
@@ -2078,8 +1970,8 @@ mod tests {
 
         let mut replicated = false;
         for _ in 0..40 {
-            let t2 = sms[1].list_topics();
-            let t4 = sm4.list_topics();
+            let t2 = sms[1].with_state(MetaStateData::list_topics);
+            let t4 = sm4.with_state(MetaStateData::list_topics);
             if t2.iter().any(|(t, _)| t == "post-replacement")
                 && t4.iter().any(|(t, _)| t == "post-replacement")
             {

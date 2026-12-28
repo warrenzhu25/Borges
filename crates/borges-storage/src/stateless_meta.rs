@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use crate::meta::{MetaError, MetaStore, PartitionMeta, SegmentCommit, TopicConfig};
-use crate::raft_meta::{BrokerInfo, MetaCommand, MetaResponse, MetaStateData, RaftSegmentCommit};
+use crate::raft_meta::{BrokerInfo, MetaCommand, MetaResponse, MetaStateData};
 use crate::raft_persistent::ClusterMeta;
 use crate::raft_rpc::{RaftMtlsConfig, RaftRpcReq, RaftRpcResp, RpcConnPool};
 
@@ -364,8 +364,7 @@ impl MetaStore for StatelessClusterMetaStore {
     }
 
     fn list_topics(&self) -> Result<Vec<(String, i32)>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.topics.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        Ok(self.cache.read().unwrap().list_topics())
     }
 
     fn acquire_partition_lease(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
@@ -381,47 +380,17 @@ impl MetaStore for StatelessClusterMetaStore {
     }
 
     fn get_partition_meta(&self, topic: &str, partition: i32) -> Result<PartitionMeta> {
-        let g = self.cache.read().unwrap();
-        Ok(g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default())
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .get_partition_meta(topic, partition))
     }
 
     fn commit_streamset(&self, commits: &[SegmentCommit]) -> std::result::Result<(), MetaError> {
-        let raft_commits: Vec<RaftSegmentCommit> = commits
-            .iter()
-            .map(|c| RaftSegmentCommit {
-                topic: c.topic.clone(),
-                partition: c.partition,
-                expected_epoch: c.expected_epoch,
-                entry: c.entry.clone(),
-                producer_updates: c.producer_updates.clone(),
-            })
-            .collect();
-        let commit_id = raft_commits.first().map(|c| c.entry.object_key.clone());
-        let cmd = MetaCommand::CommitStreamset {
-            commit_id,
-            commits: raft_commits,
-        };
-        let out = match self.write_blocking(cmd.clone()).map_err(MetaError::Io)? {
-            MetaResponse::CommitResult(Ok(())) => Ok(()),
-            MetaResponse::CommitResult(Err(msg)) => {
-                let parts: Vec<&str> = msg.split(':').collect();
-                if parts.len() == 5 && parts[0] == "stale" {
-                    return Err(MetaError::StaleLeaseEpoch {
-                        topic: parts[1].to_string(),
-                        partition: parts[2].parse().unwrap_or(0),
-                        expected: parts[3].parse().unwrap_or(0),
-                        actual: parts[4].parse().unwrap_or(0),
-                    });
-                }
-                Err(MetaError::Io(anyhow::anyhow!(msg)))
-            }
-            _ => Err(MetaError::Io(anyhow::anyhow!(
-                "unexpected controller response for commit_streamset"
-            ))),
-        };
+        let cmd = MetaStateData::build_commit_streamset_cmd(commits);
+        let resp = self.write_blocking(cmd.clone()).map_err(MetaError::Io)?;
+        let out = MetaStateData::decode_commit_result(resp);
         if out.is_ok() {
             // Apply the already-committed command locally in O(1) RAM instead of fetching
             // the entire cluster MetaStateData JSON over RPC on every Streamset flush.
@@ -461,21 +430,15 @@ impl MetaStore for StatelessClusterMetaStore {
         topic: &str,
         partition: i32,
     ) -> Result<Option<i64>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.consumer_offsets
-            .get(&MetaStateData::offset_key(group_id, topic, partition))
-            .copied())
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .fetch_consumer_offset(group_id, topic, partition))
     }
 
     fn list_consumer_offsets(&self, group_id: &str) -> Result<Vec<(String, i32, i64)>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.consumer_offsets
-            .iter()
-            .filter_map(|(k, &off)| {
-                let (gid, topic, pid) = MetaStateData::parse_offset_key(k)?;
-                (gid == group_id).then_some((topic.to_string(), pid, off))
-            })
-            .collect())
+        Ok(self.cache.read().unwrap().list_consumer_offsets(group_id))
     }
 
     fn prune_segments(
@@ -496,29 +459,19 @@ impl MetaStore for StatelessClusterMetaStore {
 
     fn list_gc_eligible_objects(&self, now_ms: u64) -> Result<Vec<String>> {
         self.refresh_state_blocking();
-        let g = self.cache.read().unwrap();
-        Ok(g.pending_gc_objects
-            .iter()
-            .filter(|(_, deadline)| **deadline <= now_ms)
-            .map(|(k, _)| k.clone())
-            .collect())
+        Ok(self.cache.read().unwrap().list_gc_eligible_objects(now_ms))
     }
 
     fn is_object_referenced(&self, object_key: &str) -> Result<bool> {
-        let g = self.cache.read().unwrap();
-        Ok(g.partitions
-            .values()
-            .any(|pm| pm.segments.iter().any(|s| s.object_key == object_key)))
+        Ok(self.cache.read().unwrap().is_object_referenced(object_key))
     }
 
     fn is_object_pending_gc(&self, object_key: &str) -> Result<bool> {
-        let g = self.cache.read().unwrap();
-        Ok(g.pending_gc_objects.contains_key(object_key))
+        Ok(self.cache.read().unwrap().is_object_pending_gc(object_key))
     }
 
     fn get_topic_config(&self, topic: &str) -> Result<TopicConfig> {
-        let g = self.cache.read().unwrap();
-        Ok(g.topic_configs.get(topic).cloned().unwrap_or_default())
+        Ok(self.cache.read().unwrap().get_topic_config(topic))
     }
 
     fn alter_topic_config(&self, topic: &str, config: TopicConfig) -> Result<bool> {
@@ -582,16 +535,11 @@ impl MetaStore for StatelessClusterMetaStore {
         &self,
         group_id: &str,
     ) -> Result<Option<crate::meta::PersistedGroupState>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.consumer_groups.get(group_id).cloned())
+        Ok(self.cache.read().unwrap().get_consumer_group(group_id))
     }
 
     fn list_consumer_groups(&self) -> Result<Vec<(String, crate::meta::PersistedGroupState)>> {
-        let g = self.cache.read().unwrap();
-        Ok(g.consumer_groups
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect())
+        Ok(self.cache.read().unwrap().list_consumer_groups())
     }
 }
 
@@ -610,15 +558,13 @@ impl ClusterMeta for StatelessClusterMetaStore {
     }
 
     fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
-        let g = self.cache.read().unwrap();
-        g.brokers.values().filter(|b| b.alive).cloned().collect()
+        self.cache.read().unwrap().list_alive_brokers()
     }
 
     fn partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
-        let g = self.cache.read().unwrap();
-        g.partitions
-            .get(&MetaStateData::part_key(topic, partition))
-            .cloned()
-            .unwrap_or_default()
+        self.cache
+            .read()
+            .unwrap()
+            .get_partition_meta(topic, partition)
     }
 }

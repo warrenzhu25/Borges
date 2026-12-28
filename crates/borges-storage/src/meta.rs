@@ -138,13 +138,14 @@ pub struct PartitionMeta {
     pub producer_states: BTreeMap<i64, ProducerSeqState>,
 }
 
-/// Pending segment commit produced by a `StreamsetFlusher`.
-#[derive(Debug, Clone)]
+/// Pending segment commit produced by a `StreamsetFlusher` (and replicated via Raft).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentCommit {
     pub topic: String,
     pub partition: i32,
     pub expected_epoch: u64,
     pub entry: SegmentEntry,
+    #[serde(default)]
     pub producer_updates: Vec<(i64, ProducerSeqState)>,
 }
 

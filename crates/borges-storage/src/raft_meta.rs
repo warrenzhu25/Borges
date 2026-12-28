@@ -10,9 +10,10 @@ use openraft::{BasicNode, Entry, LogId, StoredMembership};
 use serde::{Deserialize, Serialize};
 
 use crate::meta::{
-    PartitionMeta, PersistedGroupState, ProducerSeqState, PruneSegmentEntry, SegmentEntry,
-    TopicConfig,
+    MetaError, PartitionMeta, PersistedGroupState, PruneSegmentEntry, SegmentCommit, TopicConfig,
 };
+#[cfg(test)]
+use crate::meta::{ProducerSeqState, SegmentEntry};
 
 pub type NodeId = u64;
 
@@ -105,15 +106,8 @@ pub enum MetaCommand {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RaftSegmentCommit {
-    pub topic: String,
-    pub partition: i32,
-    pub expected_epoch: u64,
-    pub entry: SegmentEntry,
-    #[serde(default)]
-    pub producer_updates: Vec<(i64, ProducerSeqState)>,
-}
+/// Replicated segment commit payload (alias of [`SegmentCommit`]).
+pub type RaftSegmentCommit = SegmentCommit;
 
 /// Result returned by applying a `MetaCommand` to the Raft state machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +236,104 @@ impl MetaStateData {
         Some((group_id, topic, pid))
     }
 
+    /// Builds a `CommitStreamset` command from raw `SegmentCommit`s with an idempotent `commit_id`.
+    pub(crate) fn build_commit_streamset_cmd(commits: &[SegmentCommit]) -> MetaCommand {
+        let commit_id = commits.first().map(|c| c.entry.object_key.clone());
+        MetaCommand::CommitStreamset {
+            commit_id,
+            commits: commits.to_vec(),
+        }
+    }
+
+    /// Decodes a `MetaResponse::CommitResult` into `Result<(), MetaError>`.
+    pub(crate) fn decode_commit_result(resp: MetaResponse) -> std::result::Result<(), MetaError> {
+        match resp {
+            MetaResponse::CommitResult(Ok(())) => Ok(()),
+            MetaResponse::CommitResult(Err(msg)) => {
+                let parts: Vec<&str> = msg.split(':').collect();
+                if parts.len() == 5 && parts[0] == "stale" {
+                    return Err(MetaError::StaleLeaseEpoch {
+                        topic: parts[1].to_string(),
+                        partition: parts[2].parse().unwrap_or(0),
+                        expected: parts[3].parse().unwrap_or(0),
+                        actual: parts[4].parse().unwrap_or(0),
+                    });
+                }
+                Err(MetaError::Io(anyhow::anyhow!(msg)))
+            }
+            _ => Err(MetaError::Io(anyhow::anyhow!(
+                "unexpected raft response for commit_streamset"
+            ))),
+        }
+    }
+
+    pub(crate) fn list_topics(&self) -> Vec<(String, i32)> {
+        self.topics.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    pub(crate) fn get_partition_meta(&self, topic: &str, partition: i32) -> PartitionMeta {
+        self.partitions
+            .get(&Self::part_key(topic, partition))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn fetch_consumer_offset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Option<i64> {
+        self.consumer_offsets
+            .get(&Self::offset_key(group_id, topic, partition))
+            .copied()
+    }
+
+    pub(crate) fn list_consumer_offsets(&self, group_id: &str) -> Vec<(String, i32, i64)> {
+        self.consumer_offsets
+            .iter()
+            .filter_map(|(k, &off)| {
+                let (gid, topic, pid) = Self::parse_offset_key(k)?;
+                (gid == group_id).then_some((topic.to_string(), pid, off))
+            })
+            .collect()
+    }
+
+    pub(crate) fn list_alive_brokers(&self) -> Vec<BrokerInfo> {
+        self.brokers.values().filter(|b| b.alive).cloned().collect()
+    }
+
+    pub(crate) fn list_all_brokers(&self) -> Vec<BrokerInfo> {
+        self.brokers.values().cloned().collect()
+    }
+
+    pub(crate) fn list_gc_eligible_objects(&self, now_ms: u64) -> Vec<String> {
+        self.pending_gc_objects
+            .iter()
+            .filter(|(_, delete_after)| **delete_after <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub(crate) fn is_object_pending_gc(&self, object_key: &str) -> bool {
+        self.pending_gc_objects.contains_key(object_key)
+    }
+
+    pub(crate) fn get_topic_config(&self, topic: &str) -> TopicConfig {
+        self.topic_configs.get(topic).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn get_consumer_group(&self, group_id: &str) -> Option<PersistedGroupState> {
+        self.consumer_groups.get(group_id).cloned()
+    }
+
+    pub(crate) fn list_consumer_groups(&self) -> Vec<(String, PersistedGroupState)> {
+        self.consumer_groups
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     fn alive_broker_ids(&self) -> Vec<i32> {
         self.brokers
             .values()
@@ -286,7 +378,6 @@ impl MetaStateData {
         h.finish()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_object_referenced(&self, object_key: &str) -> bool {
         self.partitions
             .values()
