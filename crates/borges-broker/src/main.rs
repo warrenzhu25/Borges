@@ -653,10 +653,10 @@ async fn async_main() -> Result<()> {
                 let raft = openraft::Raft::new(node_id, cfg, net, log_store, sm.clone()).await?;
                 let hb = HeartbeatTracker::default();
                 let raft_listener = TcpListener::bind(rlisten).await?;
-                tokio::spawn(borges_storage::serve_raft_rpc_full_with_mtls(
+                tokio::spawn(borges_storage::serve_raft_rpc(
                     raft_listener,
                     raft.clone(),
-                    sm.clone(),
+                    Some(sm.clone()),
                     raft_token.clone(),
                     hb.clone(),
                     raft_mtls.clone(),
@@ -888,7 +888,7 @@ async fn async_main() -> Result<()> {
             let addrs = parse_csv_addrs(&controllers);
             let raft_token = resolve_raft_token(raft_token);
             let raft_mtls = raft_tls.build()?;
-            let voters = borges_storage::raft_replace_controller_rpc_with_mtls(
+            let voters = borges_storage::raft_replace_controller_rpc(
                 &addrs,
                 &raft_token,
                 add_id,

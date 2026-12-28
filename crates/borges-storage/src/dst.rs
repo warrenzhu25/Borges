@@ -34,8 +34,7 @@ use crate::raft_meta::{
     RaftSegmentCommit, TypeConfig,
 };
 use crate::raft_persistent::{
-    HeartbeatTracker, RedbRaftLogStore, RedbRaftStateMachine, TcpRaftNetworkFactory,
-    serve_raft_rpc_with_heartbeats,
+    HeartbeatTracker, RedbRaftLogStore, RedbRaftStateMachine, TcpRaftNetworkFactory, serve_raft_rpc,
 };
 use crate::{StorageManager, WalBackend};
 use borges_wal::WalMode;
@@ -592,11 +591,13 @@ async fn dst_scenario_3_kill_raft_leader_dual_redb_snapshot_and_idempotency() {
         )
         .await
         .unwrap();
-        let rpc = tokio::spawn(serve_raft_rpc_with_heartbeats(
+        let rpc = tokio::spawn(serve_raft_rpc(
             listener,
             raft.clone(),
+            None,
             token.to_string(),
             HeartbeatTracker::default(),
+            None,
         ));
         rafts.push(raft);
         sms.push(sm);
@@ -740,11 +741,13 @@ async fn dst_scenario_3_kill_raft_leader_dual_redb_snapshot_and_idempotency() {
     )
     .await
     .unwrap();
-    let rpc_restarted = tokio::spawn(serve_raft_rpc_with_heartbeats(
+    let rpc_restarted = tokio::spawn(serve_raft_rpc(
         listener,
         raft_restarted.clone(),
+        None,
         token.to_string(),
         HeartbeatTracker::default(),
+        None,
     ));
 
     let mut converged = false;

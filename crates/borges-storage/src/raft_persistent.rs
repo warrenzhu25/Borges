@@ -43,9 +43,8 @@ use crate::raft_meta::{
 use crate::raft_rpc::{RaftRpcReq, RaftRpcResp, RpcConnPool};
 
 pub use crate::raft_rpc::{
-    MAX_RAFT_FRAME_BYTES, TcpRaftNetwork, TcpRaftNetworkFactory, raft_add_learner_rpc,
-    raft_change_membership_rpc, raft_replace_controller_rpc, serve_raft_rpc, serve_raft_rpc_full,
-    serve_raft_rpc_with_heartbeats,
+    MAX_RAFT_FRAME_BYTES, TcpRaftNetwork, TcpRaftNetworkFactory, raft_replace_controller_rpc,
+    serve_raft_rpc,
 };
 pub use crate::stateless_meta::StatelessClusterMetaStore;
 
@@ -1372,7 +1371,14 @@ mod tests {
             let sm = RedbRaftStateMachine::open(&dir)?;
             let net = TcpRaftNetworkFactory::new(token);
             let raft = Raft::new(id, Arc::clone(&cfg), net, log_store, sm.clone()).await?;
-            let rpc = tokio::spawn(serve_raft_rpc(listener, raft.clone(), token.to_string()));
+            let rpc = tokio::spawn(serve_raft_rpc(
+                listener,
+                raft.clone(),
+                None,
+                token.to_string(),
+                HeartbeatTracker::default(),
+                None,
+            ));
             rafts.push(raft);
             sms.push(sm);
             rpc_tasks.push(rpc);
@@ -1474,7 +1480,10 @@ mod tests {
         let rpc_restarted = tokio::spawn(serve_raft_rpc(
             listener_restarted,
             raft_restarted.clone(),
+            None,
             token.to_string(),
+            HeartbeatTracker::default(),
+            None,
         ));
 
         // Wait for restarted node to catch up the missed consumer offset over TCP.
@@ -1553,12 +1562,13 @@ mod tests {
                 sm.clone(),
             )
             .await?;
-            let rpc = tokio::spawn(serve_raft_rpc_full(
+            let rpc = tokio::spawn(serve_raft_rpc(
                 listener,
                 raft.clone(),
-                sm.clone(),
+                Some(sm.clone()),
                 token.to_string(),
                 HeartbeatTracker::default(),
+                None,
             ));
             rafts.push(raft);
             sms.push(sm);
@@ -1691,12 +1701,13 @@ mod tests {
             sm.clone(),
         )
         .await?;
-        let rpc = tokio::spawn(serve_raft_rpc_full(
+        let rpc = tokio::spawn(serve_raft_rpc(
             listener,
             raft.clone(),
-            sm.clone(),
+            Some(sm.clone()),
             token.to_string(),
             HeartbeatTracker::default(),
+            None,
         ));
         let mut nodes = BTreeMap::new();
         nodes.insert(1, BasicNode { addr: addr.clone() });
@@ -1912,12 +1923,13 @@ mod tests {
                 sm.clone(),
             )
             .await?;
-            let rpc = tokio::spawn(serve_raft_rpc_full(
+            let rpc = tokio::spawn(serve_raft_rpc(
                 listener,
                 raft.clone(),
-                sm.clone(),
+                Some(sm.clone()),
                 token.to_string(),
                 HeartbeatTracker::default(),
+                None,
             ));
             rafts.push(raft);
             sms.push(sm);
@@ -2007,12 +2019,13 @@ mod tests {
             sm4.clone(),
         )
         .await?;
-        let rpc4 = tokio::spawn(serve_raft_rpc_full(
+        let rpc4 = tokio::spawn(serve_raft_rpc(
             l4,
             raft4.clone(),
-            sm4.clone(),
+            Some(sm4.clone()),
             token.to_string(),
             HeartbeatTracker::default(),
+            None,
         ));
 
         // Online controller replacement: add Node 4 (learner catch-up) + remove dead Node 3.
@@ -2022,6 +2035,7 @@ mod tests {
             4,
             addr4.clone(),
             Some(3),
+            None,
         )
         .await?;
         assert_eq!(voters, std::collections::BTreeSet::from([1, 2, 4]));

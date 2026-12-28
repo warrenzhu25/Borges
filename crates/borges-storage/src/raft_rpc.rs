@@ -130,7 +130,7 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Authenticated JSON-over-TCP wire envelope for internal Raft RPCs & 1-hop leader forwarding.
@@ -175,6 +175,22 @@ pub(crate) enum RaftRpcReq {
     GetMembership {
         token: String,
     },
+}
+
+impl RaftRpcReq {
+    fn token(&self) -> &str {
+        match self {
+            Self::AppendEntries { token, .. }
+            | Self::Vote { token, .. }
+            | Self::InstallSnapshot { token, .. }
+            | Self::ClientWrite { token, .. }
+            | Self::Heartbeat { token, .. }
+            | Self::GetState { token, .. }
+            | Self::AddLearner { token, .. }
+            | Self::ChangeMembership { token, .. }
+            | Self::GetMembership { token } => token,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -224,45 +240,17 @@ async fn read_framed_json<S: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     Ok(serde_json::from_slice(&buf)?)
 }
 
-/// Serves incoming `openraft` TCP RPCs + 1-hop metadata write forwarding + linearizable heartbeats.
+/// Serves incoming `openraft` TCP RPCs, 1-hop metadata write forwarding,
+/// linearizable heartbeats, optional state snapshots (`sm`), and optional mutual TLS (`mtls`).
 pub async fn serve_raft_rpc(
     listener: TcpListener,
     raft: Raft<TypeConfig>,
-    auth_token: String,
-) -> Result<()> {
-    serve_raft_rpc_with_heartbeats(listener, raft, auth_token, HeartbeatTracker::default()).await
-}
-
-pub async fn serve_raft_rpc_with_heartbeats(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    auth_token: String,
-    heartbeats: HeartbeatTracker,
-) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, None, auth_token, heartbeats, None).await
-}
-
-/// Serves full internal Raft RPCs including read-only state snapshots for stateless Data Brokers.
-pub async fn serve_raft_rpc_full(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    sm: RedbRaftStateMachine,
-    auth_token: String,
-    heartbeats: HeartbeatTracker,
-) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats, None).await
-}
-
-/// Serves full internal Raft RPCs over optional mutual TLS (`mTLS`).
-pub async fn serve_raft_rpc_full_with_mtls(
-    listener: TcpListener,
-    raft: Raft<TypeConfig>,
-    sm: RedbRaftStateMachine,
+    sm: Option<RedbRaftStateMachine>,
     auth_token: String,
     heartbeats: HeartbeatTracker,
     mtls: Option<RaftMtlsConfig>,
 ) -> Result<()> {
-    serve_raft_rpc_inner(listener, raft, Some(sm), auth_token, heartbeats, mtls).await
+    serve_raft_rpc_inner(listener, raft, sm, auth_token, heartbeats, mtls).await
 }
 
 enum RpcStream {
@@ -412,46 +400,26 @@ async fn handle_raft_rpc_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) | Err(_) => break,
             };
-        let resp = match req {
-            RaftRpcReq::AppendEntries { token, req } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+        let resp = if !token_matches(req.token(), &expected_token) {
+            RaftRpcResp::Unauthorized
+        } else {
+            match req {
+                RaftRpcReq::AppendEntries { req, .. } => {
                     RaftRpcResp::AppendEntries(raft.append_entries(req).await)
                 }
-            }
-            RaftRpcReq::Vote { token, req } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
-                    RaftRpcResp::Vote(raft.vote(req).await)
-                }
-            }
-            RaftRpcReq::InstallSnapshot { token, req } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+                RaftRpcReq::Vote { req, .. } => RaftRpcResp::Vote(raft.vote(req).await),
+                RaftRpcReq::InstallSnapshot { req, .. } => {
                     RaftRpcResp::InstallSnapshot(raft.install_snapshot(req).await)
                 }
-            }
-            RaftRpcReq::ClientWrite { token, cmd } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
-                    match raft.client_write(cmd).await {
-                        Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
-                        Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
-                    }
-                }
-            }
-            RaftRpcReq::Heartbeat {
-                token,
-                broker_id,
-                incarnation_id,
-            } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+                RaftRpcReq::ClientWrite { cmd, .. } => match raft.client_write(cmd).await {
+                    Ok(r) => RaftRpcResp::ClientWrite(Ok(r.data)),
+                    Err(e) => RaftRpcResp::ClientWrite(Err(e.to_string())),
+                },
+                RaftRpcReq::Heartbeat {
+                    broker_id,
+                    incarnation_id,
+                    ..
+                } => {
                     // Verify Raft leader still holds quorum before renewing broker lease.
                     match raft.ensure_linearizable().await {
                         Ok(_) => {
@@ -461,56 +429,33 @@ async fn handle_raft_rpc_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         Err(e) => RaftRpcResp::Heartbeat(Err(e.to_string())),
                     }
                 }
-            }
-            RaftRpcReq::GetState {
-                token,
-                known_last_applied,
-            } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else if let Some(ref sm) = sm {
-                    match sm.snapshot_data_if_changed(known_last_applied) {
-                        Some(data) => RaftRpcResp::State(Ok(data)),
-                        None => RaftRpcResp::StateUnchanged,
+                RaftRpcReq::GetState {
+                    known_last_applied, ..
+                } => {
+                    if let Some(ref sm) = sm {
+                        match sm.snapshot_data_if_changed(known_last_applied) {
+                            Some(data) => RaftRpcResp::State(Ok(data)),
+                            None => RaftRpcResp::StateUnchanged,
+                        }
+                    } else {
+                        RaftRpcResp::State(Err(
+                            "state snapshots disabled on this Raft RPC listener".to_string(),
+                        ))
                     }
-                } else {
-                    RaftRpcResp::State(Err(
-                        "state snapshots disabled on this Raft RPC listener".to_string()
-                    ))
                 }
-            }
-            RaftRpcReq::AddLearner {
-                token,
-                node_id,
-                addr,
-            } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+                RaftRpcReq::AddLearner { node_id, addr, .. } => {
                     match raft.add_learner(node_id, BasicNode { addr }, true).await {
                         Ok(_) => RaftRpcResp::AdminOk(Ok(())),
                         Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
                     }
                 }
-            }
-            RaftRpcReq::ChangeMembership {
-                token,
-                voters,
-                retain,
-            } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+                RaftRpcReq::ChangeMembership { voters, retain, .. } => {
                     match raft.change_membership(voters, retain).await {
                         Ok(_) => RaftRpcResp::AdminOk(Ok(())),
                         Err(e) => RaftRpcResp::AdminOk(Err(e.to_string())),
                     }
                 }
-            }
-            RaftRpcReq::GetMembership { token } => {
-                if !token_matches(&token, &expected_token) {
-                    RaftRpcResp::Unauthorized
-                } else {
+                RaftRpcReq::GetMembership { .. } => {
                     let voters: BTreeSet<NodeId> = raft
                         .metrics()
                         .borrow()
@@ -583,6 +528,34 @@ impl RaftNetworkFactory<TypeConfig> for TcpRaftNetworkFactory {
     }
 }
 
+impl TcpRaftNetwork {
+    async fn send<R, E>(
+        &self,
+        req: &RaftRpcReq,
+        timeout: Duration,
+        label: &str,
+        extract: impl FnOnce(RaftRpcResp) -> Option<std::result::Result<R, E>>,
+    ) -> std::result::Result<R, RPCError<NodeId, BasicNode, E>>
+    where
+        E: std::error::Error,
+    {
+        match self.call(req, timeout).await {
+            Ok(resp) => match extract(resp) {
+                Some(Ok(r)) => Ok(r),
+                Some(Err(e)) => Err(RPCError::RemoteError(openraft::error::RemoteError::new(
+                    0, e,
+                ))),
+                None => Err(RPCError::Network(NetworkError::new(
+                    &std::io::Error::other(format!("unauthorized or unexpected {label} response")),
+                ))),
+            },
+            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(e.to_string()),
+            ))),
+        }
+    }
+}
+
 impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
     async fn append_entries(
         &mut self,
@@ -596,18 +569,11 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             token: self.auth_token.clone(),
             req: rpc,
         };
-        match self.call(&req, Duration::from_secs(2)).await {
-            Ok(RaftRpcResp::AppendEntries(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::AppendEntries(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected raft response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
+        self.send(&req, Duration::from_secs(2), "raft", |resp| match resp {
+            RaftRpcResp::AppendEntries(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 
     async fn install_snapshot(
@@ -622,18 +588,16 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             token: self.auth_token.clone(),
             req: rpc,
         };
-        match self.call(&req, Duration::from_secs(15)).await {
-            Ok(RaftRpcResp::InstallSnapshot(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::InstallSnapshot(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected snapshot response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
+        self.send(
+            &req,
+            Duration::from_secs(15),
+            "snapshot",
+            |resp| match resp {
+                RaftRpcResp::InstallSnapshot(r) => Some(r),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn vote(
@@ -646,110 +610,43 @@ impl RaftNetwork<TypeConfig> for TcpRaftNetwork {
             token: self.auth_token.clone(),
             req: rpc,
         };
-        match self.call(&req, Duration::from_secs(2)).await {
-            Ok(RaftRpcResp::Vote(Ok(r))) => Ok(r),
-            Ok(RaftRpcResp::Vote(Err(e))) => Err(RPCError::RemoteError(
-                openraft::error::RemoteError::new(0, e),
-            )),
-            Ok(_) => Err(RPCError::Network(NetworkError::new(
-                &std::io::Error::other("unauthorized or unexpected vote response"),
-            ))),
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other(e.to_string()),
-            ))),
-        }
+        self.send(&req, Duration::from_secs(2), "vote", |resp| match resp {
+            RaftRpcResp::Vote(r) => Some(r),
+            _ => None,
+        })
+        .await
     }
 }
 
-/// Calls `openraft::Raft::add_learner` (blocking until the learner catches up via
-/// log/snapshot replication) against the current Raft leader among `controller_addrs`.
-pub async fn raft_add_learner_rpc(
+async fn call_any_controller<T>(
+    pool: &RpcConnPool,
     controller_addrs: &[String],
-    auth_token: &str,
-    node_id: NodeId,
-    addr: String,
-) -> Result<()> {
-    let pool = RpcConnPool::default();
-    let req = RaftRpcReq::AddLearner {
-        token: auth_token.to_string(),
-        node_id,
-        addr,
-    };
-    let mut last_err = anyhow::anyhow!("no Raft leader accepted add_learner");
+    req: &RaftRpcReq,
+    timeout: Duration,
+    op_name: &str,
+    parse: impl Fn(RaftRpcResp, &str) -> Result<T>,
+) -> Result<T> {
+    let mut last_err = anyhow::anyhow!("no Raft controller accepted {op_name}");
     for caddr in controller_addrs {
-        match pool.call(caddr, &req, Duration::from_secs(30)).await {
-            Ok(RaftRpcResp::AdminOk(Ok(()))) => return Ok(()),
-            Ok(RaftRpcResp::AdminOk(Err(e))) => {
-                last_err = anyhow::anyhow!("controller {caddr} add_learner error: {e}");
-            }
+        match pool.call(caddr, req, timeout).await {
             Ok(RaftRpcResp::Unauthorized) => {
                 anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
             }
-            Ok(_) => {
-                last_err = anyhow::anyhow!("unexpected response from {caddr}");
-            }
+            Ok(resp) => match parse(resp, caddr) {
+                Ok(val) => return Ok(val),
+                Err(e) => last_err = e,
+            },
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
-}
-
-/// Calls `openraft::Raft::change_membership` against the current Raft leader among `controller_addrs`.
-pub async fn raft_change_membership_rpc(
-    controller_addrs: &[String],
-    auth_token: &str,
-    voters: BTreeSet<NodeId>,
-    retain: bool,
-) -> Result<()> {
-    let pool = RpcConnPool::default();
-    let req = RaftRpcReq::ChangeMembership {
-        token: auth_token.to_string(),
-        voters,
-        retain,
-    };
-    let mut last_err = anyhow::anyhow!("no Raft leader accepted change_membership");
-    for caddr in controller_addrs {
-        match pool.call(caddr, &req, Duration::from_secs(30)).await {
-            Ok(RaftRpcResp::AdminOk(Ok(()))) => return Ok(()),
-            Ok(RaftRpcResp::AdminOk(Err(e))) => {
-                last_err = anyhow::anyhow!("controller {caddr} change_membership error: {e}");
-            }
-            Ok(RaftRpcResp::Unauthorized) => {
-                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
-            }
-            Ok(_) => {
-                last_err = anyhow::anyhow!("unexpected response from {caddr}");
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
-}
-
-/// Safely replaces a dead Raft controller online over plaintext TCP.
-pub async fn raft_replace_controller_rpc(
-    controller_addrs: &[String],
-    auth_token: &str,
-    add_id: NodeId,
-    add_addr: String,
-    remove_id: Option<NodeId>,
-) -> Result<BTreeSet<NodeId>> {
-    raft_replace_controller_rpc_with_mtls(
-        controller_addrs,
-        auth_token,
-        add_id,
-        add_addr,
-        remove_id,
-        None,
-    )
-    .await
 }
 
 /// Safely replaces a dead Raft controller online over optional mutual TLS (`mTLS`):
 /// 1. Queries the current voter set from a healthy controller;
 /// 2. Adds `add_id` (`add_addr`) as a learner and waits for log/snapshot catch-up;
 /// 3. Atomically updates Raft voting membership to `(voters - {remove_id}) U {add_id}` with `retain=false`.
-pub async fn raft_replace_controller_rpc_with_mtls(
+pub async fn raft_replace_controller_rpc(
     controller_addrs: &[String],
     auth_token: &str,
     add_id: NodeId,
@@ -758,84 +655,67 @@ pub async fn raft_replace_controller_rpc_with_mtls(
     mtls: Option<RaftMtlsConfig>,
 ) -> Result<BTreeSet<NodeId>> {
     let pool = RpcConnPool::with_mtls(mtls);
-    let mut voters: Option<BTreeSet<NodeId>> = None;
-    let mut last_err = anyhow::anyhow!("no Raft controller reachable for GetMembership");
-    for caddr in controller_addrs {
-        let req = RaftRpcReq::GetMembership {
+    let mut new_voters = call_any_controller(
+        &pool,
+        controller_addrs,
+        &RaftRpcReq::GetMembership {
             token: auth_token.to_string(),
-        };
-        match pool.call(caddr, &req, Duration::from_secs(5)).await {
-            Ok(RaftRpcResp::Membership(Ok(v))) => {
-                voters = Some(v);
-                break;
-            }
-            Ok(RaftRpcResp::Unauthorized) => {
-                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
-            }
-            Ok(RaftRpcResp::Membership(Err(e))) => last_err = anyhow::anyhow!("{e}"),
-            Ok(_) => last_err = anyhow::anyhow!("unexpected membership response from {caddr}"),
-            Err(e) => last_err = e,
-        }
-    }
-    let mut new_voters = voters.ok_or(last_err)?;
+        },
+        Duration::from_secs(5),
+        "GetMembership",
+        |resp, caddr| match resp {
+            RaftRpcResp::Membership(Ok(v)) => Ok(v),
+            RaftRpcResp::Membership(Err(e)) => Err(anyhow::anyhow!("{e}")),
+            _ => Err(anyhow::anyhow!(
+                "unexpected membership response from {caddr}"
+            )),
+        },
+    )
+    .await?;
 
-    let add_req = RaftRpcReq::AddLearner {
-        token: auth_token.to_string(),
-        node_id: add_id,
-        addr: add_addr,
-    };
-    let mut added = false;
-    let mut add_err = anyhow::anyhow!("no Raft leader accepted add_learner");
-    for caddr in controller_addrs {
-        match pool.call(caddr, &add_req, Duration::from_secs(30)).await {
-            Ok(RaftRpcResp::AdminOk(Ok(()))) => {
-                added = true;
-                break;
+    call_any_controller(
+        &pool,
+        controller_addrs,
+        &RaftRpcReq::AddLearner {
+            token: auth_token.to_string(),
+            node_id: add_id,
+            addr: add_addr,
+        },
+        Duration::from_secs(30),
+        "add_learner",
+        |resp, caddr| match resp {
+            RaftRpcResp::AdminOk(Ok(())) => Ok(()),
+            RaftRpcResp::AdminOk(Err(e)) => {
+                Err(anyhow::anyhow!("controller {caddr} add_learner error: {e}"))
             }
-            Ok(RaftRpcResp::AdminOk(Err(e))) => {
-                add_err = anyhow::anyhow!("controller {caddr} add_learner error: {e}");
-            }
-            Ok(RaftRpcResp::Unauthorized) => {
-                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
-            }
-            Ok(_) => add_err = anyhow::anyhow!("unexpected response from {caddr}"),
-            Err(e) => add_err = e,
-        }
-    }
-    if !added {
-        return Err(add_err);
-    }
+            _ => Err(anyhow::anyhow!("unexpected response from {caddr}")),
+        },
+    )
+    .await?;
 
     new_voters.insert(add_id);
     if let Some(rem) = remove_id {
         new_voters.remove(&rem);
     }
-    let cm_req = RaftRpcReq::ChangeMembership {
-        token: auth_token.to_string(),
-        voters: new_voters.clone(),
-        retain: false,
-    };
-    let mut changed = false;
-    let mut cm_err = anyhow::anyhow!("no Raft leader accepted change_membership");
-    for caddr in controller_addrs {
-        match pool.call(caddr, &cm_req, Duration::from_secs(30)).await {
-            Ok(RaftRpcResp::AdminOk(Ok(()))) => {
-                changed = true;
-                break;
-            }
-            Ok(RaftRpcResp::AdminOk(Err(e))) => {
-                cm_err = anyhow::anyhow!("controller {caddr} change_membership error: {e}");
-            }
-            Ok(RaftRpcResp::Unauthorized) => {
-                anyhow::bail!("controller {caddr} rejected auth token (Unauthorized)");
-            }
-            Ok(_) => cm_err = anyhow::anyhow!("unexpected response from {caddr}"),
-            Err(e) => cm_err = e,
-        }
-    }
-    if !changed {
-        return Err(cm_err);
-    }
+    call_any_controller(
+        &pool,
+        controller_addrs,
+        &RaftRpcReq::ChangeMembership {
+            token: auth_token.to_string(),
+            voters: new_voters.clone(),
+            retain: false,
+        },
+        Duration::from_secs(30),
+        "change_membership",
+        |resp, caddr| match resp {
+            RaftRpcResp::AdminOk(Ok(())) => Ok(()),
+            RaftRpcResp::AdminOk(Err(e)) => Err(anyhow::anyhow!(
+                "controller {caddr} change_membership error: {e}"
+            )),
+            _ => Err(anyhow::anyhow!("unexpected response from {caddr}")),
+        },
+    )
+    .await?;
     Ok(new_voters)
 }
 
@@ -1007,10 +887,10 @@ mod mtls_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let srv = tokio::spawn(serve_raft_rpc_full_with_mtls(
+        let srv = tokio::spawn(serve_raft_rpc(
             listener,
             raft.clone(),
-            sm,
+            Some(sm),
             "secret-tok".into(),
             HeartbeatTracker::default(),
             Some(valid_mtls.clone()),
