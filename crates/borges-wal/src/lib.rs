@@ -160,16 +160,18 @@ const MAX_GROUP_COMMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Fixed size of each preallocated / pre-zeroed WAL segment file (64 MiB).
 const WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Lazy on-demand ring of 64 MiB WAL segment files (zero background threads,
-/// zero upfront disk pre-zeroing on broker startup). Opens `.seg000001`..`.seg00000N`
-/// only when the active segment fills up, then recycles rotated handles in-place
-/// (fenced via monotonically increasing `generation` tags).
+/// Lazy on-demand ring of 64 MiB WAL segment files (zero upfront disk pre-zeroing
+/// on broker startup, zero permanent background threads). Once the active segment
+/// crosses 50% capacity, spawns a one-shot prefetch thread to pre-zero the next
+/// segment before rotation so the hot WAL writer thread never stalls on `sync_data`;
+/// once `max_segments` exist, rotated handles are recycled in-place in O(1).
 struct SegmentRing {
     base_path: PathBuf,
     sync_policy: SyncPolicy,
     direct_enabled: bool,
     max_segments: u64,
     next_seg_idx: u64,
+    prefetch: Option<std::thread::JoinHandle<Result<File>>>,
     recycled: std::collections::VecDeque<File>,
 }
 
@@ -186,17 +188,51 @@ impl SegmentRing {
             direct_enabled,
             max_segments: ring_segments.max(2),
             next_seg_idx: 1,
+            prefetch: None,
             recycled: std::collections::VecDeque::new(),
         }
     }
 
+    fn segment_path(&self, seg_idx: u64) -> PathBuf {
+        let mut p = self.base_path.as_os_str().to_os_string();
+        p.push(format!(".seg{seg_idx:06}"));
+        PathBuf::from(p)
+    }
+
+    /// Triggers one-shot background pre-zeroing of the next segment file when
+    /// the ring has not yet reached `max_segments`. No-op once all segments exist.
+    fn maybe_prefetch(&mut self) {
+        if self.prefetch.is_some() || self.next_seg_idx >= self.max_segments {
+            return;
+        }
+        let seg_idx = self.next_seg_idx;
+        self.next_seg_idx += 1;
+        let seg_path = self.segment_path(seg_idx);
+        let sync_policy = self.sync_policy;
+        let direct_enabled = self.direct_enabled;
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("borges-wal-prezero-{seg_idx}"))
+            .spawn(move || {
+                WalBackend::open_wal_file_with_direct(&seg_path, sync_policy, direct_enabled)
+            })
+        {
+            self.prefetch = Some(handle);
+        } else {
+            // Roll back index so `next_segment()` falls back to synchronous open.
+            self.next_seg_idx = seg_idx;
+        }
+    }
+
     fn next_segment(&mut self) -> Result<File> {
+        if let Some(handle) = self.prefetch.take() {
+            return handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("WAL segment prefetch thread panicked"))?;
+        }
         if self.next_seg_idx < self.max_segments {
             let seg_idx = self.next_seg_idx;
             self.next_seg_idx += 1;
-            let mut p = self.base_path.as_os_str().to_os_string();
-            p.push(format!(".seg{seg_idx:06}"));
-            let seg_path = PathBuf::from(p);
+            let seg_path = self.segment_path(seg_idx);
             return WalBackend::open_wal_file_with_direct(
                 &seg_path,
                 self.sync_policy,
@@ -210,6 +246,14 @@ impl SegmentRing {
 
     fn recycle(&mut self, old_file: File) {
         self.recycled.push_back(old_file);
+    }
+}
+
+impl Drop for SegmentRing {
+    fn drop(&mut self) {
+        if let Some(handle) = self.prefetch.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -688,6 +732,9 @@ fn pwrite_worker_loop(
             .map(|e| format!("WAL write error: {e}"));
         if io_err.is_none() {
             offset += write_len;
+            if offset >= WAL_SEGMENT_BYTES / 2 {
+                ring.maybe_prefetch();
+            }
         } else {
             poisoned_err = io_err.clone();
         }
@@ -946,6 +993,35 @@ mod tests {
             recover_wal_frames(&base)?,
             vec![Bytes::from_static(b"new-frame-A")]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn segment_ring_prefetches_and_recycles_cleanly() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("borges-wal-prefetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let base = dir.join("broker.wal");
+        let (f0, _, direct) = WalBackend::open_wal_file(&base, SyncPolicy::OsBuffered)?;
+        let mut ring = SegmentRing::new(base.clone(), SyncPolicy::OsBuffered, direct, 2);
+
+        ring.maybe_prefetch();
+        assert!(ring.prefetch.is_some());
+        // Second call while prefetch is in-flight is a no-op.
+        ring.maybe_prefetch();
+        let f1 = ring.next_segment()?;
+        assert!(ring.prefetch.is_none());
+        assert!(dir.join("broker.wal.seg000001").exists());
+
+        // Once max_segments is reached, maybe_prefetch is a no-op and recycle works in O(1).
+        ring.maybe_prefetch();
+        assert!(ring.prefetch.is_none());
+        ring.recycle(f0);
+        let recycled = ring.next_segment()?;
+        ring.recycle(f1);
+        drop(recycled);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
