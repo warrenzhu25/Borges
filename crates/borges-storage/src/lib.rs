@@ -1064,14 +1064,13 @@ type OffsetMap = Arc<RwLock<HashMap<(String, String, i32), i64>>>;
 /// `ObjectStore` + `MetaStore` for stateless failover & `.bst` S3 tiering.
 #[derive(Clone)]
 pub struct StorageManager {
-    wal: WalBackend,
+    commit_backend: CommitBackend,
     object_store: Option<Arc<dyn ObjectStore>>,
     meta_store: Option<Arc<dyn MetaStore>>,
     flusher: Option<StreamsetFlusher>,
     max_tail_cache_bytes: usize,
     tail_cache_global_bytes: Arc<AtomicUsize>,
     chunk_cache: Arc<ChunkCache>,
-    ack_mode: AckMode,
     gc_grace: Duration,
     topics: Arc<RwLock<HashMap<String, Vec<Option<PartitionHandle>>>>>,
     /// Fallback in-memory consumer offsets when running without a `MetaStore`.
@@ -1084,14 +1083,41 @@ impl StorageManager {
     /// Local-only storage manager (no object-store tiering).
     pub fn new(wal: WalBackend) -> Self {
         Self {
-            wal,
+            commit_backend: CommitBackend::LocalWal { wal, flusher: None },
             object_store: None,
             meta_store: None,
             flusher: None,
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
-            ack_mode: AckMode::Wal,
+            gc_grace: Duration::from_secs(300),
+            topics: Arc::new(RwLock::new(HashMap::new())),
+            mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
+            pid_block: Arc::new(std::sync::Mutex::new((1, 1))),
+        }
+    }
+
+    /// Pure S3-native storage manager (`AckMode::S3`, RPO=0) with zero local WAL.
+    pub fn with_s3_native_config(
+        object_store: Arc<dyn ObjectStore>,
+        meta_store: Arc<dyn MetaStore>,
+        config: StreamsetConfig,
+    ) -> Self {
+        let flusher = StreamsetFlusher::spawn_with_config(
+            Arc::clone(&object_store),
+            Arc::clone(&meta_store),
+            config,
+        );
+        Self {
+            commit_backend: CommitBackend::S3Native {
+                flusher: flusher.clone(),
+            },
+            object_store: Some(object_store),
+            meta_store: Some(meta_store),
+            flusher: Some(flusher),
+            max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
+            tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
+            chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
             gc_grace: Duration::from_secs(300),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1128,14 +1154,16 @@ impl StorageManager {
             config,
         );
         Self {
-            wal,
+            commit_backend: CommitBackend::LocalWal {
+                wal,
+                flusher: Some(flusher.clone()),
+            },
             object_store: Some(object_store),
             meta_store: Some(meta_store),
             flusher: Some(flusher),
             max_tail_cache_bytes: DEFAULT_TAIL_CACHE_BYTES,
             tail_cache_global_bytes: Arc::new(AtomicUsize::new(0)),
             chunk_cache: Arc::new(ChunkCache::new(MAX_GLOBAL_CHUNK_CACHE_BYTES, 32)),
-            ack_mode: AckMode::Wal,
             gc_grace: Duration::from_secs(300),
             topics: Arc::new(RwLock::new(HashMap::new())),
             mem_consumer_offsets: Arc::new(RwLock::new(HashMap::new())),
@@ -1170,14 +1198,23 @@ impl StorageManager {
 
     /// Sets the `Produce` durability boundary (`AckMode::S3` vs `AckMode::Wal`).
     pub fn with_ack_mode(mut self, mode: AckMode) -> Self {
-        self.ack_mode = mode;
+        if mode == AckMode::S3
+            && let Some(ref flusher) = self.flusher
+        {
+            self.commit_backend = CommitBackend::S3Native {
+                flusher: flusher.clone(),
+            };
+        }
         self
     }
 
     /// Alias for [`Self::with_ack_mode`] (`true` -> `AckMode::S3`, `false` -> `AckMode::Wal`).
-    pub fn with_sync_s3_durability(mut self, enabled: bool) -> Self {
-        self.ack_mode = if enabled { AckMode::S3 } else { AckMode::Wal };
-        self
+    pub fn with_sync_s3_durability(self, enabled: bool) -> Self {
+        if enabled {
+            self.with_ack_mode(AckMode::S3)
+        } else {
+            self
+        }
     }
 
     /// Configures the per-partition in-memory `TailCache` byte budget.
@@ -1246,7 +1283,7 @@ impl StorageManager {
     }
 
     pub fn wal_backend_name(&self) -> &'static str {
-        self.wal.backend_name()
+        self.commit_backend.backend_name()
     }
 
     /// Returns the underlying `MetaStore` if shared metadata storage is configured.
@@ -1394,21 +1431,11 @@ impl StorageManager {
             None => PartitionMeta::default(),
         };
 
-        let commit_backend = match (self.ack_mode, self.flusher.as_ref()) {
-            (AckMode::S3, Some(flusher)) => CommitBackend::S3Native {
-                flusher: flusher.clone(),
-            },
-            _ => CommitBackend::LocalWal {
-                wal: self.wal.clone(),
-                flusher: self.flusher.clone(),
-            },
-        };
-
         let handle = PartitionHandle::spawn(
             topic.to_string(),
             partition,
             initial_meta,
-            commit_backend,
+            self.commit_backend.clone(),
             self.object_store.clone(),
             self.meta_store.clone(),
             self.max_tail_cache_bytes,

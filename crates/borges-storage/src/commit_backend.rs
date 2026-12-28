@@ -118,6 +118,15 @@ pub(crate) enum CommitBackend {
 }
 
 impl CommitBackend {
+    /// Human-readable backend name (`"s3"` or underlying WAL backend name).
+    #[inline]
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self {
+            Self::S3Native { .. } => "s3",
+            Self::LocalWal { wal, .. } => wal.backend_name(),
+        }
+    }
+
     /// Returns `true` when the backend benefits from a brief 1ms micro-coalesce window
     /// to share a single remote PUT across concurrent producers on the same partition.
     #[inline]

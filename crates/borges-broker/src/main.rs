@@ -583,21 +583,21 @@ async fn async_main() -> Result<()> {
                 );
             }
             // In `AckMode::S3` with shared object storage, skip local WAL completely
-            // (zero local disk writes or recovery needed; broker is truly stateless).
-            let (recovered_frames, wal) = if effective_ack == AckMode::S3 && shared_store.is_some()
-            {
-                tracing::info!("--ack s3 enabled: bypassing local WAL (zero local disk I/O)");
-                (Vec::new(), WalBackend::open(&wal_path, WalMode::Null)?)
-            } else {
-                let frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
-                let wal = WalBackend::open_with_options(
-                    &wal_path,
-                    wal_mode.into(),
-                    sync_policy.into(),
-                    wal_shards,
-                )?;
-                (frames, wal)
-            };
+            // (zero local disk writes, zero dummy WalBackend, zero recovery needed).
+            let (recovered_frames, wal): (Vec<_>, Option<WalBackend>) =
+                if effective_ack == AckMode::S3 && shared_store.is_some() {
+                    tracing::info!("--ack s3 enabled: bypassing local WAL (zero local disk I/O)");
+                    (Vec::new(), None)
+                } else {
+                    let frames = borges_wal::recover_all_shard_frames(&wal_path, wal_shards)?;
+                    let wal = WalBackend::open_with_options(
+                        &wal_path,
+                        wal_mode.into(),
+                        sync_policy.into(),
+                        wal_shards,
+                    )?;
+                    (frames, Some(wal))
+                };
 
             // Optional multi-broker cluster mode:
             //   1. `--raft-listen`: persistent 3-node openraft Metadata Controller (+ Data Broker).
@@ -744,7 +744,6 @@ async fn async_main() -> Result<()> {
                         });
                         Arc::clone(&compactor).spawn_background_gc_loop(
                             Duration::from_secs(gc_interval_secs),
-                            Duration::from_secs(gc_grace_secs),
                             gc_dry_run,
                             should_run,
                         );
@@ -768,11 +767,19 @@ async fn async_main() -> Result<()> {
                     streamset_cfg.max_buffered_bytes = s3_max_buffered_bytes;
                     streamset_cfg.hedge_put_after =
                         (s3_hedge_put_ms > 0).then(|| Duration::from_millis(s3_hedge_put_ms));
-                    StorageManager::with_shared_storage_config(wal, store, meta, streamset_cfg)
-                        .with_ack_mode(effective_ack)
-                        .with_gc_grace(Duration::from_secs(gc_grace_secs))
+                    let mgr = match wal {
+                        None => StorageManager::with_s3_native_config(store, meta, streamset_cfg),
+                        Some(wal) => StorageManager::with_shared_storage_config(
+                            wal,
+                            store,
+                            meta,
+                            streamset_cfg,
+                        )
+                        .with_ack_mode(effective_ack),
+                    };
+                    mgr.with_gc_grace(Duration::from_secs(gc_grace_secs))
                 }
-                None => StorageManager::new(wal),
+                None => StorageManager::new(wal.expect("local WAL opened when no object store")),
             };
             if !recovered_frames.is_empty() {
                 let count = storage.replay_recovered_frames(recovered_frames).await?;
@@ -962,10 +969,7 @@ async fn async_main() -> Result<()> {
                     Ok(Err(e)) => tracing::warn!(error = %e, "retention enforcement failed"),
                     _ => {}
                 }
-                if let Err(e) = compactor
-                    .compact_and_gc_cycle(Duration::from_secs(gc_grace_secs), gc_dry_run)
-                    .await
-                {
+                if let Err(e) = compactor.compact_and_gc_cycle(gc_dry_run).await {
                     tracing::warn!(error = %e, "worker export/GC pass failed");
                 }
                 match borges_storage::run_orphan_s3_sweeper_once(

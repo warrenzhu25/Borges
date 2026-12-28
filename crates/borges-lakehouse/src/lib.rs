@@ -87,12 +87,11 @@ impl CompactionReport {
     }
 }
 
-/// Summary of one automatic Lakehouse compaction + two-phase Streamset GC cycle.
+/// Summary of one automatic Lakehouse one-way Parquet export + Streamset GC cycle.
 #[derive(Debug, Clone, Default)]
 pub struct CompactionGcCycleReport {
     pub topics_scanned: usize,
     pub rows_compacted: usize,
-    pub segments_pruned: usize,
     pub gc: GcStats,
 }
 
@@ -294,11 +293,7 @@ impl LakehouseCompactor {
     ///    WITHOUT pruning `.bst` segment pointers (Kafka Fetch always reads native `.bst`).
     /// 2. Reaps tombstoned S3 objects (e.g. from `delete_topic` or retention pruning)
     ///    whose grace window has elapsed.
-    pub async fn compact_and_gc_cycle(
-        &self,
-        _grace_window: Duration,
-        dry_run: bool,
-    ) -> Result<CompactionGcCycleReport> {
+    pub async fn compact_and_gc_cycle(&self, dry_run: bool) -> Result<CompactionGcCycleReport> {
         let topics = self.meta.list_topics()?;
         let mut total_rows = 0usize;
 
@@ -322,18 +317,16 @@ impl LakehouseCompactor {
         Ok(CompactionGcCycleReport {
             topics_scanned: topics.len(),
             rows_compacted: total_rows,
-            segments_pruned: 0,
             gc,
         })
     }
 
-    /// Spawns a single-owner background loop that periodically compacts topics to Parquet
+    /// Spawns a single-owner background loop that periodically exports topics to Parquet
     /// and executes two-phase S3 Streamset GC whenever `should_run()` returns `true`
     /// (e.g. only on the active Raft leader in a multi-broker cluster).
     pub fn spawn_background_gc_loop(
         self: Arc<Self>,
         interval: Duration,
-        grace_window: Duration,
         dry_run: bool,
         should_run: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
@@ -347,26 +340,21 @@ impl LakehouseCompactor {
                 if !should_run() {
                     continue;
                 }
-                match self.compact_and_gc_cycle(grace_window, dry_run).await {
+                match self.compact_and_gc_cycle(dry_run).await {
                     Ok(r) => {
-                        if r.rows_compacted > 0
-                            || r.segments_pruned > 0
-                            || r.gc.eligible > 0
-                            || r.gc.deleted > 0
-                        {
+                        if r.rows_compacted > 0 || r.gc.eligible > 0 || r.gc.deleted > 0 {
                             info!(
                                 topics = r.topics_scanned,
                                 rows_compacted = r.rows_compacted,
-                                segments_pruned = r.segments_pruned,
                                 gc_eligible = r.gc.eligible,
                                 gc_deleted = r.gc.deleted,
                                 dry_run = r.gc.dry_run,
-                                "Lakehouse compaction + two-phase Streamset GC cycle completed"
+                                "Lakehouse export + two-phase Streamset GC cycle completed"
                             );
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "background Lakehouse compaction/GC cycle failed");
+                        warn!(error = %e, "background Lakehouse export/GC cycle failed");
                     }
                 }
             }
@@ -516,10 +504,7 @@ mod tests {
         assert_eq!(report2.snapshot_id, 1);
 
         // One-way export invariant: compact_and_gc_cycle must NOT prune or delete .bst segments.
-        let cycle = compactor
-            .compact_and_gc_cycle(Duration::from_secs(0), false)
-            .await?;
-        assert_eq!(cycle.segments_pruned, 0);
+        let cycle = compactor.compact_and_gc_cycle(false).await?;
         assert_eq!(cycle.gc.deleted, 0);
         assert!(
             store

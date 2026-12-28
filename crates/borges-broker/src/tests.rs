@@ -538,11 +538,8 @@ async fn one_way_parquet_export_keeps_bst_readable_for_fresh_broker() -> Result<
     }
     let flush = storage_a.flush_streamsets().await?;
     assert!(flush.object_key.is_some());
-    let cycle = compactor
-        .compact_and_gc_cycle(Duration::from_secs(0), false)
-        .await?;
+    let cycle = compactor.compact_and_gc_cycle(false).await?;
     assert_eq!(cycle.rows_compacted, 10);
-    assert_eq!(cycle.segments_pruned, 0);
     assert_eq!(cycle.gc.deleted, 0);
     drop(storage_a);
 
