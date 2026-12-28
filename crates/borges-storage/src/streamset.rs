@@ -825,6 +825,173 @@ pub async fn run_streamset_gc_once(
     })
 }
 
+/// Configuration for lossless L0→L1 native `.bst` segment compaction.
+#[derive(Debug, Clone, Copy)]
+pub struct BstCompactionConfig {
+    /// Minimum number of contiguous small L0 segments required before compacting a run.
+    pub min_segments: usize,
+    /// Only segments smaller than this byte threshold are eligible L0 inputs (default 16 MiB).
+    pub max_l0_segment_bytes: u64,
+    /// Soft target byte size for each merged L1 `.bst` object (default 64 MiB).
+    pub target_l1_bytes: u64,
+}
+
+impl Default for BstCompactionConfig {
+    fn default() -> Self {
+        Self {
+            min_segments: 4,
+            max_l0_segment_bytes: 16 * 1024 * 1024,
+            target_l1_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Summary of a single L0→L1 native `.bst` compaction pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BstCompactionStats {
+    pub runs_compacted: usize,
+    pub segments_merged: usize,
+    pub bytes_merged: u64,
+}
+
+/// Runs one stateless L0→L1 native `.bst` compaction pass across all topics/partitions:
+/// - Finds contiguous runs of small L0 segments (`byte_len < max_l0_segment_bytes`) with
+///   at least `min_segments` entries up to `target_l1_bytes`.
+/// - Concatenates raw Kafka v2 `RecordBatch` bytes losslessly (zero decompression/recompression)
+///   into ONE immutable L1 `.bst` object in `ObjectStore`.
+/// - Atomically replaces the L0 range in `MetaStore::compact_segments` (CAS-fenced on exact
+///   `[base_offset..next_offset)`) and tombstones newly unreferenced L0 objects for two-phase GC.
+pub async fn run_bst_compaction_once(
+    store: &Arc<dyn ObjectStore>,
+    meta: &Arc<dyn MetaStore>,
+    config: BstCompactionConfig,
+    delete_after_ms: u64,
+) -> Result<BstCompactionStats> {
+    let min_segs = config.min_segments.max(2);
+    let topics = run_meta_blocking(meta, "list_topics", |m| m.list_topics()).await?;
+    let mut stats = BstCompactionStats::default();
+
+    for (topic, num_partitions) in topics {
+        for partition in 0..num_partitions {
+            let t = topic.clone();
+            let pmeta = run_meta_blocking(meta, "get_partition_meta", move |m| {
+                m.get_partition_meta(&t, partition)
+            })
+            .await?;
+
+            // Partition `pmeta.segments` into eligible contiguous L0 runs bounded by `target_l1_bytes`.
+            let mut runs: Vec<Vec<SegmentEntry>> = Vec::new();
+            let mut cur: Vec<SegmentEntry> = Vec::new();
+            let mut cur_bytes = 0u64;
+            for seg in pmeta.segments {
+                let small = seg.byte_len < config.max_l0_segment_bytes;
+                let contiguous = cur
+                    .last()
+                    .is_some_and(|prev| prev.next_offset == seg.base_offset);
+                let fits = cur_bytes.saturating_add(seg.byte_len) <= config.target_l1_bytes;
+                if small && (cur.is_empty() || (contiguous && fits)) {
+                    cur_bytes = cur_bytes.saturating_add(seg.byte_len);
+                    cur.push(seg);
+                } else {
+                    if cur.len() >= min_segs {
+                        runs.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    cur_bytes = 0;
+                    if small {
+                        cur_bytes = seg.byte_len;
+                        cur.push(seg);
+                    }
+                }
+            }
+            if cur.len() >= min_segs {
+                runs.push(cur);
+            }
+
+            for run in runs {
+                let base_offset = run.first().unwrap().base_offset;
+                let next_offset = run.last().unwrap().next_offset;
+                let max_ts = run.iter().map(|s| s.max_timestamp_ms).max().unwrap_or(0);
+
+                // Fetch all L0 byte ranges concurrently and concatenate losslessly.
+                let futs: Vec<_> = run
+                    .iter()
+                    .map(|seg| {
+                        let st = Arc::clone(store);
+                        let key = seg.object_key.clone();
+                        let range = seg.byte_offset..(seg.byte_offset + seg.byte_len);
+                        async move { st.get_range(&ObjectPath::from(key.as_str()), range).await }
+                    })
+                    .collect();
+                let fetched = futures::future::join_all(futs).await;
+                let mut chunks = Vec::with_capacity(fetched.len());
+                let mut total_bytes = 0u64;
+                let mut fetch_failed = false;
+                for res in fetched {
+                    match res {
+                        Ok(b) => {
+                            total_bytes += b.len() as u64;
+                            chunks.push(b);
+                        }
+                        Err(e) => {
+                            warn!(
+                                topic = %topic,
+                                partition,
+                                base_offset,
+                                next_offset,
+                                error = %e,
+                                "L0->L1 .bst compaction read failed; skipping run"
+                            );
+                            fetch_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if fetch_failed || total_bytes == 0 {
+                    continue;
+                }
+
+                let l1_key = next_local_streamset_key();
+                let l1_path = ObjectPath::from(l1_key.as_str());
+                let payload = PutPayload::from_iter(chunks);
+                store.put(&l1_path, payload).await?;
+
+                let merged_entry = SegmentEntry {
+                    base_offset,
+                    next_offset,
+                    object_key: l1_key.clone(),
+                    byte_offset: 0,
+                    byte_len: total_bytes,
+                    max_timestamp_ms: max_ts,
+                };
+                let t = topic.clone();
+                let committed = run_meta_blocking(meta, "compact_segments", move |m| {
+                    m.compact_segments(
+                        &t,
+                        partition,
+                        base_offset,
+                        next_offset,
+                        merged_entry,
+                        delete_after_ms,
+                    )
+                })
+                .await?;
+                if committed {
+                    stats.runs_compacted += 1;
+                    stats.segments_merged += run.len();
+                    stats.bytes_merged += total_bytes;
+                } else {
+                    // Range changed concurrently (e.g. retention or another worker): clean up unused L1 object.
+                    let _ = store.delete(&l1_path).await;
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
 /// Summary of a single fail-closed orphan S3 Streamset sweep pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrphanSweepStats {
@@ -1621,6 +1788,144 @@ mod tests {
             .unwrap();
         assert_eq!(stored, Bytes::from_static(b"hedged-payload"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bst_l0_to_l1_compaction_merges_losslessly_and_gcs_old_l0_objects() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = std::env::temp_dir().join(format!(
+            "borges-l0l1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_store = crate::RedbRaftLogStore::open(dir.join("raft-log.redb")).unwrap();
+        let sm = crate::RedbRaftStateMachine::open(&dir).unwrap();
+        let cfg = Arc::new(openraft::Config::default().validate().unwrap());
+        let net = crate::TcpRaftNetworkFactory::new("tok");
+        let raft = openraft::Raft::new(1, cfg, net, log_store, sm.clone())
+            .await
+            .unwrap();
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            openraft::BasicNode {
+                addr: "127.0.0.1:1".into(),
+            },
+        );
+        raft.initialize(nodes).await.unwrap();
+        for _ in 0..50 {
+            if raft.metrics().borrow().current_leader == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let meta: Arc<dyn MetaStore> = Arc::new(crate::NetworkRaftMetaStore::new(
+            1,
+            1,
+            raft,
+            sm,
+            BTreeMap::new(),
+            "tok".into(),
+            crate::HeartbeatTracker::default(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
+        meta.create_topic("compact-t", 1).unwrap();
+        let pm = meta.acquire_partition_lease("compact-t", 0).unwrap();
+
+        // Flush 6 separate small L0 .bst objects for offsets 0..6.
+        let mut expected_bytes = Vec::new();
+        let mut l0_keys = Vec::new();
+        for i in 0..6i64 {
+            let batch = borges_proto::build_single_record_batch(
+                i,
+                format!("k{i}").as_bytes(),
+                format!("val-{i:02}").as_bytes(),
+            );
+            expected_bytes.extend_from_slice(&batch);
+            let stats = flush_batches(
+                &store,
+                &meta,
+                vec![PendingBatch {
+                    topic: "compact-t".into(),
+                    partition: 0,
+                    lease_epoch: pm.lease_epoch,
+                    base_offset: i,
+                    next_offset: i + 1,
+                    payload: batch,
+                    producer_update: None,
+                    flushed_watermark: None,
+                    ack: None,
+                }],
+                PutPolicy {
+                    attempt_timeout: Duration::from_secs(5),
+                    hedge_after: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            l0_keys.push(stats.object_key.unwrap());
+        }
+        assert_eq!(
+            meta.get_partition_meta("compact-t", 0)
+                .unwrap()
+                .segments
+                .len(),
+            6
+        );
+
+        // Run L0->L1 compaction (min_segments=4) -> collapses 6 L0 segments into 1 L1 segment!
+        let cstats = run_bst_compaction_once(
+            &store,
+            &meta,
+            BstCompactionConfig {
+                min_segments: 4,
+                max_l0_segment_bytes: 1024 * 1024,
+                target_l1_bytes: 64 * 1024 * 1024,
+            },
+            1000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cstats.runs_compacted, 1);
+        assert_eq!(cstats.segments_merged, 6);
+        assert_eq!(cstats.bytes_merged, expected_bytes.len() as u64);
+
+        let after = meta.get_partition_meta("compact-t", 0).unwrap();
+        assert_eq!(after.segments.len(), 1);
+        assert_eq!(after.segments[0].base_offset, 0);
+        assert_eq!(after.segments[0].next_offset, 6);
+        let l1_bytes = store
+            .get(&ObjectPath::from(after.segments[0].object_key.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(l1_bytes.as_ref(), expected_bytes.as_slice());
+
+        // Phase-2 GC after grace window (now_ms=2000 >= 1000) deletes all 6 old L0 objects
+        // while keeping the live L1 object intact!
+        let gc = run_streamset_gc_once(&store, &meta, 2000, false)
+            .await
+            .unwrap();
+        assert_eq!(gc.eligible, 6);
+        assert_eq!(gc.deleted, 6);
+        assert_eq!(gc.skipped_live_ref, 0);
+        for old_k in &l0_keys {
+            assert!(store.head(&ObjectPath::from(old_k.as_str())).await.is_err());
+        }
+        assert!(
+            store
+                .head(&ObjectPath::from(after.segments[0].object_key.as_str()))
+                .await
+                .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

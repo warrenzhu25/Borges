@@ -53,8 +53,9 @@ pub use raft_persistent::{
 };
 pub use raft_rpc::{RaftMtlsConfig, load_raft_mtls, raft_replace_controller_rpc, serve_raft_rpc};
 pub use streamset::{
-    FlushStats, GcStats, OrphanSweepStats, PendingBatch, StreamsetConfig, StreamsetFlusher,
-    run_orphan_s3_sweeper_once, run_streamset_gc_once,
+    BstCompactionConfig, BstCompactionStats, FlushStats, GcStats, OrphanSweepStats, PendingBatch,
+    StreamsetConfig, StreamsetFlusher, run_bst_compaction_once, run_orphan_s3_sweeper_once,
+    run_streamset_gc_once,
 };
 
 /// Controls the durability boundary at which `Produce` acknowledges clients.

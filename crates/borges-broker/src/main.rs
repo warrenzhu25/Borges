@@ -969,6 +969,25 @@ async fn async_main() -> Result<()> {
                     Ok(Err(e)) => tracing::warn!(error = %e, "retention enforcement failed"),
                     _ => {}
                 }
+                match borges_storage::run_bst_compaction_once(
+                    &store,
+                    &meta,
+                    borges_storage::BstCompactionConfig::default(),
+                    delete_after_ms,
+                )
+                .await
+                {
+                    Ok(st) if st.runs_compacted > 0 => {
+                        tracing::info!(
+                            runs_compacted = st.runs_compacted,
+                            segments_merged = st.segments_merged,
+                            bytes_merged = st.bytes_merged,
+                            "L0->L1 native .bst compaction pass completed"
+                        );
+                    }
+                    Err(e) => tracing::warn!(error = %e, "L0->L1 .bst compaction pass failed"),
+                    _ => {}
+                }
                 if let Err(e) = compactor.compact_and_gc_cycle(gc_dry_run).await {
                     tracing::warn!(error = %e, "worker export/GC pass failed");
                 }
