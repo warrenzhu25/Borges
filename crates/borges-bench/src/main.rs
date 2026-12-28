@@ -812,11 +812,18 @@ async fn run_adversarial_suite() -> Result<()> {
         let _ = std::fs::remove_dir_all(&dir);
         let obj_dir = dir.join("obj");
         std::fs::create_dir_all(&obj_dir)?;
-        let inner_store = Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
-        let slow_store = Arc::new(SlowPutStore {
-            inner: inner_store,
-            put_delay: Duration::from_millis(80),
-        });
+        let inner_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&obj_dir)?);
+        let slow_store = Arc::new(borges_storage::chaos::ChaosObjectStore::new(
+            inner_store,
+            borges_storage::chaos::ChaosConfig {
+                seed: 42,
+                put_fail_pct: 0,
+                get_fail_pct: 0,
+                max_delay_ms: 0,
+            },
+        ));
+        slow_store.set_hung_delay_ms(80);
         let meta: Arc<dyn MetaStore> = Arc::new(RedbMetaStore::open(dir.join("meta.redb"))?);
         let flusher = borges_storage::StreamsetFlusher::spawn_with_concurrency(
             slow_store,
@@ -905,82 +912,6 @@ async fn run_adversarial_suite() -> Result<()> {
     }
 
     Ok(())
-}
-
-/// `ObjectStore` wrapper that injects fixed artificial RTT on `put_opts` to simulate real S3 latency.
-#[derive(Debug)]
-struct SlowPutStore {
-    inner: Arc<LocalFileSystem>,
-    put_delay: Duration,
-}
-
-impl std::fmt::Display for SlowPutStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SlowPutStore({:?})", self.put_delay)
-    }
-}
-
-#[async_trait::async_trait]
-impl object_store::ObjectStore for SlowPutStore {
-    async fn put_opts(
-        &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        tokio::time::sleep(self.put_delay).await;
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(location, options).await
-    }
-
-    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-        self.inner.delete(location).await
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-    ) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-    ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
-    }
 }
 
 /// Universal pipelined Kafka Produce benchmark that runs identically against

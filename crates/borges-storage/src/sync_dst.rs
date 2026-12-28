@@ -16,8 +16,7 @@
 //!   - **Step-by-step `(step, time_ms, state_digest)` deterministic replay** + **Swarm Testing**
 //!     + **`ddmin` Delta-Debugging failure shrinker**.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -427,12 +426,6 @@ struct PendingUncertain {
     record_ids: Vec<(i32, i64, u64)>,
 }
 
-/// Internal timed event on the unified global logical clock.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum SimEvent {
-    RunAction(usize),
-}
-
 /// Optional defect injector used to verify that `ddmin` and the Ordered-History Oracle
 /// catch real ordering/durability bugs and shrink them cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,14 +548,8 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
         num_partitions: 2,
     });
 
-    // Unified global logical clock & priority queue.
+    // Unified global logical clock.
     let mut virtual_time_ms: u64 = 0;
-    let mut seq_no: u64 = 0;
-    let mut queue: BinaryHeap<Reverse<(u64, u64, SimEvent)>> = BinaryHeap::new();
-    for idx in 0..actions.len() {
-        seq_no += 1;
-        queue.push(Reverse((idx as u64, seq_no, SimEvent::RunAction(idx))));
-    }
 
     // Cross-component simulated state on the same timeline.
     let mut s3_payloads: BTreeMap<String, BTreeMap<(i32, i64), u64>> = BTreeMap::new();
@@ -577,15 +564,19 @@ fn run_sync_dst_trace(actions: &[SimAction], defect: SimDefect) -> Result<SimRun
     let mut next_record_id: u64 = 1;
     let mut next_prod_seq: BTreeMap<i32, i32> = BTreeMap::from([(0, 0), (1, 0)]);
 
-    while let Some(Reverse((ev_time, _seq, SimEvent::RunAction(idx)))) = queue.pop() {
-        virtual_time_ms = virtual_time_ms.max(ev_time);
-        match &actions[idx] {
+    for (idx, action) in actions.iter().enumerate() {
+        virtual_time_ms = virtual_time_ms.max(idx as u64);
+        match action {
             SimAction::FlushStreamset {
                 shared,
                 partition,
                 lose_reply,
             } => {
-                let parts: Vec<i32> = if *shared { vec![0, 1] } else { vec![*partition] };
+                let parts: Vec<i32> = if *shared {
+                    vec![0, 1]
+                } else {
+                    vec![*partition]
+                };
                 let obj_key = format!("streamsets/sim-{next_obj_id:06}.bst");
                 let commit_id = format!("cid-{next_obj_id}");
                 next_obj_id += 1;
